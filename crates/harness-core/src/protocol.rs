@@ -6,7 +6,7 @@
 //! the agent's terminal output. Resizes for an attached session are sent on a separate
 //! connection as a `Resize` request.
 
-use crate::session::SessionInfo;
+use crate::session::{ScreenSnapshot, SessionInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,6 +42,19 @@ pub enum Request {
     Kill {
         id: String,
     },
+    /// The visible screen of a session (for the dashboard preview).
+    Screen {
+        id: String,
+    },
+    /// Forwarded by `harness hook-event` from an agent CLI's hook.
+    HookEvent {
+        session: String,
+        /// Per-boot token the daemon gave the agent; proves the event came from one of
+        /// its agents.
+        token: String,
+        /// The hook's stdin, as the CLI wrote it.
+        payload: String,
+    },
     Shutdown,
 }
 
@@ -61,6 +74,9 @@ pub enum Response {
     /// Sent right before the connection switches to raw attach mode.
     Attached {
         session: SessionInfo,
+    },
+    Screen {
+        screen: ScreenSnapshot,
     },
     Ok,
     Error {

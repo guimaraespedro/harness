@@ -4,9 +4,10 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use client::Client;
 use harness_core::paths::Paths;
-use harness_core::{Request, Response, SessionInfo, SessionState};
+use harness_core::{format_age, Request, Response, ScreenSnapshot, SessionInfo};
 use harness_tui::attach::AttachEnd;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -44,6 +45,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Forward an agent CLI's hook event (JSON on stdin) to the daemon. Run by the hooks
+    /// harness installs; always exits 0 and prints nothing.
+    #[command(hide = true)]
+    HookEvent {
+        /// Session id (defaults to $HARNESS_SESSION_ID, set for every agent).
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Run the background daemon in the foreground (normally started automatically).
     Daemon {
         /// Stop the running daemon and every session it owns.
@@ -68,10 +77,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let client = Client::new(paths.clone());
     match cli.command {
         None => {
-            println!("The dashboard arrives in milestone M1. For now:");
-            println!("  harness new claude     start Claude Code here and attach");
-            println!("  harness ls             list sessions");
-            println!("  harness attach <id>    reattach (Ctrl-] detaches)");
+            // Start the daemon (if needed) before taking over the screen.
+            client.request(&Request::Ping, true)?;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+            harness_tui::dashboard::run(&DashboardApi { client: &client }, &cwd)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Cmd::HookEvent { session }) => {
+            hook_event(&client, session);
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Daemon { stop: false }) => run_daemon(paths),
@@ -83,10 +96,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Ls { json }) => {
-            let sessions = match client.request(&Request::List, false) {
-                Ok(Response::Sessions { sessions }) => sessions,
-                Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
-                Err(_) => Vec::new(), // no daemon = no sessions
+            // Starts the daemon if needed, so sessions saved by a previous one show up.
+            let sessions = match client.request(&Request::List, true)? {
+                Response::Sessions { sessions } => sessions,
+                other => anyhow::bail!("unexpected response: {other:?}"),
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&sessions)?);
@@ -124,18 +137,85 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", session.id);
                 return Ok(ExitCode::SUCCESS);
             }
-            attach(&client, &session.id).with_context(|| {
+            attach_and_report(&client, &session.id).with_context(|| {
                 format!(
                     "session {} started and keeps running in the background",
                     session.id
                 )
             })
         }
-        Some(Cmd::Attach { id }) => attach(&client, &id),
+        Some(Cmd::Attach { id }) => attach_and_report(&client, &id),
     }
 }
 
-fn attach(client: &Client, id: &str) -> anyhow::Result<ExitCode> {
+/// `harness attach` / `harness new`: attach, then say how to get back.
+fn attach_and_report(client: &Client, id: &str) -> anyhow::Result<ExitCode> {
+    let (session, end) = attach(client, id)?;
+    match end {
+        AttachEnd::Detached => println!(
+            "\r\n[harness: detached from {} ({}). Reattach with: harness attach {}]",
+            session.name, session.id, session.id
+        ),
+        AttachEnd::StreamClosed => {
+            println!("\r\n[harness: {} ({}) ended]", session.name, session.id)
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+struct DashboardApi<'a> {
+    client: &'a Client,
+}
+
+impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
+    fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        match self.client.request(&Request::List, false)? {
+            Response::Sessions { sessions } => Ok(sessions),
+            other => anyhow::bail!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn screen(&self, id: &str) -> anyhow::Result<ScreenSnapshot> {
+        match self
+            .client
+            .request(&Request::Screen { id: id.into() }, false)?
+        {
+            Response::Screen { screen } => Ok(screen),
+            Response::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn attach(&self, id: &str) -> anyhow::Result<()> {
+        attach(self.client, id).map(|_| ())
+    }
+}
+
+/// Forward a hook payload to the daemon. Never fails loudly: a hook must not disturb the
+/// agent (and for Claude Code, anything printed could end up in the conversation).
+fn hook_event(client: &Client, session: Option<String>) {
+    let mut payload = Vec::new();
+    let _ = std::io::stdin().take(1024 * 1024).read_to_end(&mut payload);
+    let Some(session) = session.or_else(|| std::env::var(harness_core::SESSION_ID_ENV).ok()) else {
+        return; // not running under harness
+    };
+    let token = std::env::var(harness_core::HOOK_TOKEN_ENV).unwrap_or_default();
+    let Ok(mut stream) = client.connect() else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let req = Request::HookEvent {
+        session,
+        token,
+        payload: String::from_utf8_lossy(&payload).into_owned(),
+    };
+    if client::send(&mut stream, &req).is_ok() {
+        let _ = client::read_response(&mut stream);
+    }
+}
+
+fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)> {
     let (cols, rows) = harness_tui::terminal::size();
     let mut stream = client
         .connect()
@@ -164,18 +244,7 @@ fn attach(client: &Client, id: &str) -> anyhow::Result<ExitCode> {
             false,
         );
     })?;
-    match end {
-        AttachEnd::Detached => {
-            println!(
-                "\r\n[harness: detached from {} ({}). Reattach with: harness attach {}]",
-                session.name, session.id, session.id
-            );
-        }
-        AttachEnd::StreamClosed => {
-            println!("\r\n[harness: {} ({}) ended]", session.name, session.id);
-        }
-    }
-    Ok(ExitCode::SUCCESS)
+    Ok((session, end))
 }
 
 fn run_daemon(paths: Paths) -> anyhow::Result<ExitCode> {
@@ -211,11 +280,7 @@ fn print_sessions(sessions: &[SessionInfo]) {
     let rows: Vec<[String; 7]> = sessions
         .iter()
         .map(|s| {
-            let status = match &s.state {
-                SessionState::Running => "running".to_string(),
-                SessionState::Exited { code: Some(c) } => format!("exited ({c})"),
-                SessionState::Exited { code: None } => "killed".to_string(),
-            };
+            let status = s.status_label();
             let mut folder = s.cwd.display().to_string();
             if !home.is_empty() && folder.starts_with(&home) {
                 folder = format!("~{}", &folder[home.len()..]);
@@ -252,14 +317,5 @@ fn print_sessions(sessions: &[SessionInfo]) {
     line(header.to_vec());
     for r in &rows {
         line(r.iter().map(String::as_str).collect());
-    }
-}
-
-fn format_age(secs: u64) -> String {
-    match secs {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
     }
 }

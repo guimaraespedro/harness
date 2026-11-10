@@ -1,0 +1,10 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 30, 6)"
+---
+"harness: window too small     "
+"                              "
+"                              "
+"                              "
+"                              "
+"                              "

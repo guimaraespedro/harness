@@ -5,9 +5,13 @@ pub mod paths;
 pub mod protocol;
 pub mod session;
 
-pub use adapter::{Adapter, LaunchOpts, SpawnSpec};
+pub use adapter::{Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, StatusEvent};
 pub use protocol::{Request, Response};
-pub use session::{SessionInfo, SessionState};
+pub use session::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status};
+
+/// Environment variables harness sets for every agent process.
+pub const SESSION_ID_ENV: &str = "HARNESS_SESSION_ID";
+pub const HOOK_TOKEN_ENV: &str = "HARNESS_HOOK_TOKEN";
 
 /// Byte the user presses to detach from an attached session (`Ctrl-]`).
 pub const DETACH_BYTE: u8 = 0x1d;

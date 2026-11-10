@@ -10,3 +10,8 @@ harness-core.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 libc.workspace = true
+ratatui.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

@@ -1,0 +1,16 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 60, 12)"
+---
+"┌ harness ────────────────────┬────────────────────────────┐"
+"│ SESSIONS                    │                            │"
+"│ Can't reach the harness     │                            │"
+"│ daemon: connection refused  │                            │"
+"│                             │                            │"
+"│                             │                            │"
+"├─────────────────────────────┴────────────────────────────┤"
+"│ MCP  server status arrives in M3                         │"
+"├──────────────────────────────────────────────────────────┤"
+"│ ⏎ attach  ↑↓ select  ←→ project  q quit                  │"
+"└──────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me  "

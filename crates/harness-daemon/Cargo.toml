@@ -16,6 +16,7 @@ portable-pty.workspace = true
 vt100.workspace = true
 libc.workspace = true
 uuid.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,18 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 80, 14)"
+---
+"┌ harness ──────────────────────┬──────────────────────────────────────────────┐"
+"│ SESSIONS                      │                                              │"
+"│ No sessions yet.              │                                              │"
+"│ In a project folder, run:     │                                              │"
+"│   harness new claude          │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"├───────────────────────────────┴──────────────────────────────────────────────┤"
+"│ MCP  server status arrives in M3                                             │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ attach  ↑↓ select  ←→ project  q quit                                      │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me                      "

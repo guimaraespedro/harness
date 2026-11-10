@@ -59,6 +59,15 @@ impl Paths {
         self.home.join("scrollback")
     }
 
+    pub fn db_file(&self) -> PathBuf {
+        self.home.join("harness.db")
+    }
+
+    /// Copies of user files taken before harness edits them.
+    pub fn backups_dir(&self) -> PathBuf {
+        self.home.join("backups")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.json")
     }

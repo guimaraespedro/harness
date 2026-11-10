@@ -1,14 +1,18 @@
 //! The daemon: owns sessions and serves clients over the Unix socket.
 
 use crate::session::{NewSession, Output, Session};
+use crate::store::Store;
 use harness_adapters::Registry;
-use harness_core::paths::Paths;
+use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::encode_line;
-use harness_core::{LaunchOpts, Request, Response};
-use std::collections::BTreeMap;
+use harness_core::{
+    Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionState, HOOK_TOKEN_ENV,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -19,7 +23,13 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct Daemon {
     paths: Paths,
+    store: Store,
+    /// Per-boot secret handed to agents; hook events must carry it.
+    token: String,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Installed hooks per (tool, folder), shared by all sessions there.
+    hooks: Mutex<HashMap<(String, PathBuf), (usize, HookGuard)>>,
+    shutting_down: AtomicBool,
     shutdown: Notify,
 }
 
@@ -40,11 +50,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
     let listener = bind_socket(&paths.socket())?;
     tracing::info!(socket = %paths.socket().display(), pid = std::process::id(), "daemon listening");
 
+    let store = Store::open(&paths.db_file())?;
     let daemon = Arc::new(Daemon {
         paths: paths.clone(),
+        store,
+        token: uuid::Uuid::new_v4().simple().to_string(),
         sessions: Mutex::new(BTreeMap::new()),
+        hooks: Mutex::new(HashMap::new()),
+        shutting_down: AtomicBool::new(false),
         shutdown: Notify::new(),
     });
+    daemon.cleanup_stale_hooks();
+    daemon.restore_sessions();
 
     let flusher = {
         let d = Arc::clone(&daemon);
@@ -79,9 +96,16 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
 
     tracing::info!("shutting down");
     flusher.abort();
+    daemon.shutting_down.store(true, Ordering::SeqCst);
     for s in daemon.all_sessions() {
-        s.kill();
+        if s.is_running() {
+            let mut info = s.info();
+            info.state = SessionState::Stopped;
+            daemon.save_info(&info, s.size());
+            s.kill();
+        }
     }
+    daemon.release_all_hooks();
     daemon.flush_all();
     let _ = std::fs::remove_file(paths.socket());
     Ok(())
@@ -122,6 +146,128 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
 }
 
 impl Daemon {
+    fn hook_target(&self) -> HookTarget {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "harness".into());
+        HookTarget {
+            command: format!("{} hook-event", shell_quote(&exe)),
+            backup_dir: self.paths.backups_dir(),
+        }
+    }
+
+    fn save(&self, s: &Session) {
+        self.save_info(&s.info(), s.size());
+    }
+
+    fn save_info(&self, info: &harness_core::SessionInfo, (rows, cols): (u16, u16)) {
+        if let Err(e) = self.store.save(info, rows, cols) {
+            tracing::warn!(session = %info.id, "saving session failed: {e:#}");
+        }
+    }
+
+    /// Hooks left behind by a daemon that didn't shut down cleanly.
+    fn cleanup_stale_hooks(&self) {
+        let installs = match self.store.hook_installs() {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!("reading hook installs failed: {e:#}");
+                return;
+            }
+        };
+        let registry = Registry::load(&self.paths.config_file()).unwrap_or_default();
+        let target = self.hook_target();
+        for (tool, cwd) in installs {
+            if let Some(adapter) = registry.get(&tool) {
+                if let Err(e) = adapter.remove_hooks(&cwd, &target) {
+                    tracing::warn!(%tool, cwd = %cwd.display(), "removing stale hooks failed: {e:#}");
+                }
+            }
+            let _ = self.store.remove_hook_install(&tool, &cwd);
+        }
+    }
+
+    /// Bring back sessions from the database (as stopped, with their saved screen).
+    fn restore_sessions(&self) {
+        let saved = match self.store.load_for_restart() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("loading saved sessions failed: {e:#}");
+                return;
+            }
+        };
+        let registry = Registry::load(&self.paths.config_file()).unwrap_or_default();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in saved {
+            let log = self
+                .paths
+                .scrollback_dir()
+                .join(format!("{}.log", s.info.id));
+            let output = std::fs::read(log).unwrap_or_default();
+            let adapter = registry.get(&s.info.tool);
+            let id = s.info.id.clone();
+            sessions.insert(
+                id,
+                Session::restored(s.info, adapter, s.rows, s.cols, &output),
+            );
+        }
+    }
+
+    /// Make sure the tool's hooks are installed in `cwd`. Returns whether status will come
+    /// from hooks.
+    fn acquire_hooks(&self, adapter: &Arc<dyn Adapter>, cwd: &Path) -> bool {
+        let key = (adapter.id().to_string(), cwd.to_path_buf());
+        let target = self.hook_target();
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, _)) = hooks.get_mut(&key) {
+            // Re-install in case the file was edited meanwhile; the first guard cleans up.
+            if let Ok(Some(g)) = adapter.install_hooks(cwd, &target) {
+                g.disarm();
+            }
+            *count += 1;
+            return true;
+        }
+        match adapter.install_hooks(cwd, &target) {
+            Ok(Some(guard)) => {
+                if let Err(e) = self.store.add_hook_install(&key.0, cwd) {
+                    tracing::warn!("recording hook install failed: {e:#}");
+                }
+                hooks.insert(key, (1, guard));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(tool = %key.0, cwd = %cwd.display(), "installing hooks failed: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn release_hooks(&self, tool: &str, cwd: &Path) {
+        let key = (tool.to_string(), cwd.to_path_buf());
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((count, _)) = hooks.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            hooks.remove(&key); // dropping the guard removes the hooks
+            let _ = self.store.remove_hook_install(tool, cwd);
+        }
+    }
+
+    fn release_all_hooks(&self) {
+        let drained: Vec<_> = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for ((tool, cwd), _guard) in drained {
+            let _ = self.store.remove_hook_install(&tool, &cwd);
+        }
+    }
+
     fn all_sessions(&self) -> Vec<Arc<Session>> {
         self.sessions
             .lock()
@@ -179,7 +325,7 @@ impl Daemon {
 
         if let Request::Attach { id, cols, rows } = req {
             return match self.find(&id) {
-                Ok(session) => attach(session, rows, cols, reader, write).await,
+                Ok(session) => self.attach(session, rows, cols, reader, write).await,
                 Err(message) => {
                     write
                         .write_all(&encode_line(&Response::Error { message })?)
@@ -222,10 +368,22 @@ impl Daemon {
             Request::Resize { id, cols, rows } => match self.find(&id) {
                 Ok(s) => {
                     s.resize(rows, cols);
+                    self.save(&s);
                     Response::Ok
                 }
                 Err(message) => Response::Error { message },
             },
+            Request::Screen { id } => match self.find(&id) {
+                Ok(s) => Response::Screen {
+                    screen: s.snapshot(),
+                },
+                Err(message) => Response::Error { message },
+            },
+            Request::HookEvent {
+                session,
+                token,
+                payload,
+            } => self.hook_event(&session, &token, payload.as_bytes()),
             Request::Kill { id } => match self.find(&id) {
                 Ok(s) => {
                     s.kill();
@@ -240,6 +398,43 @@ impl Daemon {
             Request::Attach { .. } => Response::Error {
                 message: "attach is handled separately".into(),
             },
+        }
+    }
+
+    fn hook_event(&self, id: &str, token: &str, payload: &[u8]) -> Response {
+        if token != self.token {
+            return Response::Error {
+                message: "bad hook token".into(),
+            };
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        let Some(session) = session else {
+            return Response::Error {
+                message: format!("no session `{id}`"),
+            };
+        };
+        let Some(adapter) = &session.adapter else {
+            return Response::Ok;
+        };
+        match adapter.parse_hook(payload) {
+            Ok(ev) => {
+                tracing::debug!(session = %id, ?ev, "hook event");
+                if session.apply(ev) {
+                    self.save(&session);
+                }
+                Response::Ok
+            }
+            Err(e) => {
+                tracing::debug!(session = %id, "unparseable hook event: {e:#}");
+                Response::Error {
+                    message: format!("{e:#}"),
+                }
+            }
         }
     }
 
@@ -265,22 +460,31 @@ impl Daemon {
         if !cwd.is_dir() {
             anyhow::bail!("folder {} does not exist", cwd.display());
         }
-        let spec = adapter.launch(&LaunchOpts {
+        let mut spec = adapter.launch(&LaunchOpts {
             cwd: cwd.clone(),
             args,
         })?;
+        spec.env.insert(HOOK_TOKEN_ENV.into(), self.token.clone());
+        spec.env.insert(
+            HOME_ENV.into(),
+            self.paths.home.to_string_lossy().into_owned(),
+        );
         let id = self.fresh_id();
         let name = name.unwrap_or_else(|| {
             cwd.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| tool.clone())
         });
+        let uses_hooks = self.acquire_hooks(&adapter, &cwd);
         let dir = self.paths.scrollback_dir();
-        let session = Session::spawn(
+        let daemon = Arc::downgrade(self);
+        let spawned = Session::spawn(
             NewSession {
                 id: id.clone(),
                 name,
-                tool,
+                tool: tool.clone(),
+                adapter,
+                uses_hooks,
                 spec,
                 client_env: env,
                 rows,
@@ -290,9 +494,27 @@ impl Daemon {
                 if let Err(e) = s.flush_scrollback(&dir) {
                     tracing::warn!(session = %s.id, "flushing scrollback failed: {e:#}");
                 }
+                let Some(d) = daemon.upgrade() else { return };
+                if d.shutting_down.load(Ordering::SeqCst) {
+                    return; // already recorded as stopped
+                }
+                if s.uses_hooks {
+                    d.release_hooks(&s.tool, &s.cwd);
+                }
+                d.save(s);
             },
-        )?;
-        tracing::info!(session = %id, command = ?session.command, "session started");
+        );
+        let session = match spawned {
+            Ok(s) => s,
+            Err(e) => {
+                if uses_hooks {
+                    self.release_hooks(&tool, &cwd);
+                }
+                return Err(e);
+            }
+        };
+        tracing::info!(session = %id, command = ?session.command, uses_hooks, "session started");
+        self.save(&session);
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -311,58 +533,66 @@ impl Daemon {
     }
 }
 
-/// Raw attach: stream the agent's terminal to the client and the client's keys to the agent
-/// until the client disconnects (detach) or the agent exits.
-async fn attach<R, W>(
-    session: Arc<Session>,
-    rows: u16,
-    cols: u16,
-    mut reader: BufReader<R>,
-    mut write: W,
-) -> anyhow::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let start = session.attach(rows, cols);
-    let resp = Response::Attached {
-        session: session.info(),
-    };
-    write.write_all(&encode_line(&resp)?).await?;
-    write.write_all(&start.replay).await?;
-    if let Some(code) = start.exited {
-        write.write_all(exit_message(code).as_bytes()).await?;
-        return Ok(());
-    }
-
-    session.client_attached();
-    let _guard = DetachGuard(Arc::clone(&session));
-    tracing::info!(session = %session.id, "client attached");
-    let mut rx = start.rx;
-    let mut buf = vec![0u8; 8 * 1024];
-    loop {
-        tokio::select! {
-            n = reader.read(&mut buf) => match n {
-                Ok(0) | Err(_) => break,
-                Ok(n) => session.write_input(&buf[..n]),
-            },
-            msg = rx.recv() => match msg {
-                Ok(Output::Data(bytes)) => write.write_all(&bytes).await?,
-                Ok(Output::Exited(code)) => {
-                    write.write_all(exit_message(code).as_bytes()).await?;
-                    break;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let redraw = session.resync(&mut rx);
-                    write.write_all(&redraw).await?;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+impl Daemon {
+    /// Raw attach: stream the agent's terminal to the client and the client's keys to the agent
+    /// until the client disconnects (detach) or the agent exits.
+    async fn attach<R, W>(
+        &self,
+        session: Arc<Session>,
+        rows: u16,
+        cols: u16,
+        mut reader: BufReader<R>,
+        mut write: W,
+    ) -> anyhow::Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let start = session.attach(rows, cols);
+        let resp = Response::Attached {
+            session: session.info(),
+        };
+        write.write_all(&encode_line(&resp)?).await?;
+        write.write_all(&start.replay).await?;
+        if let Some(msg) = start.ended {
+            write.write_all(ended_message(&msg).as_bytes()).await?;
+            return Ok(());
         }
+
+        session.client_attached();
+        self.save(&session);
+        let _guard = DetachGuard(Arc::clone(&session));
+        tracing::info!(session = %session.id, "client attached");
+        let mut rx = start.rx;
+        let mut buf = vec![0u8; 8 * 1024];
+        loop {
+            tokio::select! {
+                n = reader.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => session.write_input(&buf[..n]),
+                },
+                msg = rx.recv() => match msg {
+                    Ok(Output::Data(bytes)) => write.write_all(&bytes).await?,
+                    Ok(Output::Exited(code)) => {
+                        let msg = match code {
+                            Some(c) => format!("session exited with code {c}"),
+                            None => "session was killed".into(),
+                        };
+                        write.write_all(ended_message(&msg).as_bytes()).await?;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let redraw = session.resync(&mut rx);
+                        write.write_all(&redraw).await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+        write.flush().await?;
+        tracing::info!(session = %session.id, "client detached");
+        Ok(())
     }
-    write.flush().await?;
-    tracing::info!(session = %session.id, "client detached");
-    Ok(())
 }
 
 struct DetachGuard(Arc<Session>);
@@ -373,9 +603,11 @@ impl Drop for DetachGuard {
     }
 }
 
-fn exit_message(code: Option<i32>) -> String {
-    match code {
-        Some(c) => format!("\r\n\x1b[0m[harness: session exited with code {c}]\r\n"),
-        None => "\r\n\x1b[0m[harness: session was killed]\r\n".to_string(),
-    }
+fn ended_message(msg: &str) -> String {
+    format!("\r\n\x1b[0m[harness: {msg}]\r\n")
+}
+
+/// Quote a path for `sh -c` (hook commands are run by a shell).
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }

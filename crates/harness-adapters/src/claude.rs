@@ -1,10 +1,36 @@
-//! Claude Code (`claude`). M0: plain launch. Hooks + status come in M1.
+//! Claude Code (`claude`).
+//!
+//! Status comes from Claude Code hooks, written to `.claude/settings.local.json` in the
+//! session's folder (Claude's own per-user, git-ignored settings file). Every other key in
+//! that file is left untouched, and our entries are removed again when the session ends.
 
-use harness_core::{Adapter, LaunchOpts, SpawnSpec};
+use harness_core::{Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, Status, StatusEvent};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Overrides the `claude` program (tests point it at the fake agent).
+pub const BIN_ENV: &str = "HARNESS_CLAUDE_BIN";
+
+/// Hook events we listen to, and the matcher each needs (tool events need one).
+const EVENTS: &[(&str, Option<&str>)] = &[
+    ("SessionStart", None),
+    ("UserPromptSubmit", None),
+    ("Notification", None),
+    ("Stop", None),
+    // After the user approves a permission prompt, the tool runs: back to "running".
+    ("PostToolUse", Some("*")),
+];
 
 pub struct Claude;
+
+fn program() -> String {
+    std::env::var(BIN_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "claude".into())
+}
 
 impl Adapter for Claude {
     fn id(&self) -> &str {
@@ -13,7 +39,7 @@ impl Adapter for Claude {
 
     fn launch(&self, opts: &LaunchOpts) -> anyhow::Result<SpawnSpec> {
         Ok(SpawnSpec {
-            program: "claude".into(),
+            program: program(),
             args: opts.args.clone(),
             env: BTreeMap::new(),
             cwd: opts.cwd.clone(),
@@ -22,10 +48,452 @@ impl Adapter for Claude {
 
     fn resume(&self, native_id: &str, cwd: &Path) -> Option<SpawnSpec> {
         Some(SpawnSpec {
-            program: "claude".into(),
+            program: program(),
             args: vec!["--resume".into(), native_id.into()],
             env: BTreeMap::new(),
             cwd: cwd.to_path_buf(),
         })
+    }
+
+    fn install_hooks(&self, cwd: &Path, hook: &HookTarget) -> anyhow::Result<Option<HookGuard>> {
+        install(cwd, hook)?;
+        let (cwd, hook) = (cwd.to_path_buf(), hook.clone());
+        Ok(Some(HookGuard::new(move || {
+            if let Err(e) = remove(&cwd, &hook) {
+                tracing::warn!(cwd = %cwd.display(), "removing Claude hooks failed: {e:#}");
+            }
+        })))
+    }
+
+    fn remove_hooks(&self, cwd: &Path, hook: &HookTarget) -> anyhow::Result<()> {
+        remove(cwd, hook)
+    }
+
+    fn parse_hook(&self, payload: &[u8]) -> anyhow::Result<StatusEvent> {
+        parse(payload)
+    }
+}
+
+fn settings_path(cwd: &Path) -> PathBuf {
+    cwd.join(".claude").join("settings.local.json")
+}
+
+/// Is this hook command one of ours (from any harness install, even an older binary path)?
+fn is_ours(command: &str) -> bool {
+    let c = command.trim_end();
+    c.ends_with(" hook-event") && c.contains("harness")
+}
+
+fn read_settings(path: &Path) -> anyhow::Result<Option<Map<String, Value>>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
+    };
+    if text.trim().is_empty() {
+        return Ok(Some(Map::new()));
+    }
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(m)) => Ok(Some(m)),
+        _ => anyhow::bail!(
+            "{} is not a JSON object; leaving it alone (no status hooks for this session)",
+            path.display()
+        ),
+    }
+}
+
+fn write_settings(path: &Path, settings: &Map<String, Value>) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(settings)?;
+    text.push('\n');
+    let tmp = path.with_extension("json.harness-tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Remove our entries from `settings["hooks"]`. Returns whether anything was removed.
+/// Event lists (and the `hooks` object) that only become empty because of us are dropped.
+fn strip_ours(settings: &mut Map<String, Value>) -> bool {
+    let Some(Value::Object(hooks)) = settings.get_mut("hooks") else {
+        return false;
+    };
+    let mut removed = false;
+    let mut emptied = Vec::new();
+    for (event, groups) in hooks.iter_mut() {
+        let Value::Array(groups) = groups else {
+            continue;
+        };
+        let before = groups.len();
+        groups.retain_mut(|group| {
+            let Some(Value::Array(list)) = group.get_mut("hooks") else {
+                return true;
+            };
+            let n = list.len();
+            list.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_ours)
+            });
+            if list.len() == n {
+                return true;
+            }
+            removed = true;
+            !list.is_empty()
+        });
+        if before > 0 && groups.is_empty() {
+            emptied.push(event.clone());
+        }
+    }
+    for e in emptied {
+        hooks.remove(&e);
+    }
+    if removed && hooks.is_empty() {
+        settings.remove("hooks");
+    }
+    removed
+}
+
+fn install(cwd: &Path, hook: &HookTarget) -> anyhow::Result<()> {
+    let path = settings_path(cwd);
+    let existing = read_settings(&path)?;
+    let existed = existing.is_some();
+    let mut settings = existing.unwrap_or_default();
+    // Back up the user's own version (not one that already has our hooks in it).
+    if existed && !strip_ours(&mut settings) {
+        std::fs::create_dir_all(&hook.backup_dir)?;
+        std::fs::copy(&path, backup_path(&path, &hook.backup_dir))?;
+    }
+
+    let hooks = settings
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(hooks) = hooks else {
+        anyhow::bail!("`hooks` in {} is not an object", path.display());
+    };
+    for (event, matcher) in EVENTS {
+        let groups = hooks
+            .entry(*event)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(groups) = groups else {
+            anyhow::bail!("`hooks.{event}` in {} is not a list", path.display());
+        };
+        let mut group = Map::new();
+        if let Some(m) = matcher {
+            group.insert("matcher".into(), Value::String((*m).into()));
+        }
+        group.insert(
+            "hooks".into(),
+            serde_json::json!([{ "type": "command", "command": hook.command, "timeout": 10 }]),
+        );
+        groups.push(Value::Object(group));
+    }
+
+    std::fs::create_dir_all(path.parent().unwrap_or(cwd))?;
+    write_settings(&path, &settings)?;
+    if !existed {
+        git_ignore_locally(cwd);
+    }
+    Ok(())
+}
+
+fn remove(cwd: &Path, hook: &HookTarget) -> anyhow::Result<()> {
+    let path = settings_path(cwd);
+    let Some(mut settings) = read_settings(&path)? else {
+        return Ok(());
+    };
+    if !strip_ours(&mut settings) {
+        return Ok(());
+    }
+    if settings.is_empty() {
+        // Only our hooks were in there: leave no trace.
+        std::fs::remove_file(&path)?;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir); // only succeeds if empty
+        }
+    } else {
+        // Unchanged apart from our hooks? Put the original text back byte for byte.
+        let backup = std::fs::read_to_string(backup_path(&path, &hook.backup_dir)).ok();
+        let original = backup.filter(|text| {
+            serde_json::from_str::<Value>(text).ok() == Some(Value::Object(settings.clone()))
+        });
+        match original {
+            Some(text) => {
+                let tmp = path.with_extension("json.harness-tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, &path)?;
+            }
+            None => write_settings(&path, &settings)?,
+        }
+    }
+    Ok(())
+}
+
+/// Where the user's own copy of a settings file is kept before we first edit it.
+fn backup_path(path: &Path, backup_dir: &Path) -> PathBuf {
+    let name: String = path
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    backup_dir.join(name.trim_start_matches('_'))
+}
+
+/// Claude Code normally git-ignores `settings.local.json` itself when it creates it. When we
+/// create it, make sure it can't show up in `git status` by adding it to the repo's local
+/// (never committed) exclude file.
+fn git_ignore_locally(cwd: &Path) {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    };
+    // Exit code 1 = inside a repo and not ignored.
+    match git(&["check-ignore", "-q", ".claude/settings.local.json"]) {
+        Some(out) if out.status.code() == Some(1) => {}
+        _ => return,
+    }
+    let Some(out) = git(&["rev-parse", "--git-path", "info/exclude"]) else {
+        return;
+    };
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rel.is_empty() {
+        return;
+    }
+    let exclude = cwd.join(rel);
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("**/.claude/settings.local.json\n");
+    if let Some(dir) = exclude.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&exclude, text);
+}
+
+fn parse(payload: &[u8]) -> anyhow::Result<StatusEvent> {
+    let v: Value = serde_json::from_slice(payload)?;
+    let str_field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+    let native_id = Some(str_field("session_id"))
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut ev = StatusEvent {
+        native_id,
+        ..Default::default()
+    };
+    match str_field("hook_event_name") {
+        "SessionStart" => ev.status = Some(Status::Idle),
+        "UserPromptSubmit" => ev.status = Some(Status::Running),
+        "Stop" => ev.status = Some(Status::Done),
+        "PostToolUse" => {
+            ev.status = Some(Status::Running);
+            ev.only_from = Some(Status::Waiting);
+        }
+        "Notification"
+            if notification_needs_user(str_field("notification_type"), str_field("message")) =>
+        {
+            ev.status = Some(Status::Waiting);
+        }
+        _ => {}
+    }
+    Ok(ev)
+}
+
+/// Claude also notifies when it has merely been idle at the prompt for a while; that's not
+/// "waiting for me" (the session already shows as done/idle).
+fn notification_needs_user(kind: &str, message: &str) -> bool {
+    match kind {
+        "permission_prompt" | "elicitation_dialog" => true,
+        "idle_prompt" | "auth_success" => false,
+        _ => !message
+            .to_ascii_lowercase()
+            .contains("waiting for your input"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(dir: &Path) -> HookTarget {
+        HookTarget {
+            command: "'/opt/bin/harness' hook-event".into(),
+            backup_dir: dir.join("backups"),
+        }
+    }
+
+    fn ev(json: &str) -> StatusEvent {
+        Claude.parse_hook(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn parses_hook_events() {
+        let e = ev(r#"{"session_id":"abc","hook_event_name":"SessionStart","source":"startup"}"#);
+        assert_eq!(e.status, Some(Status::Idle));
+        assert_eq!(e.native_id.as_deref(), Some("abc"));
+        assert_eq!(
+            ev(r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#).status,
+            Some(Status::Running)
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"Stop"}"#).status,
+            Some(Status::Done)
+        );
+        let e = ev(r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#);
+        assert_eq!(
+            (e.status, e.only_from),
+            (Some(Status::Running), Some(Status::Waiting))
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#).status,
+            Some(Status::Waiting)
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#).status,
+            Some(Status::Waiting)
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"Notification","message":"Claude is waiting for your input","notification_type":"idle_prompt"}"#).status,
+            None
+        );
+        assert_eq!(
+            ev(
+                r#"{"hook_event_name":"Notification","message":"Claude is waiting for your input"}"#
+            )
+            .status,
+            None
+        );
+        assert!(Claude.parse_hook(b"not json").is_err());
+    }
+
+    #[test]
+    fn install_preserves_user_settings_and_remove_restores_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let original = r#"{
+  "permissions": { "allow": ["Bash(ls)"] },
+  "hooks": {
+    "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ]
+  },
+  "model": "opus"
+}
+"#;
+        let path = settings_path(&cwd);
+        std::fs::write(&path, original).unwrap();
+        let t = target(dir.path());
+
+        let guard = Claude.install_hooks(&cwd, &t).unwrap().unwrap();
+        // Installing twice doesn't duplicate.
+        Claude.install_hooks(&cwd, &t).unwrap().unwrap().disarm();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["permissions"]["allow"][0], "Bash(ls)");
+        assert_eq!(v["model"], "opus");
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2, "{stop:?}");
+        assert_eq!(stop[0]["hooks"][0]["command"], "say done");
+        assert_eq!(stop[1]["hooks"][0]["command"], t.command);
+        assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
+        for (event, _) in EVENTS {
+            assert_eq!(
+                v["hooks"][*event].as_array().unwrap().len(),
+                if *event == "Stop" { 2 } else { 1 }
+            );
+        }
+        // Key order is kept.
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["permissions", "hooks", "model"]);
+        // The original was backed up.
+        let backups: Vec<_> = std::fs::read_dir(&t.backup_dir).unwrap().collect();
+        assert_eq!(backups.len(), 1);
+
+        // Claude itself edits the file while the session runs.
+        let mut v = v;
+        v["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push("Bash(git status)".into());
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+        drop(guard);
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut expected: Value = serde_json::from_str(original).unwrap();
+        expected["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push("Bash(git status)".into());
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn untouched_settings_come_back_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let original = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
+        std::fs::write(settings_path(&cwd), original).unwrap();
+        let t = target(dir.path());
+        let first = Claude.install_hooks(&cwd, &t).unwrap().unwrap();
+        // A second session in the same folder re-installs; the backup must stay pristine.
+        Claude.install_hooks(&cwd, &t).unwrap().unwrap().disarm();
+        drop(first);
+        assert_eq!(
+            std::fs::read_to_string(settings_path(&cwd)).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn creates_and_then_deletes_settings_when_none_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let t = target(dir.path());
+        let guard = Claude.install_hooks(&cwd, &t).unwrap().unwrap();
+        assert!(settings_path(&cwd).exists());
+        drop(guard);
+        assert!(!settings_path(&cwd).exists());
+        assert!(!cwd.join(".claude").exists());
+    }
+
+    #[test]
+    fn stale_hooks_from_another_binary_path_are_replaced_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let old = HookTarget {
+            command: "'/old/place/harness' hook-event".into(),
+            backup_dir: dir.path().join("b"),
+        };
+        Claude.install_hooks(&cwd, &old).unwrap().unwrap().disarm();
+        let t = target(dir.path());
+        Claude.install_hooks(&cwd, &t).unwrap().unwrap().disarm();
+        let text = std::fs::read_to_string(settings_path(&cwd)).unwrap();
+        assert!(!text.contains("/old/place"), "{text}");
+        Claude.remove_hooks(&cwd, &t).unwrap();
+        assert!(!settings_path(&cwd).exists());
+    }
+
+    #[test]
+    fn leaves_invalid_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        std::fs::write(settings_path(&cwd), "{ oops").unwrap();
+        assert!(Claude.install_hooks(&cwd, &target(dir.path())).is_err());
+        assert_eq!(
+            std::fs::read_to_string(settings_path(&cwd)).unwrap(),
+            "{ oops"
+        );
     }
 }

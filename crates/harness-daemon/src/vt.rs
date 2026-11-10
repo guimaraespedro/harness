@@ -1,6 +1,7 @@
 //! Terminal emulation for session output. The rest of the daemon only talks to the
 //! [`VirtualTerminal`] trait so the emulator (vt100 today) can be swapped.
 
+use harness_core::ScreenSnapshot;
 use std::num::NonZeroU16;
 
 /// Number of scrollback lines kept per session.
@@ -16,6 +17,10 @@ pub trait VirtualTerminal: Send {
     fn replay(&self, with_scrollback: bool) -> Vec<u8>;
     /// Plain text of the visible screen (for tests, previews, `ls`).
     fn text(&self) -> String;
+    /// The visible screen with colours, for the dashboard preview.
+    fn snapshot(&self) -> ScreenSnapshot;
+    /// Current (rows, cols).
+    fn size(&self) -> (u16, u16);
 }
 
 pub struct Vt100Terminal {
@@ -80,6 +85,22 @@ impl VirtualTerminal for Vt100Terminal {
     fn text(&self) -> String {
         self.parser.screen().contents()
     }
+
+    fn snapshot(&self) -> ScreenSnapshot {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        ScreenSnapshot {
+            rows: rows.get(),
+            cols: cols.get(),
+            formatted: screen.contents_formatted(),
+            cursor: screen.cursor_position(),
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.parser.screen().size();
+        (rows.get(), cols.get())
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +144,20 @@ mod tests {
         vt.process(b"\x1b[>5u\x1b[>4;2mready");
         let replay = String::from_utf8(vt.replay(true)).unwrap();
         assert!(replay.ends_with("\x1b[>5u\x1b[>4;2m"), "{replay:?}");
+    }
+
+    #[test]
+    fn snapshot_redraws_screen_with_colours() {
+        let mut vt = Vt100Terminal::new(4, 20);
+        vt.process(b"plain\r\n\x1b[32mgreen\x1b[0m");
+        let snap = vt.snapshot();
+        assert_eq!((snap.rows, snap.cols, snap.cursor), (4, 20, (1, 5)));
+        let client = feed(4, 20, snap.formatted.as_bytes());
+        assert_eq!(client.screen().contents(), vt.text());
+        assert_eq!(
+            client.screen().cell(1, 0).unwrap().fgcolor(),
+            vt100::Color::Idx(2)
+        );
     }
 
     #[test]
