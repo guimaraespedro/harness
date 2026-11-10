@@ -20,6 +20,7 @@ pub trait VirtualTerminal: Send {
 
 pub struct Vt100Terminal {
     parser: vt100::Parser,
+    modes: crate::modes::ModeTracker,
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -30,6 +31,7 @@ impl Vt100Terminal {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
             parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
+            modes: Default::default(),
         }
     }
 }
@@ -37,6 +39,7 @@ impl Vt100Terminal {
 impl VirtualTerminal for Vt100Terminal {
     fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+        self.modes.process(bytes);
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -70,6 +73,7 @@ impl VirtualTerminal for Vt100Terminal {
         }
         out.push_str(&screen.attributes_formatted());
         out.push_str(&screen.input_mode_formatted());
+        out.push_str(&self.modes.replay());
         out.into_bytes()
     }
 
@@ -111,6 +115,14 @@ mod tests {
             vt100::capture::BasicFormattedCaptureRange::Full(&mut Default::default()),
         );
         assert!(full.contains("line 01"));
+    }
+
+    #[test]
+    fn replay_restores_keyboard_modes() {
+        let mut vt = Vt100Terminal::new(5, 20);
+        vt.process(b"\x1b[>5u\x1b[>4;2mready");
+        let replay = String::from_utf8(vt.replay(true)).unwrap();
+        assert!(replay.ends_with("\x1b[>5u\x1b[>4;2m"), "{replay:?}");
     }
 
     #[test]

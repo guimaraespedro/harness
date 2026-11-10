@@ -8,9 +8,14 @@ Places where SPEC.md / CLAUDE.md left room, and what was picked.
   response line. `attach` then switches that connection to raw bytes both ways. Window
   resizes during attach go on a separate short connection (`resize` request), so the raw
   stream never needs framing.
-- **Detach key.** `Ctrl-]` (byte `0x1d`). The kitty-keyboard (`ESC[93;5u`) and xterm
-  modifyOtherKeys (`ESC[27;5;93~`) encodings of `Ctrl-]` also detach, because agents may turn
-  those keyboard modes on.
+- **Detach key.** `Ctrl-]` (byte `0x1d`). Agents (Claude Code included) switch on the kitty
+  keyboard protocol and xterm modifyOtherKeys, and then terminals send `Ctrl-]` as an escape
+  sequence instead. Every variant of those encodings is parsed (alternate-key fields, press/repeat
+  events, caps/num lock bits, non-US layouts via the base-layout key); key releases are ignored.
+- **Keyboard modes across detach/reattach.** On detach the client pops the kitty keyboard
+  stack and turns modifyOtherKeys and focus reporting off, so the shell gets a normal
+  terminal back. The daemon tracks those modes from the agent's output (vt100 doesn't) and
+  re-sends them on reattach.
 - **What reattach shows.** The daemon keeps a vt100 screen per session (10,000 lines of
   scrollback). On attach it resizes the session to the client's window, prints the scrollback
   as plain lines (so it lands in your terminal's own scrollback; scroll up as usual), then the

@@ -302,6 +302,44 @@ fn session_survives_detach_client_exit_and_reattach() {
     assert_eq!(only_session(&env)["state"]["state"], "running");
 }
 
+/// Claude Code turns on the kitty keyboard protocol (flags 5 = report alternate keys) and
+/// modifyOtherKeys, so terminals like iTerm2 send Ctrl-] as an escape sequence.
+#[test]
+fn detach_works_in_extended_keyboard_modes_and_modes_survive_reattach() {
+    let env = TestEnv::new();
+    for detach_key in ["\x1b[93::93;5u", "\x1b[93;5u", "\x1b[27;5;93~"] {
+        let mut t = if env.sessions().is_empty() {
+            env.terminal(&["new", "fakeagent"])
+        } else {
+            let id = only_session(&env)["id"].as_str().unwrap().to_string();
+            env.terminal(&["attach", &id])
+        };
+        t.wait_for("> ");
+        t.type_text("keyboard\r");
+        t.wait_for("keyboard modes on");
+        t.type_text(detach_key);
+        assert!(t.wait_exit().success(), "{detach_key:?} did not detach");
+        let raw = t.raw_text();
+        assert!(raw.contains("detached from"), "{raw}");
+        // Detaching hands the shell back a terminal in normal keyboard mode.
+        let after = &raw[raw.rfind("keyboard modes on").unwrap()..];
+        assert!(after.contains("\x1b[<99u") && after.contains("\x1b[>4;0m"));
+    }
+
+    // Reattach: the agent's keyboard modes are switched back on for the new terminal.
+    let id = only_session(&env)["id"].as_str().unwrap().to_string();
+    let mut t = env.terminal(&["attach", &id]);
+    t.wait_for("keyboard modes on");
+    let raw = t.raw_text();
+    assert!(
+        raw.contains("\x1b[>5u") && raw.contains("\x1b[>4;2m"),
+        "{raw:?}"
+    );
+    t.type_text("\x1b[93::93;5u");
+    assert!(t.wait_exit().success());
+    assert_eq!(only_session(&env)["state"]["state"], "running");
+}
+
 #[test]
 fn agent_keeps_running_when_terminal_window_closes() {
     let env = TestEnv::new();

@@ -4,6 +4,8 @@
 //! - `work N`   pretend to work for N seconds (prints progress), then `done`
 //! - `lines N`  print N numbered lines (`line 0001` …) to fill scrollback
 //! - `exit [C]` exit with code C (default 0)
+//! - `keyboard` switch on the extended keyboard modes Claude Code uses (kitty protocol
+//!   flags 5, modifyOtherKeys 2, focus reporting)
 //! - anything else is echoed back as `echo: <text>`
 //!
 //! Flags: `--resume <id>` prints `resumed <id>` instead of a fresh banner.
@@ -44,6 +46,10 @@ fn main() {
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 println!("done");
+            }
+            (Some("keyboard"), _) => {
+                print!("\x1b[>5u\x1b[>4;2m\x1b[?1004h");
+                println!("keyboard modes on");
             }
             (Some("lines"), n) => {
                 let count: u32 = n.and_then(|n| n.parse().ok()).unwrap_or(10);
