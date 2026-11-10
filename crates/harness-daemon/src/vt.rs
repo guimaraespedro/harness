@@ -1,0 +1,125 @@
+//! Terminal emulation for session output. The rest of the daemon only talks to the
+//! [`VirtualTerminal`] trait so the emulator (vt100 today) can be swapped.
+
+use std::num::NonZeroU16;
+
+/// Number of scrollback lines kept per session.
+pub const SCROLLBACK_LINES: usize = 10_000;
+
+pub trait VirtualTerminal: Send {
+    /// Feed raw output from the agent.
+    fn process(&mut self, bytes: &[u8]);
+    fn resize(&mut self, rows: u16, cols: u16);
+    /// Escape sequences that, written to a fresh terminal of the same size, reproduce the
+    /// scrollback (if `with_scrollback` and the main screen is active), the visible
+    /// screen, cursor and input modes.
+    fn replay(&self, with_scrollback: bool) -> Vec<u8>;
+    /// Plain text of the visible screen (for tests, previews, `ls`).
+    fn text(&self) -> String;
+}
+
+pub struct Vt100Terminal {
+    parser: vt100::Parser,
+}
+
+fn nz(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
+}
+
+impl Vt100Terminal {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
+        }
+    }
+}
+
+impl VirtualTerminal for Vt100Terminal {
+    fn process(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.parser.set_size(nz(rows), nz(cols));
+    }
+
+    fn replay(&self, with_scrollback: bool) -> Vec<u8> {
+        let screen = self.parser.screen();
+        let mut out = String::new();
+        // Start from a known state: default attributes, cursor visible.
+        out.push_str("\x1b[0m");
+        if screen.alternate_screen() {
+            out.push_str("\x1b[?1049h");
+            out.push_str(&screen.contents_formatted());
+        } else if with_scrollback {
+            // Print scrollback + visible rows as plain lines. The final `rows` lines land
+            // on the visible screen; everything above flows into the client terminal's own
+            // scrollback, so the user can scroll up with their terminal as usual.
+            let mut text = String::new();
+            let mut state = vt100::capture::BasicFormattedCaptureState::new();
+            // Writing into a String can't fail.
+            let _ = screen.write_contents_formatted_basic(
+                &mut text,
+                vt100::capture::BasicFormattedCaptureRange::Full(&mut state),
+            );
+            out.push_str(&text.replace('\n', "\r\n"));
+            out.push_str("\x1b[0m");
+            out.push_str(&screen.cursor_state_formatted());
+        } else {
+            out.push_str(&screen.contents_formatted());
+        }
+        out.push_str(&screen.attributes_formatted());
+        out.push_str(&screen.input_mode_formatted());
+        out.into_bytes()
+    }
+
+    fn text(&self) -> String {
+        self.parser.screen().contents()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(rows: u16, cols: u16, data: &[u8]) -> vt100::Parser {
+        let mut p = vt100::Parser::new(nz(rows), nz(cols), 1000);
+        p.process(data);
+        p
+    }
+
+    #[test]
+    fn replay_reproduces_screen_and_scrollback() {
+        let mut vt = Vt100Terminal::new(5, 20);
+        let mut data = String::new();
+        for i in 1..=12 {
+            data.push_str(&format!("line {i:02}\r\n"));
+        }
+        data.push_str("\x1b[31m> \x1b[0mtyping");
+        vt.process(data.as_bytes());
+
+        let client = feed(5, 20, &vt.replay(true));
+        assert_eq!(client.screen().contents(), vt.text());
+        assert_eq!(
+            client.screen().cursor_position(),
+            vt.parser.screen().cursor_position()
+        );
+        assert_eq!(client.screen().scrollback_len(), 8);
+        let mut full = String::new();
+        let _ = client.screen().write_contents_formatted_basic(
+            &mut full,
+            vt100::capture::BasicFormattedCaptureRange::Full(&mut Default::default()),
+        );
+        assert!(full.contains("line 01"));
+    }
+
+    #[test]
+    fn replay_alternate_screen() {
+        let mut vt = Vt100Terminal::new(5, 20);
+        vt.process(b"before\r\n\x1b[?1049h\x1b[2;3Hfull screen app");
+        let client = feed(5, 20, &vt.replay(true));
+        assert!(client.screen().alternate_screen());
+        assert_eq!(client.screen().contents(), vt.text());
+        assert_eq!(client.screen().cursor_position(), (1, 17));
+    }
+}

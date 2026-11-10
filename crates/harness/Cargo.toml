@@ -1,0 +1,30 @@
+[package]
+name = "harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-core.workspace = true
+harness-daemon.workspace = true
+harness-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+serde_json.workspace = true
+libc.workspace = true
