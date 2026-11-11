@@ -17,6 +17,72 @@ The binary is `target/release/harness`. To use it as plain `harness` from anywhe
 cargo install --path crates/harness
 ```
 
+## How to try it — M3: MCP servers
+
+**Before you start (once):** stop the old background process and install the new build.
+This ends any sessions that are still running.
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+```
+
+1. **See every MCP server you've configured**, across Claude Code, Codex, Gemini CLI and
+   OpenCode, from one of your project folders:
+
+   ```sh
+   cd ~/some/project
+   harness mcp
+   ```
+
+   It waits for the checks (a few seconds; up to 30 s for a server started through
+   `npx`/`uvx` that's being downloaded) and prints a table: name, status, tool count, type
+   (stdio / http / sse), command or URL, which tool + scope it comes from, and how long the
+   check took. Under it, the exact config file for each server. Status is
+   - `✓ ok` — it started (or answered) and listed its tools,
+   - `⚠ needs auth` — it wants a login (e.g. Sentry, Linear). harness never logs in for you
+     and doesn't use the login your tool saved, so these stay ⚠ even if they work in Claude,
+   - `✗ failing` — with the error underneath,
+   - `– off` — switched off in that tool's config (not checked).
+
+   Compare with `claude mcp list` / `codex mcp list`: the same servers, the same tool counts.
+   `harness mcp --tools` also lists each server's tools.
+
+2. **A deliberately broken server shows ✗ with its error.** In a throwaway folder (this
+   doesn't touch your real config):
+
+   ```sh
+   mkdir -p /tmp/mcp-test && cd /tmp/mcp-test
+   echo '{"mcpServers": {"broken-db": {"command": "sh", "args": ["-c", "echo cannot reach the database >&2; exit 1"]}}}' > .mcp.json
+   harness mcp
+   ```
+
+   `broken-db` shows `✗ failing`, and under it *"the server exited … before answering"* and
+   *"cannot reach the database"*. (Delete the folder afterwards: `rm -rf /tmp/mcp-test`.)
+
+3. **In the dashboard:** start a session and open the dashboard.
+
+   ```sh
+   cd ~/some/project
+   harness new claude --detach
+   harness
+   ```
+
+   The **MCP bar** (above the keys) shows the servers *that session* loads, e.g.
+   `✓ github (42)  ⚠ sentry (needs auth)  ✗ local-db`. Select a Codex session and it shows
+   Codex's servers instead.
+
+4. **The MCP screen:** press `m`. Every server from every tool, in a table, with a summary
+   line (`12 servers · 9 ok · 1 needs auth · 2 failing`). `↑`/`↓` to select, `Enter` shows a
+   server's details: where it's configured, which sessions use it, its tools (name +
+   description), or the full error if it's failing. `R` re-runs every check. `Esc` goes
+   back (twice to get back to the sessions).
+
+5. **Your MCP config is never edited.** harness only reads `~/.claude.json`, `.mcp.json`,
+   `~/.codex/config.toml`, `~/.gemini/settings.json`, OpenCode's `opencode.json` etc. Checks
+   run when the background process starts, every 10 minutes, and when you press `R` (or run
+   `harness mcp --refresh`).
+
 ## How to try it — M2: any AI tool
 
 **Before you start (once):** stop the old background process and install the new build.
@@ -208,5 +274,6 @@ Extras:
 cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-Tests never call a real AI CLI; they use `crates/fakeagent`. Design notes: `CLAUDE.md`,
+Tests never call a real AI CLI or MCP server; they use `crates/fakeagent` (`fakeagent`, a
+fake agent CLI, and `fakemcp`, a tiny MCP server over stdio, HTTP and SSE). Design notes: `CLAUDE.md`,
 choices made along the way: `DECISIONS.md`.

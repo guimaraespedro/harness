@@ -231,3 +231,86 @@ aren't installed on this machine, so they're verified only through the fake agen
   without the matching `*_args` is an error. A custom tool with a built-in's name replaces
   the built-in.
 - Custom tools have no hooks: running while output arrived in the last 3 s, else idle.
+
+## M3
+
+### Where MCP config is read (read-only)
+
+Each adapter's `mcp_sources` lists every file its CLI reads for a session in a folder, in
+increasing precedence. Nothing outside the adapters knows these paths.
+
+- **Claude Code** (checked with `claude mcp list`, 2.1.322, using a throwaway
+  `CLAUDE_CONFIG_DIR`): user scope `~/.claude.json` → `mcpServers`; project scope `.mcp.json`
+  in the session's folder **and every folder above it** (confirmed: Claude reads them all);
+  local scope `~/.claude.json` → `projects["<git root>"].mcpServers` (confirmed: keyed by the
+  git root, not the subfolder). `$CLAUDE_CONFIG_DIR` moves `.claude.json`. `${VAR}` and
+  `${VAR:-default}` are expanded. Servers in that project's `disabledMcpjsonServers` are left
+  out (Claude hides them); `disabledMcpServers` shows them as off.
+- **Codex** (checked with `codex mcp list`, 0.167.1, throwaway `CODEX_HOME`):
+  `$CODEX_HOME/config.toml` (default `~/.codex`), plus `.codex/config.toml` in every folder
+  from the git root down to the session's folder, **only if the project is trusted**
+  (`projects."<path>".trust_level = "trusted"`), as Codex does. `bearer_token_env_var`,
+  `http_headers` and `env_http_headers` become request headers; `enabled = false` = off.
+- **Gemini CLI** (from its docs; not installed here): `~/.gemini/settings.json` and
+  `<folder>/.gemini/settings.json`, comments allowed. `httpUrl` = Streamable HTTP, `url` =
+  SSE (unless `type: "http"`). `$VAR`/`${VAR}` expanded. `mcp.excluded` / `mcp.allowed` turn
+  servers off.
+- **OpenCode** (from 1.19.5's config loader; not installed here):
+  `~/.config/opencode/{config.json,opencode.json,opencode.jsonc}` (or `$XDG_CONFIG_HOME`),
+  `$OPENCODE_CONFIG`, then `opencode.json(c)` and `.opencode/opencode.json(c)` from the git
+  root down to the folder. `{env:VAR}` expanded. An entry that is only `{"enabled": false}`
+  switches off a server defined in an earlier file.
+- **Custom tools** have no MCP config.
+- **Not read (on purpose, for now):** Claude's enterprise `managed-mcp.json` and
+  plugin-provided servers, Claude Desktop, Gemini extensions and system settings,
+  `OPENCODE_CONFIG_CONTENT`, OpenCode `{file:…}` substitution, Codex `http_headers_helper`.
+  Claude project servers waiting for approval are listed like approved ones (approval lives
+  in several settings files; only explicit rejections are honoured).
+- **Which folders:** user config, plus project config for every session's folder and the
+  folder the dashboard / `harness mcp` was started in.
+
+### The list
+
+- **Merging.** Servers defined *identically* (same name, command/URL, args, env, headers) in
+  several places are one row, with every origin listed ("claude user +1"). Same name but a
+  different definition = separate rows. Rows are sorted by name.
+- **"Used by"** = sessions whose tool, in their folder, ends up with that exact definition
+  (after precedence; switched-off servers don't count). Shown in the detail view (the table
+  keeps the spec's columns) and drives the MCP bar.
+- **MCP bar:** the selected session's servers (off ones hidden), cut to fit with `+N more`.
+  No session selected → all servers.
+- **Keys on the MCP screen:** `↑↓`/`jk` select, `Enter` details (`↑↓` scroll there), `R`
+  re-check all, `Esc`/`q`/`m` back. `q` goes back rather than quitting, since the screen
+  is a sub-view.
+- **`harness mcp [--refresh] [--json] [--tools]`** prints the same as text (CLAUDE.md lists an
+  `mcp` subcommand). It waits up to 2 minutes for checks that are still running.
+
+### Health checks
+
+- **What a check is:** rmcp 3.9 client → `initialize` → `tools/list` (all pages) → hang up.
+  Servers that don't advertise tools count as ok with 0 tools. Timeout 30 s for local servers
+  (first `npx`/`uvx` run downloads the package), 15 s for remote ones. At most 6 at once.
+- **When:** daemon start, every 10 minutes, `R` / `--refresh`, and right away for a server
+  seen for the first time. Results live in the daemon's memory (not the database).
+- **Local servers** run with harness's own environment (the one the daemon was started
+  with) plus the config's `env`, in the project folder for project/local-scope servers and
+  the home folder for user-scope ones. Each runs in its own process group, which is ended
+  (SIGTERM, then SIGKILL after 2 s) when the check finishes, times out, or the daemon stops,
+  so `npx`'s `node` child doesn't linger. Up to 16 KB of stderr is kept for the error
+  message. **Uncertain:** Codex starts local servers with a reduced environment; harness
+  doesn't imitate that, so a server relying on a variable Codex wouldn't pass could show ✓
+  here and fail in Codex.
+- **Needs auth** = a remote server answers 401/403 (with or without a `WWW-Authenticate`
+  challenge). harness never logs in and doesn't read tokens the tools saved (Claude and
+  Codex keep OAuth logins in the keychain), so OAuth servers show ⚠ even if they work inside
+  the tool. **Known gap:** a *local* server that needs a login (e.g. `npx mcp-remote <url>`,
+  a local proxy for an OAuth server) can't be told apart from a broken one, and
+  `mcp-remote` may open a browser window asking you to log in when harness starts it for a
+  check.
+- **SSE:** rmcp 3.9 dropped its legacy SSE client, so harness has a small one (GET the
+  stream, wait for `endpoint`, POST requests there). OpenCode's `remote` servers are checked
+  as Streamable HTTP only (OpenCode itself falls back to SSE).
+- **TLS** uses the system's (macOS keychain) trust store via native-tls, so corporate CAs
+  work and no extra crypto library is built.
+- Tests run every check against `fakemcp` (stdio, Streamable HTTP, SSE, 401s, crashes,
+  hangs, paging), never a real server.
