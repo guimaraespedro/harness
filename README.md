@@ -8,7 +8,7 @@ are done and which are waiting for you, across all your projects. Closing the wi
 doesn't stop them.
 
 ```
-┌ harness ─ [hevy] [side-proj] ─────────────────────────────────────────┐
+┌ harness ─ [proj-1] [side-proj] ─────────────────────────────────────────┐
 │ SESSIONS                     │ PREVIEW: fix-login (claude · opus)     │
 │ ! migrate-db    claude  ⚠    │ > Reading src/auth/login.ts…           │
 │ ● fix-login     claude  2m   │ > Editing 3 files                      │
