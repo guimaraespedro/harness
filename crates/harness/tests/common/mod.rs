@@ -56,15 +56,22 @@ impl TestEnv {
         }
     }
 
-    /// Like `new`, but `harness new claude` runs the fake agent instead of Claude Code (it
-    /// goes through the real Claude adapter, hooks included).
-    pub fn with_fake_claude() -> Self {
+    /// Like `new`, but `harness new claude|codex|gemini|opencode` run the fake agent
+    /// instead of the real CLI. They go through the real adapters, hooks included; the
+    /// fake agent fires each CLI's hooks the way that CLI would.
+    pub fn with_fake_tools() -> Self {
         let mut env = Self::new();
-        env.env.push((
-            "HARNESS_CLAUDE_BIN".into(),
-            fakeagent_bin().to_string_lossy().into_owned(),
-        ));
+        for tool in ["CLAUDE", "CODEX", "GEMINI", "OPENCODE"] {
+            env.env.push((
+                format!("HARNESS_{tool}_BIN"),
+                fakeagent_bin().to_string_lossy().into_owned(),
+            ));
+        }
         env
+    }
+
+    pub fn with_fake_claude() -> Self {
+        Self::with_fake_tools()
     }
 
     pub fn cmd(&self, args: &[&str]) -> std::process::Output {

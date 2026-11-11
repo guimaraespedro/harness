@@ -33,3 +33,5 @@ tempfile = "3"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "underline-color"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 insta = "1"
+sha2 = "0.10"
+toml = "0.8"

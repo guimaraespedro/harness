@@ -6,7 +6,8 @@ use harness_adapters::Registry;
 use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::encode_line;
 use harness_core::{
-    Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionState, HOOK_TOKEN_ENV,
+    shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
+    SessionState, HOOK_TOKEN_ENV,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
@@ -61,6 +62,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         shutdown: Notify::new(),
     });
     daemon.cleanup_stale_hooks();
+    // Files generated for sessions of a previous run; those sessions are gone.
+    let _ = std::fs::remove_dir_all(paths.run_dir());
     daemon.restore_sessions();
 
     let flusher = {
@@ -147,11 +150,11 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
 
 impl Daemon {
     fn hook_target(&self) -> HookTarget {
-        let exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "harness".into());
         HookTarget {
-            command: format!("{} hook-event", shell_quote(&exe)),
+            command: format!(
+                "{} hook-event",
+                shell_quote(&harness_exe().to_string_lossy())
+            ),
             backup_dir: self.paths.backups_dir(),
         }
     }
@@ -356,10 +359,25 @@ impl Daemon {
                 args,
                 cwd,
                 name,
+                model,
+                prompt,
                 env,
                 cols,
                 rows,
-            } => match self.new_session(tool, args, cwd, name, env, cols, rows) {
+            } => match self.new_session(
+                tool,
+                LaunchOpts {
+                    cwd,
+                    args,
+                    model,
+                    prompt,
+                    env,
+                    hook: None,
+                },
+                name,
+                cols,
+                rows,
+            ) {
                 Ok(s) => Response::Created { session: s.info() },
                 Err(e) => Response::Error {
                     message: format!("{e:#}"),
@@ -438,14 +456,11 @@ impl Daemon {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_session(
         self: &Arc<Self>,
         tool: String,
-        args: Vec<String>,
-        cwd: std::path::PathBuf,
+        mut opts: LaunchOpts,
         name: Option<String>,
-        env: BTreeMap<String, String>,
         cols: u16,
         rows: u16,
     ) -> anyhow::Result<Arc<Session>> {
@@ -457,27 +472,41 @@ impl Daemon {
                 registry.ids().join(", ")
             )
         })?;
+        let cwd = opts.cwd.clone();
         if !cwd.is_dir() {
             anyhow::bail!("folder {} does not exist", cwd.display());
         }
-        let mut spec = adapter.launch(&LaunchOpts {
-            cwd: cwd.clone(),
-            args,
-        })?;
+        let id = self.fresh_id();
+        let run_dir = self.paths.run_dir().join(&id);
+        create_private_dir(&self.paths.run_dir())?;
+        opts.hook = Some(SessionHook {
+            program: harness_exe(),
+            session_id: id.clone(),
+            token: self.token.clone(),
+            run_dir: run_dir.clone(),
+        });
+        let mut spec = match adapter.launch(&opts) {
+            Ok(spec) => spec,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return Err(e);
+            }
+        };
         spec.env.insert(HOOK_TOKEN_ENV.into(), self.token.clone());
         spec.env.insert(
             HOME_ENV.into(),
             self.paths.home.to_string_lossy().into_owned(),
         );
-        let id = self.fresh_id();
         let name = name.unwrap_or_else(|| {
             cwd.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| tool.clone())
         });
-        let uses_hooks = self.acquire_hooks(&adapter, &cwd);
+        let folder_hooks = self.acquire_hooks(&adapter, &cwd);
+        let uses_hooks = folder_hooks || spec.launch_hooks;
         let dir = self.paths.scrollback_dir();
         let daemon = Arc::downgrade(self);
+        let cleanup_dir = run_dir.clone();
         let spawned = Session::spawn(
             NewSession {
                 id: id.clone(),
@@ -486,7 +515,7 @@ impl Daemon {
                 adapter,
                 uses_hooks,
                 spec,
-                client_env: env,
+                client_env: opts.env,
                 rows,
                 cols,
             },
@@ -494,11 +523,12 @@ impl Daemon {
                 if let Err(e) = s.flush_scrollback(&dir) {
                     tracing::warn!(session = %s.id, "flushing scrollback failed: {e:#}");
                 }
+                let _ = std::fs::remove_dir_all(&cleanup_dir);
                 let Some(d) = daemon.upgrade() else { return };
                 if d.shutting_down.load(Ordering::SeqCst) {
                     return; // already recorded as stopped
                 }
-                if s.uses_hooks {
+                if folder_hooks {
                     d.release_hooks(&s.tool, &s.cwd);
                 }
                 d.save(s);
@@ -507,9 +537,10 @@ impl Daemon {
         let session = match spawned {
             Ok(s) => s,
             Err(e) => {
-                if uses_hooks {
+                if folder_hooks {
                     self.release_hooks(&tool, &cwd);
                 }
+                let _ = std::fs::remove_dir_all(&run_dir);
                 return Err(e);
             }
         };
@@ -607,7 +638,7 @@ fn ended_message(msg: &str) -> String {
     format!("\r\n\x1b[0m[harness: {msg}]\r\n")
 }
 
-/// Quote a path for `sh -c` (hook commands are run by a shell).
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// The harness binary, which hooks run as `harness hook-event`.
+fn harness_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("harness"))
 }

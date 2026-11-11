@@ -18,7 +18,8 @@ use tokio::sync::broadcast;
 pub const RAW_SCROLLBACK_BYTES: usize = 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 4096;
 
-/// Tools without hooks: "running" while output arrived this recently.
+/// Tools without hooks (or whose hooks haven't reported yet): "running" while output
+/// arrived this recently.
 const ACTIVITY_WINDOW: Duration = Duration::from_secs(3);
 /// Tools with hooks: a "running" session with no output for this long was most likely
 /// interrupted (Claude Code fires no hook when you press Esc); show it as idle.
@@ -42,6 +43,9 @@ struct Activity {
     status: Status,
     since: u64,
     native_id: Option<String>,
+    /// A hook event has arrived, so the hooks work. Until then (and forever if the CLI
+    /// skips them, e.g. Gemini in an untrusted folder), status comes from output activity.
+    hooks_seen: bool,
     last_output: Instant,
     last_output_secs: u64,
 }
@@ -255,6 +259,7 @@ impl Session {
                 status: info.status,
                 since: info.status_since,
                 native_id: info.native_id,
+                hooks_seen: false,
                 last_output: Instant::now(),
                 last_output_secs: info.status_since,
             }),
@@ -295,7 +300,7 @@ impl Session {
     fn effective_status(&self) -> (Status, u64) {
         let a = lock(&self.activity);
         let quiet = a.last_output.elapsed();
-        if !self.uses_hooks {
+        if !self.uses_hooks || !a.hooks_seen {
             let st = if quiet < ACTIVITY_WINDOW {
                 Status::Running
             } else {
@@ -330,7 +335,8 @@ impl Session {
     pub fn apply(&self, ev: StatusEvent) -> bool {
         let attached = self.attached.load(Ordering::SeqCst) > 0;
         let mut a = lock(&self.activity);
-        let mut changed = false;
+        let mut changed = !a.hooks_seen;
+        a.hooks_seen = true;
         if let Some(id) = ev.native_id {
             if a.native_id.as_deref() != Some(id.as_str()) {
                 a.native_id = Some(id);

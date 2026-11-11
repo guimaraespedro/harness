@@ -5,25 +5,90 @@ use crate::session::Status;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// What the user asked for when starting a session.
+/// What the user asked for when starting (or resuming) a session.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOpts {
     pub cwd: PathBuf,
     /// Extra arguments passed straight to the CLI.
     pub args: Vec<String>,
+    /// Model to use (the CLI's own name for it), if not the CLI's default.
+    pub model: Option<String>,
+    /// First prompt to send, if any.
+    pub prompt: Option<String>,
+    /// The environment the agent will run with. Read-only: lets an adapter extend a
+    /// variable the user already set instead of replacing it.
+    pub env: BTreeMap<String, String>,
+    /// How this session's hooks reach harness. `None` = don't wire up launch-time hooks.
+    pub hook: Option<SessionHook>,
+}
+
+/// Per-session details for CLIs whose hooks are set up at launch (command-line flags,
+/// environment variables, generated files) rather than in the user's folder.
+#[derive(Debug, Clone)]
+pub struct SessionHook {
+    /// The harness binary.
+    pub program: PathBuf,
+    pub session_id: String,
+    /// Per-boot secret; hook events without it are rejected.
+    pub token: String,
+    /// Private folder for files generated for this session. The daemon creates it before
+    /// `launch` and deletes it when the session ends.
+    pub run_dir: PathBuf,
+}
+
+impl SessionHook {
+    /// `'<harness>' hook-event`: the session id and token come from the agent's
+    /// environment (`HARNESS_SESSION_ID`, `HARNESS_HOOK_TOKEN`). The command is the same
+    /// for every session, which matters for CLIs that ask the user to trust a hook.
+    pub fn command(&self) -> String {
+        format!(
+            "{} hook-event",
+            shell_quote(&self.program.to_string_lossy())
+        )
+    }
+
+    /// Like [`command`](Self::command) but with the session id and token as arguments,
+    /// for CLIs that may scrub variables like `*_TOKEN` from a hook's environment.
+    pub fn command_with_ids(&self) -> String {
+        format!(
+            "{} --session {} --token {}",
+            self.command(),
+            shell_quote(&self.session_id),
+            shell_quote(&self.token)
+        )
+    }
+
+    /// The same as [`command_with_ids`](Self::command_with_ids), as an argument list.
+    pub fn argv_with_ids(&self) -> Vec<String> {
+        vec![
+            self.program.to_string_lossy().into_owned(),
+            "hook-event".into(),
+            "--session".into(),
+            self.session_id.clone(),
+            "--token".into(),
+            self.token.clone(),
+        ]
+    }
+}
+
+/// Quote a string for `sh -c`.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// A fully resolved command to run in a PTY.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
     /// Extra environment variables on top of the client's environment.
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    /// Status will arrive through hooks wired up by this command line / environment.
+    pub launch_hooks: bool,
 }
 
-/// Where a CLI's hooks should send their events.
+/// Where a CLI's per-folder hooks (installed in the user's project) should send events.
 #[derive(Debug, Clone)]
 pub struct HookTarget {
     /// Shell command the CLI runs for each hook (hook JSON arrives on its stdin). The
@@ -71,15 +136,43 @@ pub struct StatusEvent {
     pub only_from: Option<Status>,
 }
 
+impl StatusEvent {
+    pub fn status(status: Status) -> Self {
+        Self {
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    /// `Running`, but only when currently waiting (the user answered a prompt).
+    pub fn resumed_after_waiting() -> Self {
+        Self {
+            status: Some(Status::Running),
+            only_from: Some(Status::Waiting),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_native_id(mut self, id: Option<&str>) -> Self {
+        self.native_id = id.filter(|s| !s.is_empty()).map(String::from);
+        self
+    }
+}
+
+/// One agent CLI. Status sources, in order of preference:
+/// 1. hooks installed per folder (`install_hooks`, e.g. Claude's `settings.local.json`),
+/// 2. hooks wired up at launch (`SpawnSpec::launch_hooks`, e.g. Codex `-c` overrides),
+/// 3. neither: harness guesses from output activity.
 pub trait Adapter: Send + Sync {
     /// Short identifier used on the command line, e.g. `claude`.
     fn id(&self) -> &str;
     fn launch(&self, opts: &LaunchOpts) -> anyhow::Result<SpawnSpec>;
     /// Command to resume a previous conversation; `None` if the CLI can't resume.
-    fn resume(&self, native_id: &str, cwd: &Path) -> Option<SpawnSpec>;
+    /// `opts.prompt` is ignored by most CLIs here.
+    fn resume(&self, native_id: &str, opts: &LaunchOpts) -> Option<SpawnSpec>;
 
     /// Install status hooks for a session in `cwd`. Must be idempotent. `None` = this CLI
-    /// has no hooks; harness then guesses status from output activity.
+    /// has no per-folder hooks.
     fn install_hooks(&self, _cwd: &Path, _hook: &HookTarget) -> anyhow::Result<Option<HookGuard>> {
         Ok(None)
     }
@@ -93,4 +186,14 @@ pub trait Adapter: Send + Sync {
     fn parse_hook(&self, _payload: &[u8]) -> anyhow::Result<StatusEvent> {
         anyhow::bail!("{} does not send hook events", self.id())
     }
+}
+
+/// The program to run for a built-in CLI: `$HARNESS_<ID>_BIN` if set (tests point it at
+/// the fake agent; also handy if the CLI isn't on the daemon's PATH), else `default`.
+pub fn program_override(id: &str, default: &str) -> String {
+    let var = format!("HARNESS_{}_BIN", id.to_ascii_uppercase());
+    std::env::var(var)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| default.into())
 }

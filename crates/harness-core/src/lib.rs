@@ -5,7 +5,10 @@ pub mod paths;
 pub mod protocol;
 pub mod session;
 
-pub use adapter::{Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, StatusEvent};
+pub use adapter::{
+    program_override, shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, SessionHook,
+    SpawnSpec, StatusEvent,
+};
 pub use protocol::{Request, Response};
 pub use session::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status};
 

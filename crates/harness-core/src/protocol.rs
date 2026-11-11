@@ -22,6 +22,10 @@ pub enum Request {
         cwd: PathBuf,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
         /// The client's environment; the agent is started with it.
         #[serde(default)]
         env: BTreeMap<String, String>,

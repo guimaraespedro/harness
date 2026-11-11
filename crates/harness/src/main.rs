@@ -25,11 +25,19 @@ struct Cli {
 enum Cmd {
     /// Start a new agent session in the current folder and attach to it.
     New {
-        /// Which tool to run, e.g. `claude`.
+        /// Which tool to run: claude, codex, gemini, opencode, or a custom tool from
+        /// ~/.harness/config.json.
         tool: String,
         /// Session name (defaults to the folder name).
         #[arg(long)]
         name: Option<String>,
+        /// Model to use, in the tool's own naming (e.g. `opus`, `gpt-5.5`, `pro`,
+        /// `anthropic/claude-sonnet-4-5`).
+        #[arg(short, long)]
+        model: Option<String>,
+        /// First prompt to send.
+        #[arg(short, long)]
+        prompt: Option<String>,
         /// Start it in the background without attaching.
         #[arg(short, long)]
         detach: bool,
@@ -52,6 +60,9 @@ enum Cmd {
         /// Session id (defaults to $HARNESS_SESSION_ID, set for every agent).
         #[arg(long)]
         session: Option<String>,
+        /// Hook token (defaults to $HARNESS_HOOK_TOKEN, set for every agent).
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Run the background daemon in the foreground (normally started automatically).
     Daemon {
@@ -83,8 +94,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             harness_tui::dashboard::run(&DashboardApi { client: &client }, &cwd)?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::HookEvent { session }) => {
-            hook_event(&client, session);
+        Some(Cmd::HookEvent { session, token }) => {
+            hook_event(&client, session, token);
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Daemon { stop: false }) => run_daemon(paths),
@@ -111,6 +122,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Cmd::New {
             tool,
             name,
+            model,
+            prompt,
             detach,
             args,
         }) => {
@@ -124,6 +137,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 args,
                 cwd,
                 name,
+                model,
+                prompt,
                 env,
                 cols,
                 rows,
@@ -192,14 +207,17 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
 }
 
 /// Forward a hook payload to the daemon. Never fails loudly: a hook must not disturb the
-/// agent (and for Claude Code, anything printed could end up in the conversation).
-fn hook_event(client: &Client, session: Option<String>) {
+/// agent (Claude Code adds hook output to the conversation; Gemini CLI expects nothing
+/// or JSON).
+fn hook_event(client: &Client, session: Option<String>, token: Option<String>) {
     let mut payload = Vec::new();
     let _ = std::io::stdin().take(1024 * 1024).read_to_end(&mut payload);
     let Some(session) = session.or_else(|| std::env::var(harness_core::SESSION_ID_ENV).ok()) else {
         return; // not running under harness
     };
-    let token = std::env::var(harness_core::HOOK_TOKEN_ENV).unwrap_or_default();
+    let token = token
+        .or_else(|| std::env::var(harness_core::HOOK_TOKEN_ENV).ok())
+        .unwrap_or_default();
     let Ok(mut stream) = client.connect() else {
         return;
     };
@@ -269,7 +287,7 @@ fn run_daemon(paths: Paths) -> anyhow::Result<ExitCode> {
 
 fn print_sessions(sessions: &[SessionInfo]) {
     if sessions.is_empty() {
-        println!("No sessions. Start one with: harness new claude");
+        println!("No sessions. Start one with: harness new claude (or codex, gemini, opencode)");
         return;
     }
     let home = std::env::var("HOME").unwrap_or_default();

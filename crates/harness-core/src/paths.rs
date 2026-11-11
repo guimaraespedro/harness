@@ -68,6 +68,12 @@ impl Paths {
         self.home.join("backups")
     }
 
+    /// Files generated per session (e.g. hook config for CLIs set up at launch), one
+    /// folder per session id, deleted when the session ends.
+    pub fn run_dir(&self) -> PathBuf {
+        self.home.join("run")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.json")
     }

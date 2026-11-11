@@ -4,14 +4,12 @@
 //! session's folder (Claude's own per-user, git-ignored settings file). Every other key in
 //! that file is left untouched, and our entries are removed again when the session ends.
 
-use harness_core::{Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, Status, StatusEvent};
+use harness_core::{
+    program_override, Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, Status, StatusEvent,
+};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// Overrides the `claude` program (tests point it at the fake agent).
-pub const BIN_ENV: &str = "HARNESS_CLAUDE_BIN";
 
 /// Hook events we listen to, and the matcher each needs (tool events need one).
 const EVENTS: &[(&str, Option<&str>)] = &[
@@ -25,11 +23,9 @@ const EVENTS: &[(&str, Option<&str>)] = &[
 
 pub struct Claude;
 
+/// `$HARNESS_CLAUDE_BIN` overrides the `claude` program (tests point it at the fake agent).
 fn program() -> String {
-    std::env::var(BIN_ENV)
-        .ok()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "claude".into())
+    program_override("claude", "claude")
 }
 
 impl Adapter for Claude {
@@ -38,20 +34,32 @@ impl Adapter for Claude {
     }
 
     fn launch(&self, opts: &LaunchOpts) -> anyhow::Result<SpawnSpec> {
+        let mut args = Vec::new();
+        if let Some(m) = &opts.model {
+            args.extend(["--model".into(), m.clone()]);
+        }
+        args.extend(opts.args.iter().cloned());
+        // A positional prompt starts an interactive session with that first message.
+        args.extend(opts.prompt.iter().cloned());
         Ok(SpawnSpec {
             program: program(),
-            args: opts.args.clone(),
-            env: BTreeMap::new(),
+            args,
             cwd: opts.cwd.clone(),
+            ..Default::default()
         })
     }
 
-    fn resume(&self, native_id: &str, cwd: &Path) -> Option<SpawnSpec> {
+    fn resume(&self, native_id: &str, opts: &LaunchOpts) -> Option<SpawnSpec> {
+        let mut args = vec!["--resume".into(), native_id.into()];
+        if let Some(m) = &opts.model {
+            args.extend(["--model".into(), m.clone()]);
+        }
+        args.extend(opts.args.iter().cloned());
         Some(SpawnSpec {
             program: program(),
-            args: vec!["--resume".into(), native_id.into()],
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
+            args,
+            cwd: opts.cwd.clone(),
+            ..Default::default()
         })
     }
 

@@ -1,7 +1,11 @@
-//! One module per agent CLI. Nothing outside this crate knows a CLI's flags.
+//! One module per agent CLI. Nothing outside this crate knows a CLI's flags, config
+//! files or hook formats. Adding a CLI = one module here + one line in `Registry::load`.
 
 pub mod claude;
+pub mod codex;
 pub mod custom;
+pub mod gemini;
+pub mod opencode;
 
 use harness_core::Adapter;
 use std::path::Path;
@@ -18,13 +22,17 @@ impl Registry {
     pub fn load(config_file: &Path) -> anyhow::Result<Self> {
         let mut reg = Self::default();
         reg.register(Arc::new(claude::Claude));
+        reg.register(Arc::new(codex::Codex));
+        reg.register(Arc::new(gemini::Gemini));
+        reg.register(Arc::new(opencode::OpenCode));
         for tool in custom::load_config(config_file)? {
             reg.register(Arc::new(tool));
         }
         Ok(reg)
     }
 
-    /// Add an adapter; a later adapter with the same id replaces an earlier one.
+    /// Add an adapter; a later adapter with the same id replaces an earlier one (so a
+    /// custom tool can override a built-in).
     pub fn register(&mut self, adapter: Arc<dyn Adapter>) {
         self.adapters.retain(|a| a.id() != adapter.id());
         self.adapters.push(adapter);
