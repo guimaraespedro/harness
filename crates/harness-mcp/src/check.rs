@@ -214,7 +214,12 @@ async fn check_stdio(
     let stderr = String::from_utf8_lossy(&captured.lock().unwrap_or_else(|e| e.into_inner()))
         .trim()
         .to_string();
-    let mut msg = if err.contains("connection closed") || err.contains("ConnectionClosed") {
+    // A server that dies at once shows up either as a closed connection (we were reading)
+    // or a broken pipe (we were still sending `initialize`), depending on timing.
+    let died = ["connection closed", "ConnectionClosed", "Broken pipe"]
+        .iter()
+        .any(|s| err.contains(s));
+    let mut msg = if died {
         format!("the server exited or closed its output before answering ({err})")
     } else {
         err
