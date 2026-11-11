@@ -57,6 +57,24 @@ steps in the README yourself before moving on. If something's off, describe what
 > tests with the fake agent for typing, focus switching, resize and Ctrl-] in every keyboard
 > mode. Update README "How to try it" for M5 and commit.
 
+## M6
+
+> Read SPEC.md and CLAUDE.md. M0–M5 are done. Build milestone M6: plain terminals. Add a
+> "shell" adapter that runs my login shell (`$SHELL`, else `/bin/zsh`) in the project
+> folder, with no hooks and no resume. Mark a session as either an agent or a terminal so
+> the dashboard can list terminals under their own heading with a `❯` marker, leave them out
+> of "needs me" sorting, notifications and the MCP bar, and show when the shell has exited.
+> Add `t` on the list (open a terminal and focus it in the pane), "terminal" in the `n`
+> dialog, and `harness new shell`. Everything else (pane, `f` full screen, Ctrl-], rename,
+> kill, filter, scrollback, surviving a closed dashboard) should reuse the existing session
+> code, not a copy of it. After a daemon restart, bring terminals back as a fresh shell in
+> the same folder with the old scrollback above it. No keys that change meaning based on
+> timing. Tests should run `/bin/sh` with a clean environment (not my shell's config files),
+> never a real AI CLI. Add TestBackend + insta snapshots for the list with terminals and a
+> focused terminal, and integration tests for open → type → detach → reattach, shell exit,
+> and daemon restart. Also do a smoke run with real zsh and vim in the pane. Update
+> TRY-IT.md "How to try it" for M6 and commit.
+
 ---
 
 ## When things break

@@ -177,7 +177,48 @@ into an agent, so I can keep an eye on the others and rename / kill / switch at 
   screen. Claude Code and Codex look and behave correctly in the pane (input box, colours,
   cursor, resizing the terminal window).
 
-### M6 — later / maybe
+### M6 — plain terminals
+Open a plain shell next to my agents, for running tests, git, a dev server, without
+leaving harness or opening another terminal tab.
+
+```
+┌ harness ─ [hevy] [side-proj] [+] ─────────────────────────────────────┐
+│ SESSIONS                     │ shell · ~/hevy               ✎ TYPING  │
+│ ● fix-login     claude  2m   │ $ npm test                             │
+│ ◐ refactor-api  codex   12m  │  PASS  src/auth/login.test.ts          │
+│ ─ terminals ─                │  Tests: 42 passed                      │
+│ ❯ shell         zsh     5m   │ $ _                                    │
+│ ❯ dev-server    zsh     1h   │                                        │
+├──────────────────────────────┴────────────────────────────────────────┤
+│ ⏎ type  t terminal  n new  f full screen  r rename  x kill  q quit    │
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+- `t` opens a new terminal in the current project's folder, running my login shell
+  (`$SHELL`, falling back to `/bin/zsh`), and focuses it in the right pane straight away.
+  The `n` dialog also offers "terminal" as a tool.
+- `harness new shell` does the same from the command line (starts it and attaches).
+- Terminals are sessions like any other: they survive closing the dashboard, show in the
+  pane with full colours/cursor, `f` zooms them full screen, `Ctrl-]` comes back, and
+  rename / kill / filter all work. Switching works as for agents: `Ctrl-]` back to the
+  list, arrows to select, Enter to type.
+- They're listed under their own "terminals" heading below the agents in the same project,
+  with a `❯` marker instead of a status dot, and they don't take part in "needs me" sorting.
+- Default name is the folder's name (e.g. `shell · hevy`); `r` renames it. No auto-title from
+  a prompt.
+- No status hooks and **no notifications** for terminals. The only state shown is whether the
+  shell is still alive; when the shell exits (e.g. I type `exit`), the session is marked
+  ended and can be removed with `x` without a confirm.
+- No MCP bar for terminals (they have no MCP servers).
+- After a daemon restart, a terminal can't be resumed (a shell has no resume); it comes back
+  as a fresh shell in the same folder, with the old scrollback shown above it.
+- **Accept:** from the dashboard I press `t`, run `git status` and a long `sleep 30; echo
+  done`, switch to an agent and type into it, switch back, and the terminal still has
+  my history. I close the dashboard, reopen it, and the terminal is still there. A
+  full-screen editor (`vim`) and a colourful command (`ls --color`, `git log`) look correct
+  in the pane.
+
+### M7 — later / maybe
 - One place to define MCP servers that get synced into every tool.
 - MCP gateway: agents connect through harness so I can see each tool call live.
 - An "orchestrator" session that can list, read and message other sessions.
