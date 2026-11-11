@@ -1,1 +1,21 @@
-/target
+# Rust build output (Cargo.lock stays committed: this is a binary)
+/target/
+**/*.rs.bk
+
+# insta: pending snapshots awaiting review (accepted .snap files are committed)
+*.snap.new
+*.pending-snap
+
+# Claude Code per-machine settings (harness also writes hooks here during sessions)
+.claude/settings.local.json
+
+# OS / editor junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local env / logs
+.env
+*.log
