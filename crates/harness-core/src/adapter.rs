@@ -2,7 +2,7 @@
 //! `harness-adapters`).
 
 use crate::mcp::{McpConfigSource, McpContext};
-use crate::session::Status;
+use crate::session::{SessionKind, Status};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -175,6 +175,10 @@ impl StatusEvent {
 pub trait Adapter: Send + Sync {
     /// Short identifier used on the command line, e.g. `claude`.
     fn id(&self) -> &str;
+    /// An AI agent (the default), or a plain terminal.
+    fn kind(&self) -> SessionKind {
+        SessionKind::Agent
+    }
     fn launch(&self, opts: &LaunchOpts) -> anyhow::Result<SpawnSpec>;
     /// Command to resume a previous conversation; `None` if the CLI can't resume.
     /// `opts.prompt` is ignored by most CLIs here.

@@ -12,7 +12,9 @@ use crate::pane::{PaneTerm, DASHBOARD_MODES};
 use crate::terminal;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use harness_core::config::EnterOpens;
-use harness_core::{format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status};
+use harness_core::{
+    format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status, TERMINAL_TOOL,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -229,13 +231,13 @@ impl App {
     /// The session's stream ended while you were typing into it.
     pub fn pane_ended(&mut self) {
         if let Some(p) = self.pane.take() {
-            let name = self
-                .sessions
-                .iter()
-                .find(|s| s.id == p.id)
-                .map(|s| s.name.clone())
-                .unwrap_or(p.id);
-            self.show_message(format!("{name} ended"));
+            let s = self.sessions.iter().find(|s| s.id == p.id);
+            let name = s.map(|s| s.name.clone()).unwrap_or(p.id);
+            if s.is_some_and(|s| s.is_terminal()) {
+                self.show_message(format!("{name}: the shell exited (x removes it)"));
+            } else {
+                self.show_message(format!("{name} ended"));
+            }
         }
     }
 
@@ -255,7 +257,7 @@ impl App {
         let now: HashMap<String, Status> = self
             .sessions
             .iter()
-            .filter(|s| s.is_running() && Some(s.id.as_str()) != typing)
+            .filter(|s| s.is_running() && !s.is_terminal() && Some(s.id.as_str()) != typing)
             .map(|s| (s.id.clone(), s.status))
             .collect();
         let ring = self.last_status.as_ref().is_some_and(|before| {
@@ -288,9 +290,21 @@ impl App {
         )));
     }
 
+    /// `t`: a terminal in the selected project.
+    pub fn terminal_spec(&self) -> NewSessionSpec {
+        NewSessionSpec {
+            tool: TERMINAL_TOOL.to_string(),
+            model: None,
+            prompt: None,
+            cwd: self.new_session_folder(),
+            worktree: false,
+            branch: None,
+        }
+    }
+
     /// The daemon answered a `Create`. Without a first prompt you'll want to type, so it
     /// attaches; with one the agent is already working: stay here (it shows up as done when
-    /// it's finished).
+    /// it's finished). A new terminal always opens in the pane, ready to type into.
     pub fn created(&mut self, result: anyhow::Result<SessionInfo>, had_prompt: bool) -> Action {
         match result {
             Ok(s) => {
@@ -304,6 +318,9 @@ impl App {
                 if self.sessions.iter().all(|x| x.id != s.id) {
                     self.sessions.push(s.clone());
                 }
+                if s.is_terminal() {
+                    return Action::Focus(s.id);
+                }
                 if !had_prompt {
                     return self.open(s.id);
                 }
@@ -314,6 +331,8 @@ impl App {
                 if let Some(Dialog::New(d)) = &mut self.dialog {
                     d.busy = false;
                     d.error = Some(format!("{e:#}"));
+                } else {
+                    self.show_message(format!("{e:#}")); // `t`: no dialog to show it in
                 }
                 Action::None
             }
@@ -360,7 +379,7 @@ impl App {
         let mut out: Vec<Project> = Vec::new();
         for s in by_age {
             let root = self.root_of(s);
-            let waiting = s.is_running() && s.status == Status::Waiting;
+            let waiting = s.is_running() && !s.is_terminal() && s.status == Status::Waiting;
             if let Some(p) = out.iter_mut().find(|p| p.root == root) {
                 p.waiting |= waiting;
                 continue;
@@ -378,7 +397,9 @@ impl App {
         out
     }
 
-    /// Sessions in the selected project (matching the filter), in display order.
+    /// Sessions in the selected project (matching the filter), in display order: agents
+    /// ("needs me" first, then most recent), then terminals (oldest first; they don't take
+    /// part in "needs me" sorting).
     pub fn visible(&self) -> Vec<&SessionInfo> {
         let needle = self.filter.text.trim().to_lowercase();
         let mut v: Vec<&SessionInfo> = self
@@ -387,12 +408,15 @@ impl App {
             .filter(|s| self.project.as_ref() == Some(&self.root_of(s)))
             .filter(|s| needle.is_empty() || matches_filter(s, &needle))
             .collect();
-        v.sort_by(|a, b| {
-            (rank(a), std::cmp::Reverse(a.status_since), &a.id).cmp(&(
+        v.sort_by(|a, b| match (a.is_terminal(), b.is_terminal()) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (true, true) => (a.created_at, &a.id).cmp(&(b.created_at, &b.id)),
+            (false, false) => (rank(a), std::cmp::Reverse(a.status_since), &a.id).cmp(&(
                 rank(b),
                 std::cmp::Reverse(b.status_since),
                 &b.id,
-            ))
+            )),
         });
         v
     }
@@ -529,6 +553,7 @@ impl App {
                 Action::None
             }
             KeyCode::Char('n') => Action::OpenNew(false),
+            KeyCode::Char('t') => Action::Create(self.terminal_spec()),
             KeyCode::Char('w') => Action::OpenNew(true),
             KeyCode::Char('r') => {
                 if let Some(s) = self.selected_visible() {
@@ -541,6 +566,13 @@ impl App {
             }
             KeyCode::Char('x') => {
                 if let Some(s) = self.selected_visible() {
+                    if s.is_terminal() && !s.is_running() {
+                        // The shell has exited: nothing to lose, no confirm.
+                        return Action::Kill {
+                            id: s.id.clone(),
+                            delete_worktree: false,
+                        };
+                    }
                     self.dialog = Some(Dialog::Kill {
                         id: s.id.clone(),
                         name: s.name.clone(),
@@ -746,10 +778,13 @@ impl App {
     }
 }
 
-/// Case-insensitive match on name, tool, id or worktree branch. `needle` is lowercase.
+/// Case-insensitive match on name, tool, id or worktree branch (and, for terminals, the
+/// shell's name or the word "terminal"). `needle` is lowercase.
 fn matches_filter(s: &SessionInfo, needle: &str) -> bool {
     s.name.to_lowercase().contains(needle)
         || s.tool.to_lowercase().contains(needle)
+        || (s.is_terminal()
+            && (s.program().to_lowercase().contains(needle) || "terminal".contains(needle)))
         || s.id.starts_with(needle)
         || s.worktree
             .as_ref()
@@ -759,7 +794,17 @@ fn matches_filter(s: &SessionInfo, needle: &str) -> bool {
 // ---------------------------------------------------------------------------------------
 // Rendering
 
+/// Marker of plain terminals (instead of a status dot).
+const TERMINAL_MARK: &str = "❯";
+
 fn glyph(s: &SessionInfo) -> (&'static str, Style) {
+    if s.is_terminal() {
+        return if s.is_running() {
+            (TERMINAL_MARK, Style::new().add_modifier(Modifier::BOLD))
+        } else {
+            (TERMINAL_MARK, Style::new().fg(Color::DarkGray))
+        };
+    }
     if !s.is_running() {
         return ("·", Style::new().fg(Color::DarkGray));
     }
@@ -776,6 +821,9 @@ fn glyph(s: &SessionInfo) -> (&'static str, Style) {
 
 fn age_label(s: &SessionInfo, now: u64) -> String {
     match (&s.state, s.status) {
+        (SessionState::Running, _) if s.is_terminal() => {
+            format_age(now.saturating_sub(s.created_at))
+        }
         (SessionState::Running, Status::Waiting) => "⚠".into(),
         (SessionState::Running, _) => format_age(now.saturating_sub(s.status_since)),
         (SessionState::Stopped, _) => "stop".into(),
@@ -1000,6 +1048,9 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     let bar_w = (inner_w as usize).saturating_sub(7);
     match (&app.mcp, &app.mcp_error) {
         _ if app.error.is_some() => bar.push(Span::styled("unavailable", dim)),
+        _ if app.selected_session().is_some_and(|s| s.is_terminal()) => {
+            bar.push(Span::styled("— a terminal has no MCP servers", dim))
+        }
         (_, Some(_)) => bar.push(Span::styled("unavailable", dim)),
         (None, None) => bar.push(Span::styled("checking…", dim)),
         (Some(r), None) => bar.extend(mcp::bar_spans(r, app.selected_session(), bar_w)),
@@ -1046,6 +1097,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         None => {
             // As many as fit, most important first.
             let enter = match app.selected_session() {
+                Some(s) if !s.is_running() && s.is_terminal() => "new shell",
                 Some(s) if !s.is_running() => "resume",
                 _ if app.enter_opens == EnterOpens::FullScreen => "attach",
                 _ => "type",
@@ -1055,6 +1107,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
             for (k, what) in [
                 ("⏎", enter),
                 ("f", "full"),
+                ("t", "terminal"),
                 ("n", "new"),
                 ("w", "worktree"),
                 ("r", "rename"),
@@ -1144,7 +1197,12 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
             Line::from(vec![
                 Span::styled(" Press ", dim),
                 Span::styled("n", bold),
-                Span::styled(" to start one, or run", dim),
+                Span::styled(" to start one,", dim),
+            ]),
+            Line::from(vec![
+                Span::styled(" ", dim),
+                Span::styled("t", bold),
+                Span::styled(" for a terminal, or run", dim),
             ]),
             Line::styled("   harness new claude", bold),
         ];
@@ -1156,15 +1214,34 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
     // " ● name… tool   age "
     let (tool_w, age_w) = (7usize, 4usize);
     let name_w = (area.width as usize).saturating_sub(3 + 1 + tool_w + age_w + 1);
+    // Agents, then a "terminals" heading (`None`) and the terminals.
+    let mut lines: Vec<Option<&SessionInfo>> = Vec::new();
+    for s in &visible {
+        if s.is_terminal()
+            && lines
+                .last()
+                .is_none_or(|l| l.is_some_and(|p| !p.is_terminal()))
+        {
+            lines.push(None);
+        }
+        lines.push(Some(s));
+    }
     // Keep the selection on screen.
     let n = rows.height as usize;
-    let sel = visible
+    let sel = lines
         .iter()
-        .position(|s| Some(&s.id) == app.selected.as_ref())
+        .position(|l| l.is_some_and(|s| Some(&s.id) == app.selected.as_ref()))
         .unwrap_or(0);
     let first = sel.saturating_sub(n.saturating_sub(1));
-    for (i, s) in visible.iter().skip(first).take(n).enumerate() {
+    for (i, line) in lines.iter().skip(first).take(n).enumerate() {
         let y = rows.y + i as u16;
+        let Some(s) = line else {
+            let label = " terminals ";
+            let rule = (rows.width as usize).saturating_sub(label.chars().count() + 2);
+            Line::styled(format!(" ─{label}{}", "─".repeat(rule)), dim)
+                .render(Rect::new(rows.x, y, rows.width, 1), buf);
+            continue;
+        };
         let (g, gstyle) = glyph(s);
         let ended = !s.is_running();
         let text_style = if ended { dim } else { Style::new() };
@@ -1174,13 +1251,22 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
             Span::raw(" "),
             Span::styled(fit(&s.name, name_w), text_style),
             Span::raw(" "),
-            Span::styled(fit(&s.tool, tool_w), dim),
+            Span::styled(fit(&tool_column(s), tool_w), dim),
             Span::styled(format!("{:>age_w$} ", age_label(s, now)), text_style),
         ]);
         if Some(&s.id) == app.selected.as_ref() {
             line = line.patch_style(Style::new().add_modifier(Modifier::REVERSED));
         }
         line.render(Rect::new(rows.x, y, rows.width, 1), buf);
+    }
+}
+
+/// The tool column: the agent's tool, or a terminal's shell (`zsh`).
+fn tool_column(s: &SessionInfo) -> String {
+    if s.is_terminal() {
+        s.program()
+    } else {
+        s.tool.clone()
     }
 }
 
@@ -1219,7 +1305,10 @@ fn render_pane(
         return None;
     }
     let s = app.selected_session()?;
-    let mut what = vec![s.tool.clone()];
+    let mut what = vec![tool_column(s)];
+    if s.is_terminal() {
+        what.push(tilde(&s.cwd, &app.home));
+    }
     what.extend(s.model.clone());
     if let Some(w) = &s.worktree {
         what.push(format!("⎇ {}", w.branch));
@@ -1707,9 +1796,10 @@ impl Ui<'_> {
                     // Show "starting…" while the daemon works (a worktree takes a moment).
                     self.draw()?;
                     let had_prompt = spec.prompt.is_some();
-                    // Started at the size it'll be shown at.
-                    let (cols, rows) = match (self.opts.enter, self.app.pane_size) {
-                        (EnterOpens::Pane, Some(size)) => size,
+                    // Started at the size it'll be shown at (a terminal opens in the pane).
+                    let in_pane = self.opts.enter == EnterOpens::Pane || spec.tool == TERMINAL_TOOL;
+                    let (cols, rows) = match (in_pane, self.app.pane_size) {
+                        (true, Some(size)) => size,
                         _ => self.term_size(),
                     };
                     let res = self.api.new_session(&spec, cols, rows);
@@ -1930,7 +2020,7 @@ impl Ui<'_> {
 mod tests {
     use super::*;
     use harness_core::mcp::{McpOrigin, McpTool};
-    use harness_core::{McpHealth, McpScope, McpServerInfo};
+    use harness_core::{McpHealth, McpScope, McpServerInfo, SessionKind};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1953,7 +2043,31 @@ mod tests {
             args: vec![],
             auto_title: false,
             worktree: None,
+            kind: SessionKind::Agent,
         }
+    }
+
+    /// A terminal opened `ago` seconds before `NOW`.
+    fn terminal(id: &str, name: &str, cwd: &str, ago: u64) -> SessionInfo {
+        let mut s = session(id, name, cwd, Status::Idle, ago);
+        s.kind = SessionKind::Terminal;
+        s.tool = TERMINAL_TOOL.into();
+        s.command = vec!["/bin/zsh".into(), "-l".into()];
+        s.created_at = NOW - ago;
+        s
+    }
+
+    /// The sample sessions plus three terminals in "hevy" (one whose shell exited).
+    fn terminals_app() -> App {
+        let mut app = sample_app();
+        let mut sessions = app.sessions.clone();
+        sessions.push(terminal("t22", "dev-server", "/nonexistent/hevy", 3600));
+        sessions.push(terminal("t1", "hevy", "/nonexistent/hevy", 300));
+        let mut ended = terminal("t333", "scratch", "/nonexistent/hevy", 60);
+        ended.state = SessionState::Exited { code: Some(0) };
+        sessions.push(ended);
+        app.set_sessions(sessions);
+        app
     }
 
     fn snapshot_of(rows: u16, cols: u16, text: &str) -> ScreenSnapshot {
@@ -2872,5 +2986,137 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Down));
         app.refresh_preview(&api);
         assert_eq!(api.resized.borrow().len(), 3);
+    }
+
+    #[test]
+    fn list_with_terminals() {
+        let mut app = terminals_app();
+        // Agents first ("needs me" sorting), then terminals, oldest first.
+        let order: Vec<&str> = app.visible().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["d4444", "b22", "a1", "c333", "e1", "t22", "t1", "t333"]
+        );
+        assert_eq!(app.selected.as_deref(), Some("d4444"));
+        // Arrows step over the heading, from the last agent to the first terminal.
+        app.selected = Some("e1".into());
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.selected.as_deref(), Some("t22"));
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(app.selected.as_deref(), Some("e1"));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.selected.as_deref(), Some("t1"));
+        app.preview = Some(snapshot_of(
+            12,
+            60,
+            "$ git status\r\nOn branch main\r\nnothing to commit\r\n$ ",
+        ));
+        let text = draw(&app, 80, 20);
+        insta::assert_snapshot!(text);
+        assert!(text.contains("─ terminals ─"));
+        assert!(text.contains("❯ hevy"));
+        assert!(text.contains("PREVIEW: hevy (zsh · /nonexistent/hevy · "));
+        // No MCP bar for a terminal; `t` is on the key bar.
+        assert!(text.contains("a terminal has no MCP servers"));
+        assert!(!text.contains("github"));
+        assert!(text.contains("t terminal"));
+        // The filter finds terminals by shell name.
+        app.on_key(key('/'));
+        type_str(&mut app, "zsh");
+        let found: Vec<&str> = app.visible().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(found, ["t22", "t1", "t333"]);
+    }
+
+    #[test]
+    fn terminals_never_ring_or_need_me() {
+        let mut app = terminals_app();
+        assert!(!app.take_bell());
+        let mut sessions = app.sessions.clone();
+        for s in sessions.iter_mut().filter(|s| s.is_terminal()) {
+            s.status = Status::Waiting;
+            s.status_since = NOW;
+        }
+        app.set_sessions(sessions);
+        assert!(!app.take_bell());
+        assert!(
+            !app.projects()[0].waiting
+                || app
+                    .sessions
+                    .iter()
+                    .any(|s| { !s.is_terminal() && s.status == Status::Waiting })
+        );
+        assert_eq!(app.visible()[5].id, "t22", "still listed below the agents");
+    }
+
+    #[test]
+    fn terminal_keys() {
+        let mut app = terminals_app();
+        // `t`: a terminal in the selected project.
+        match app.on_key(key('t')) {
+            Action::Create(spec) => {
+                assert_eq!(spec.tool, TERMINAL_TOOL);
+                assert_eq!(spec.cwd, Path::new("/nonexistent/hevy"));
+                assert_eq!((spec.model, spec.prompt), (None, None));
+            }
+            _ => panic!("t should start a terminal"),
+        }
+        // Once started, it's typed into in the pane straight away, whatever `enter` says.
+        app.enter_opens = EnterOpens::FullScreen;
+        let new = terminal("t4", "hevy", "/nonexistent/hevy", 0);
+        assert!(matches!(app.created(Ok(new), false), Action::Focus(id) if id == "t4"));
+        assert_eq!(app.selected.as_deref(), Some("t4"));
+        // Failing to start says why on the key bar.
+        assert!(matches!(
+            app.created(Err(anyhow::anyhow!("no such shell")), false),
+            Action::None
+        ));
+        assert!(draw(&app, 80, 20).contains("no such shell"));
+        // `x` on a terminal whose shell exited removes it without asking...
+        app.selected = Some("t333".into());
+        assert!(matches!(
+            app.on_key(key('x')),
+            Action::Kill { id, delete_worktree: false } if id == "t333"
+        ));
+        assert!(app.dialog.is_none());
+        // ...a live one asks first.
+        app.selected = Some("t1".into());
+        assert!(matches!(app.on_key(key('x')), Action::None));
+        assert!(matches!(app.dialog, Some(Dialog::Kill { .. })));
+        app.on_key(key('n'));
+        // Enter on an ended terminal starts a new shell in it.
+        app.selected = Some("t333".into());
+        app.enter_opens = EnterOpens::Pane;
+        app.message = None; // the error above would cover the key bar for a while
+        assert!(draw(&app, 80, 20).contains("⏎ new shell"));
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Focus(id) if id == "t333")
+        );
+        // The shell exiting while you type into it says so.
+        app.pane = Some(PaneTerm::new("t1", 10, 40));
+        app.pane_ended();
+        assert!(draw(&app, 80, 20).contains("hevy: the shell exited (x removes it)"));
+    }
+
+    #[test]
+    fn terminal_focused() {
+        let mut app = terminals_app();
+        app.selected = Some("t1".into());
+        app.pane_size = pane_size(W, H);
+        let (cols, rows) = app.pane_size.unwrap();
+        let mut pane = PaneTerm::new("t1", rows, cols);
+        pane.process(
+            b"$ npm test\r\n \x1b[42;30m PASS \x1b[0m src/auth/login.test.ts\r\n\
+              Tests: \x1b[32m42 passed\x1b[0m\r\n$ ",
+        );
+        app.pane = Some(pane);
+        let (text, buf, cursor) = draw_with_cursor(&app, W, H);
+        insta::assert_snapshot!(text);
+        let term = pane_area(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(cursor, Some(Position::new(term.x + 2, term.y + 3)));
+        assert_eq!(buf[(term.x + 2, term.y + 1)].bg, Color::Indexed(2));
+        assert!(text.contains("✎ TYPING"));
+        assert!(text.contains("typing into hevy"));
+        assert!(text.contains("a terminal has no MCP servers"));
     }
 }

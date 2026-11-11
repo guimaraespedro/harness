@@ -1,0 +1,24 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: text
+---
+"┌ harness ─ [hevy !] [side-proj] ──────────────────────────────────────────────┐"
+"│ SESSIONS                      │ PREVIEW: hevy (zsh · /nonexistent/hevy · aliv│"
+"│ ! migrate-db      claude    ⚠ │ $ git status                                 │"
+"│ ◐ refactor-api    claude  12m │ On branch main                               │"
+"│ ● fix-login       claude   2m │ nothing to commit                            │"
+"│ ○ docs-pass       claude   1h │ $                                            │"
+"│ · old-run         claude  end │                                              │"
+"│ ─ terminals ──────────────────│                                              │"
+"│ ❯ dev-server      zsh      1h │                                              │"
+"│ ❯ hevy            zsh      5m │                                              │"
+"│ ❯ scratch         zsh     end │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"├───────────────────────────────┴──────────────────────────────────────────────┤"
+"│ MCP  — a terminal has no MCP servers                                         │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ type  f full  t terminal  n new  w worktree  r rename  x kill  / filter    │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me           ? all keys "

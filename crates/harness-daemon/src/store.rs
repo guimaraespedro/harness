@@ -1,12 +1,12 @@
 //! SQLite storage (`~/.harness/harness.db`): sessions, so they survive a daemon restart, and
 //! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up.
 
-use harness_core::{SessionInfo, SessionState, Status, WorktreeInfo};
+use harness_core::{SessionInfo, SessionKind, SessionState, Status, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -79,6 +79,12 @@ impl Store {
                  ALTER TABLE sessions ADD COLUMN wt_branch TEXT;",
             )?;
         }
+        if version < 3 {
+            // M6: agent or plain terminal. Older sessions are all agents.
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent';",
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -94,9 +100,9 @@ impl Store {
         self.conn().execute(
             "INSERT INTO sessions (id, name, tool, cwd, command, created_at, state, exit_code,
                                    status, status_since, native_id, rows, cols, model, args,
-                                   auto_title, wt_repo, wt_branch)
+                                   auto_title, wt_repo, wt_branch, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18)
+                     ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 name = ?2, command = ?5, state = ?7, exit_code = ?8, status = ?9,
                 status_since = ?10, native_id = ?11, rows = ?12, cols = ?13, model = ?14,
@@ -124,6 +130,7 @@ impl Store {
                     .as_ref()
                     .map(|w| w.repo.to_string_lossy().into_owned()),
                 info.worktree.as_ref().map(|w| w.branch.clone()),
+                info.kind.as_str(),
             ],
         )?;
         Ok(())
@@ -148,7 +155,7 @@ impl Store {
         )?;
         let mut stmt = conn.prepare(
             "SELECT id, name, tool, cwd, command, created_at, status, status_since, native_id,
-                    rows, cols, model, args, auto_title, wt_repo, wt_branch
+                    rows, cols, model, args, auto_title, wt_repo, wt_branch, kind
              FROM sessions WHERE state = 'stopped' ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -162,6 +169,7 @@ impl Store {
                 }),
                 _ => None,
             };
+            let kind: String = r.get(16)?;
             Ok(SavedSession {
                 info: SessionInfo {
                     id: r.get(0)?,
@@ -179,6 +187,7 @@ impl Store {
                     args: serde_json::from_str(&args).unwrap_or_default(),
                     auto_title: r.get(13)?,
                     worktree,
+                    kind: SessionKind::parse(&kind).unwrap_or_default(),
                 },
                 rows: r.get(9)?,
                 cols: r.get(10)?,
@@ -249,6 +258,7 @@ mod tests {
                 repo: "/tmp/repo".into(),
                 branch: "harness/a".into(),
             }),
+            kind: SessionKind::Agent,
         }
     }
 
@@ -283,7 +293,19 @@ mod tests {
         assert_eq!(s.info.args, vec!["--verbose"]);
         assert!(s.info.auto_title);
         assert_eq!(s.info.worktree.as_ref().unwrap().branch, "harness/a");
+        assert_eq!(s.info.kind, SessionKind::Agent);
         assert_eq!(store.session_state("b").unwrap().as_deref(), Some("exited"));
+    }
+
+    #[test]
+    fn terminals_come_back_as_terminals() {
+        let store = Store::in_memory().unwrap();
+        let mut t = info("t", SessionState::Running);
+        t.kind = SessionKind::Terminal;
+        t.tool = "shell".into();
+        store.save(&t, 24, 80).unwrap();
+        let loaded = store.load_for_restart().unwrap();
+        assert_eq!(loaded[0].info.kind, SessionKind::Terminal);
     }
 
     #[test]
@@ -327,6 +349,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].info.native_id.as_deref(), Some("n1"));
         assert!(loaded[0].info.args.is_empty() && loaded[0].info.worktree.is_none());
+        assert_eq!(loaded[0].info.kind, SessionKind::Agent);
         // Opening again doesn't try to add the columns twice.
         drop(store);
         Store::open(&path).unwrap();

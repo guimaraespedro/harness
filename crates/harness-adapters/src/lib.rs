@@ -7,6 +7,7 @@ pub mod custom;
 pub mod gemini;
 pub mod mcp_util;
 pub mod opencode;
+pub mod shell;
 
 use harness_core::Adapter;
 use std::path::Path;
@@ -26,6 +27,7 @@ impl Registry {
         reg.register(Arc::new(codex::Codex));
         reg.register(Arc::new(gemini::Gemini));
         reg.register(Arc::new(opencode::OpenCode));
+        reg.register(Arc::new(shell::Shell));
         for tool in custom::load_config(config_file)? {
             reg.register(Arc::new(tool));
         }

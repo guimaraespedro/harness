@@ -11,7 +11,7 @@ use harness_core::protocol::encode_line;
 use harness_core::title::title_from_prompt;
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
-    SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
+    SessionKind, SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
 };
 use harness_mcp::{McpManager, SessionRef};
 use std::collections::{BTreeMap, HashMap};
@@ -62,6 +62,8 @@ struct StartPlan {
     /// Resuming: the original start time and the tool's conversation id.
     created_at: Option<u64>,
     native_id: Option<String>,
+    /// Output to show above the new process's (a restarted terminal's old scrollback).
+    history: Vec<u8>,
 }
 
 /// Run the daemon until it is asked to shut down. Returns `Ok(())` immediately if another
@@ -105,6 +107,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
     // Files generated for sessions of a previous run; those sessions are gone.
     let _ = std::fs::remove_dir_all(paths.run_dir());
     daemon.restore_sessions();
+    daemon.restart_terminals();
 
     let flusher = {
         let d = Arc::clone(&daemon);
@@ -269,6 +272,22 @@ impl Daemon {
                 id,
                 Session::restored(s.info, adapter, s.rows, s.cols, &output),
             );
+        }
+    }
+
+    /// Terminals that were open when the previous daemon stopped come back as a fresh shell
+    /// in the same folder, below their old output. (Agents wait for the user: resuming
+    /// one costs money.)
+    fn restart_terminals(self: &Arc<Self>) {
+        for s in self.all_sessions() {
+            if s.kind != SessionKind::Terminal || s.state() != SessionState::Stopped {
+                continue;
+            }
+            let (rows, cols) = s.size();
+            // The daemon's own environment (no client asked for it).
+            if let Err(e) = self.resume(&s, BTreeMap::new(), rows, cols) {
+                tracing::warn!(session = %s.id, "restarting terminal failed: {e:#}");
+            }
         }
     }
 
@@ -544,6 +563,7 @@ impl Daemon {
         let sessions = self
             .all_sessions()
             .iter()
+            .filter(|s| s.kind == SessionKind::Agent) // terminals have no MCP servers
             .map(|s| SessionRef {
                 id: s.id.clone(),
                 tool: s.tool.clone(),
@@ -573,6 +593,9 @@ impl Daemon {
         let Some(adapter) = &session.adapter else {
             return Response::Ok;
         };
+        if session.kind == SessionKind::Terminal {
+            return Response::Ok; // terminals have no status
+        }
         match adapter.parse_hook(payload) {
             Ok(ev) => {
                 tracing::debug!(session = %id, ?ev, "hook event");
@@ -655,22 +678,21 @@ impl Daemon {
             opts.cwd = c.cwd.clone();
         }
         // Explicit name > title from the first prompt > placeholder (replaced by the first
-        // prompt typed later).
+        // prompt typed later; a terminal keeps it).
+        let placeholder = match &created {
+            Some(c) => c.info.branch.clone(),
+            None => opts
+                .cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tool.clone()),
+        };
         let (name, auto_title) = match name.filter(|n| !n.trim().is_empty()) {
             Some(n) => (n.trim().to_string(), false),
+            None if adapter.kind() == SessionKind::Terminal => (placeholder, false),
             None => match opts.prompt.as_deref().and_then(title_from_prompt) {
                 Some(t) => (t, false),
-                None => {
-                    let placeholder = match &created {
-                        Some(c) => c.info.branch.clone(),
-                        None => opts
-                            .cwd
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| tool.clone()),
-                    };
-                    (placeholder, true)
-                }
+                None => (placeholder, true),
             },
         };
         let plan = StartPlan {
@@ -685,6 +707,7 @@ impl Daemon {
             worktree: created.as_ref().map(|c| c.info.clone()),
             created_at: None,
             native_id: None,
+            history: Vec::new(),
         };
         let res = self.start(plan);
         if let (Err(_), Some(c)) = (&res, &created) {
@@ -696,7 +719,7 @@ impl Daemon {
     /// Start a session that isn't running (stopped by a daemon restart, or exited) again:
     /// with the tool's own resume command if it has one and we know the conversation id,
     /// otherwise as a fresh start of the same tool in the same folder. Keeps its id, name
-    /// and place in the list.
+    /// and place in the list. A terminal gets a fresh shell below its old output.
     fn resume(
         self: &Arc<Self>,
         old: &Arc<Session>,
@@ -729,6 +752,10 @@ impl Daemon {
             )
         })?;
         let info = current.info();
+        let history = match info.kind {
+            SessionKind::Terminal => current.history_for_restart(),
+            SessionKind::Agent => Vec::new(), // the tool redraws its own conversation
+        };
         tracing::info!(session = %info.id, native_id = ?info.native_id, "resuming");
         self.start(StartPlan {
             id: info.id,
@@ -749,6 +776,7 @@ impl Daemon {
             worktree: info.worktree,
             created_at: Some(info.created_at),
             native_id: info.native_id,
+            history,
         })
     }
 
@@ -767,6 +795,7 @@ impl Daemon {
             worktree,
             created_at,
             native_id,
+            history,
         } = plan;
         let cwd = opts.cwd.clone();
         if !cwd.is_dir() {
@@ -792,7 +821,9 @@ impl Daemon {
                 return Err(e);
             }
         };
-        spec.env.insert(HOOK_TOKEN_ENV.into(), self.token.clone());
+        if adapter.kind() == SessionKind::Agent {
+            spec.env.insert(HOOK_TOKEN_ENV.into(), self.token.clone());
+        }
         spec.env.insert(
             HOME_ENV.into(),
             self.paths.home.to_string_lossy().into_owned(),
@@ -819,6 +850,7 @@ impl Daemon {
                 worktree,
                 created_at,
                 native_id,
+                history,
             },
             move |s| {
                 if !s.is_removed() {

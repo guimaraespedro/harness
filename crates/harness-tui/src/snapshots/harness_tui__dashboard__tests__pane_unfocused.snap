@@ -19,6 +19,6 @@ expression: text
 "├───────────────────────────────────┴────────────────────────────────────────────────────┤"
 "│ MCP  ⚠ exa (needs auth)  ✓ github (42)  … slow  ✓ trello (18)                          │"
 "├────────────────────────────────────────────────────────────────────────────────────────┤"
-"│ ⏎ type  f full  n new  w worktree  r rename  x kill  / filter  m mcp  q quit           │"
+"│ ⏎ type  f full  t terminal  n new  w worktree  r rename  x kill  / filter  m mcp       │"
 "└────────────────────────────────────────────────────────────────────────────────────────┘"
 "● running  ◐ done, unread  ○ idle (seen)  ! waiting for me                     ? all keys "

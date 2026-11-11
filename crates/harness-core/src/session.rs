@@ -51,6 +51,33 @@ impl Status {
     }
 }
 
+/// What a session runs: an AI agent, or a plain shell (a "terminal", M6). Terminals have
+/// no status hooks, no notifications, no MCP servers and no resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    #[default]
+    Agent,
+    Terminal,
+}
+
+impl SessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Agent => "agent",
+            SessionKind::Terminal => "terminal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "agent" => SessionKind::Agent,
+            "terminal" => SessionKind::Terminal,
+            _ => return None,
+        })
+    }
+}
+
 /// What clients know about a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -84,6 +111,9 @@ pub struct SessionInfo {
     /// Set when harness created a git worktree for this session.
     #[serde(default)]
     pub worktree: Option<WorktreeInfo>,
+    /// Agent or plain terminal.
+    #[serde(default)]
+    pub kind: SessionKind,
 }
 
 /// A git worktree harness created for a session (`w` / `harness new --worktree`).
@@ -99,10 +129,28 @@ impl SessionInfo {
         self.state == SessionState::Running
     }
 
+    pub fn is_terminal(&self) -> bool {
+        self.kind == SessionKind::Terminal
+    }
+
+    /// The program it runs, without its folder (e.g. `zsh` for a terminal).
+    pub fn program(&self) -> String {
+        self.command
+            .first()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone())
+            })
+            .unwrap_or_else(|| self.tool.clone())
+    }
+
     /// Short human status: `running`, `done`, `idle`, `waiting`, `exited (1)`, `killed`,
-    /// `stopped`.
+    /// `stopped`; `alive` for a terminal whose shell is running.
     pub fn status_label(&self) -> String {
         match &self.state {
+            SessionState::Running if self.is_terminal() => "alive".to_string(),
             SessionState::Running => self.status.as_str().to_string(),
             SessionState::Exited { code: Some(c) } => format!("exited ({c})"),
             SessionState::Exited { code: None } => "killed".to_string(),

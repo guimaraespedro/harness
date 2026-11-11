@@ -278,7 +278,7 @@ fn custom_tools_from_config_use_output_activity() {
     let out = env.cmd(&["new", "nope", "--detach"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("claude, codex, gemini, opencode, mytool"),
+        err.contains("claude, codex, gemini, opencode, shell, mytool"),
         "{err}"
     );
 }

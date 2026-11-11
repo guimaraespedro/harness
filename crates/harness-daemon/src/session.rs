@@ -4,8 +4,8 @@ use crate::input::LineTracker;
 use crate::vt::{VirtualTerminal, Vt100Terminal};
 use harness_core::title::title_from_prompt;
 use harness_core::{
-    Adapter, ScreenSnapshot, SessionInfo, SessionState, SpawnSpec, Status, StatusEvent,
-    WorktreeInfo, SESSION_ID_ENV,
+    Adapter, ScreenSnapshot, SessionInfo, SessionKind, SessionState, SpawnSpec, Status,
+    StatusEvent, WorktreeInfo, SESSION_ID_ENV,
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::{BTreeMap, VecDeque};
@@ -68,6 +68,7 @@ pub struct Session {
     pub model: Option<String>,
     pub args: Vec<String>,
     pub worktree: Option<WorktreeInfo>,
+    pub kind: SessionKind,
     pub adapter: Option<Arc<dyn Adapter>>,
     /// Status comes from the tool's hooks (otherwise from output activity).
     pub uses_hooks: bool,
@@ -134,6 +135,8 @@ pub struct NewSession {
     /// When resuming: the original start time and the tool's conversation id.
     pub created_at: Option<u64>,
     pub native_id: Option<String>,
+    /// Output shown above the new process's (a restarted terminal's old scrollback).
+    pub history: Vec<u8>,
 }
 
 impl Session {
@@ -166,7 +169,15 @@ impl Session {
         if cmd.get_env("TERM").is_none() {
             cmd.env("TERM", "xterm-256color");
         }
-        cmd.env(SESSION_ID_ENV, &req.id);
+        let kind = req.adapter.kind();
+        if kind == SessionKind::Agent {
+            cmd.env(SESSION_ID_ENV, &req.id);
+        } else {
+            // An agent started by hand inside a terminal must not report its status as
+            // the terminal's (nor inherit a session id from the client's environment).
+            cmd.env_remove(SESSION_ID_ENV);
+            cmd.env_remove(harness_core::HOOK_TOKEN_ENV);
+        }
 
         let mut child = pair
             .slave
@@ -201,6 +212,7 @@ impl Session {
                 args: req.args,
                 auto_title: req.auto_title,
                 worktree: req.worktree,
+                kind,
             },
             Some(req.adapter),
             req.uses_hooks,
@@ -213,6 +225,10 @@ impl Session {
         ));
         if track_input {
             *lock(&session.typed) = Some(LineTracker::default());
+        }
+        if !req.history.is_empty() {
+            // Before the reader thread starts, so it lands above the new output.
+            session.on_output(&req.history);
         }
 
         // Writer thread: PTY writes can block, so they never happen on the async runtime.
@@ -277,7 +293,10 @@ impl Session {
         let mut vt = Vt100Terminal::new(rows.max(1), cols.max(1));
         vt.process(saved_output);
         let uses_hooks = false;
-        Arc::new(Session::new(info, adapter, uses_hooks, Box::new(vt), None))
+        let s = Session::new(info, adapter, uses_hooks, Box::new(vt), None);
+        // Kept (not re-flushed: not dirty) so a restarted terminal can show it again.
+        lock(&s.term).raw.extend(saved_output);
+        Arc::new(s)
     }
 
     fn new(
@@ -297,6 +316,7 @@ impl Session {
             model: info.model,
             args: info.args,
             worktree: info.worktree,
+            kind: info.kind,
             adapter,
             uses_hooks,
             name: Mutex::new(Title {
@@ -351,6 +371,10 @@ impl Session {
 
     /// Status as the user should see it right now.
     fn effective_status(&self) -> (Status, u64) {
+        if self.kind == SessionKind::Terminal {
+            // Terminals have no status, only alive or not; their age is since they opened.
+            return (Status::Idle, self.created_at);
+        }
         let a = lock(&self.activity);
         let quiet = a.last_output.elapsed();
         if !self.uses_hooks || !a.hooks_seen {
@@ -429,6 +453,7 @@ impl Session {
             args: self.args.clone(),
             auto_title,
             worktree: self.worktree.clone(),
+            kind: self.kind,
         }
     }
 
@@ -554,6 +579,17 @@ impl Session {
             None => return false,
         };
         lines.iter().any(|l| self.title_from(l))
+    }
+
+    /// What a fresh shell replacing this terminal shows above its prompt: the old output
+    /// as plain, coloured lines (no full-screen app or input modes carried over), then a
+    /// marker line.
+    pub fn history_for_restart(&self) -> Vec<u8> {
+        let term = lock(&self.term);
+        let raw: Vec<u8> = term.raw.iter().copied().collect();
+        let (rows, cols) = term.vt.size();
+        drop(term);
+        crate::vt::history_for_restart(&raw, rows, cols)
     }
 
     pub fn screen_text(&self) -> String {

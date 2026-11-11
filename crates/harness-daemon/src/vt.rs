@@ -108,6 +108,46 @@ impl VirtualTerminal for Vt100Terminal {
     }
 }
 
+/// Line written between a terminal's old output and the fresh shell that replaced it.
+pub const NEW_SHELL_MARKER: &str = "── new shell ──";
+
+/// Turn a terminal's raw output (as written to a `rows` x `cols` screen) into what a fresh
+/// shell shows above its first prompt: the scrollback and main screen as plain lines with
+/// their colours, then a dim marker line. A full-screen app that was open (vim) is left as
+/// if it had quit, and no input modes, cursor style or half-finished escape sequence
+/// carries over. Empty if there was no output.
+pub fn history_for_restart(raw: &[u8], rows: u16, cols: u16) -> Vec<u8> {
+    let mut parser = vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES);
+    parser.process(raw);
+    // Back to the main screen (as when vim quits) and plain attributes.
+    parser.process(b"\x1b[?1049l\x1b[0m");
+    let mut text = String::new();
+    let mut state = vt100::capture::BasicFormattedCaptureState::new();
+    // Writing into a String can't fail.
+    let _ = parser.screen().write_contents_formatted_basic(
+        &mut text,
+        vt100::capture::BasicFormattedCaptureRange::Full(&mut state),
+    );
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // Drop the blank rows below the last output.
+    while lines.last().is_some_and(|l| {
+        vt100::capture::basic_formatted_to_plain(l)
+            .collect::<String>()
+            .trim()
+            .is_empty()
+    }) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = lines.join("\x1b[0m\r\n");
+    out.push_str("\x1b[0m\r\n\x1b[2m");
+    out.push_str(NEW_SHELL_MARKER);
+    out.push_str("\x1b[0m\r\n");
+    out.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +229,44 @@ mod tests {
         assert!(client.screen().alternate_screen());
         assert_eq!(client.screen().contents(), vt.text());
         assert_eq!(client.screen().cursor_position(), (1, 17));
+    }
+
+    #[test]
+    fn history_for_restart_keeps_lines_and_colours_but_not_modes() {
+        let mut raw = String::new();
+        for i in 1..=30 {
+            raw.push_str(&format!("$ echo {i}\r\n{i}\r\n"));
+        }
+        raw.push_str("\x1b[31mred\x1b[0m\r\n$ ");
+        // Left in vim with the mouse and kitty keys on.
+        raw.push_str("\x1b[?1049h\x1b[?1000h\x1b[>5u\x1b[Hvim screen");
+        let h = history_for_restart(raw.as_bytes(), 10, 40);
+        let text = String::from_utf8(h.clone()).unwrap();
+        assert!(!text.contains("vim screen"), "{text:?}");
+        assert!(!text.contains("\x1b[?1000h") && !text.contains("\x1b[>5u"));
+
+        let mut vt = Vt100Terminal::new(10, 40);
+        vt.process(&h);
+        vt.process(b"$ ");
+        let screen = vt.text();
+        assert!(screen.contains(NEW_SHELL_MARKER), "{screen}");
+        assert!(screen.trim_end().ends_with("$"), "{screen}");
+        assert!(!vt.parser.screen().alternate_screen());
+        assert_eq!(vt.parser.screen().cell(6, 0).unwrap().contents(), "r");
+        assert_eq!(
+            vt.parser.screen().cell(6, 0).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
+        // Everything from the first line is in the scrollback.
+        let snap = vt.snapshot(1000);
+        let top = feed(10, 40, snap.formatted.as_bytes());
+        assert!(
+            top.screen().contents().starts_with("$ echo 1\n1\n"),
+            "{}",
+            top.screen().contents()
+        );
+
+        assert!(history_for_restart(b"", 10, 40).is_empty());
+        assert!(history_for_restart(b"\r\n\r\n", 10, 40).is_empty());
     }
 }

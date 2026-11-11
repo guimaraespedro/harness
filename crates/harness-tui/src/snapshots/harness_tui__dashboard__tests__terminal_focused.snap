@@ -1,0 +1,24 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: text
+---
+"┌ harness ─ [hevy !] [side-proj] ───┲━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
+"│ SESSIONS                          ┃ hevy (zsh · /nonexistent/hevy · alive)    ✎ TYPING ┃"
+"│ ! migrate-db          claude    ⚠ ┃ $ npm test                                         ┃"
+"│ ◐ refactor-api        claude  12m ┃   PASS  src/auth/login.test.ts                     ┃"
+"│ ● fix-login           claude   2m ┃ Tests: 42 passed                                   ┃"
+"│ ○ docs-pass           claude   1h ┃ $                                                  ┃"
+"│ · old-run             claude  end ┃                                                    ┃"
+"│ ─ terminals ──────────────────────┃                                                    ┃"
+"│ ❯ dev-server          zsh      1h ┃                                                    ┃"
+"│ ❯ hevy                zsh      5m ┃                                                    ┃"
+"│ ❯ scratch             zsh     end ┃                                                    ┃"
+"│                                   ┃                                                    ┃"
+"│                                   ┃                                                    ┃"
+"│                                   ┃                                                    ┃"
+"├───────────────────────────────────┺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩"
+"│ MCP  — a terminal has no MCP servers                                                   │"
+"├────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ✎ typing into hevy · Ctrl-] back to list · Ctrl-] f full screen                        │"
+"└────────────────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me                     ? all keys "

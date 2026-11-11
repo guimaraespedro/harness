@@ -3,6 +3,7 @@
 //! filter) use.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harness_core::TERMINAL_TOOL;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -147,8 +148,24 @@ pub struct NewDialog {
     home: String,
 }
 
+/// How a tool is named in the dialog: the plain shell is "terminal".
+pub fn tool_label(tool: &str) -> &str {
+    if tool == TERMINAL_TOOL {
+        "terminal"
+    } else {
+        tool
+    }
+}
+
 impl NewDialog {
-    pub fn new(worktree: bool, tools: Vec<String>, folder: &std::path::Path, home: &str) -> Self {
+    pub fn new(
+        worktree: bool,
+        mut tools: Vec<String>,
+        folder: &std::path::Path,
+        home: &str,
+    ) -> Self {
+        // Agents first; "terminal" last.
+        tools.sort_by_key(|t| t == TERMINAL_TOOL);
         Self {
             worktree,
             tools,
@@ -164,7 +181,22 @@ impl NewDialog {
         }
     }
 
+    /// The selected tool is a plain terminal (no model, no prompt).
+    pub fn terminal(&self) -> bool {
+        self.tools.get(self.tool).map(String::as_str) == Some(TERMINAL_TOOL)
+    }
+
+    /// Fields the cursor moves through (a terminal has no model or prompt).
     fn fields(&self) -> Vec<Field> {
+        let mut f = self.rows();
+        if self.terminal() {
+            f.retain(|f| !matches!(f, Field::Model | Field::Prompt));
+        }
+        f
+    }
+
+    /// Rows shown (the same for every tool, so the dialog doesn't jump around).
+    fn rows(&self) -> Vec<Field> {
         let mut f = vec![Field::Tool, Field::Model, Field::Prompt, Field::Folder];
         if self.worktree {
             f.push(Field::Branch);
@@ -192,10 +224,11 @@ impl NewDialog {
     pub fn spec(&self) -> Option<NewSessionSpec> {
         let tool = self.tools.get(self.tool)?.clone();
         let opt = |t: &TextField| Some(t.text.trim().to_string()).filter(|s| !s.is_empty());
+        let agent = !self.terminal();
         Some(NewSessionSpec {
             tool,
-            model: opt(&self.model),
-            prompt: opt(&self.prompt),
+            model: opt(&self.model).filter(|_| agent),
+            prompt: opt(&self.prompt).filter(|_| agent),
             cwd: untilde(self.folder.text.trim(), &self.home),
             worktree: self.worktree,
             branch: if self.worktree {
@@ -236,10 +269,11 @@ impl NewDialog {
                     KeyCode::Char(c) => {
                         // Jump to the next tool starting with that letter.
                         let c = c.to_ascii_lowercase();
-                        if let Some(i) = (1..=n)
-                            .map(|d| (self.tool + d) % n)
-                            .find(|&i| self.tools.get(i).is_some_and(|t| t.starts_with(c)))
-                        {
+                        if let Some(i) = (1..=n).map(|d| (self.tool + d) % n).find(|&i| {
+                            self.tools
+                                .get(i)
+                                .is_some_and(|t| tool_label(t).starts_with(c))
+                        }) {
                             self.tool = i;
                         }
                     }
@@ -262,14 +296,15 @@ impl NewDialog {
         } else {
             format!(" New session in {project} ")
         };
-        let rows = if self.worktree { 5 } else { 4 };
+        let rows = self.rows().len() as u16;
         let area = centered(screen, 70, rows + 6);
         let inner = frame(buf, area, &title);
         let label_w = 8u16;
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let dim = Style::new().fg(Color::DarkGray);
         let mut y = inner.y;
-        for field in self.fields() {
+        let terminal = self.terminal();
+        for field in self.rows() {
             let focused = field == self.focus;
             let label = match field {
                 Field::Tool => "Tool",
@@ -301,12 +336,15 @@ impl NewDialog {
                         } else {
                             dim
                         };
-                        spans.push(Span::styled(format!(" {t} "), style));
+                        spans.push(Span::styled(format!(" {} ", tool_label(t)), style));
                     }
                     if self.tools.is_empty() {
                         spans.push(Span::styled("(no tools)", dim));
                     }
                     Line::from(spans).render(value, buf);
+                }
+                Field::Model | Field::Prompt if terminal => {
+                    Line::styled("—", dim).render(text, buf)
                 }
                 Field::Model => self.model.render(buf, text, focused, "tool's default"),
                 Field::Prompt => {
@@ -335,6 +373,11 @@ impl NewDialog {
         } else if self.worktree {
             Line::styled(
                 "A new branch, checked out in its own folder under ~/.harness/worktrees.",
+                dim,
+            )
+        } else if terminal {
+            Line::styled(
+                "Your login shell in this folder; you're typing into it right away.",
                 dim,
             )
         } else {
@@ -505,9 +548,10 @@ impl Dialog {
                     ("Ctrl-]", "while typing: back to the list"),
                     ("Ctrl-] f", "while typing: full screen"),
                     ("n", "new session"),
+                    ("t", "new terminal (your shell, in this project)"),
                     ("w", "new session in its own git worktree"),
                     ("r", "rename session"),
-                    ("x", "kill / remove session"),
+                    ("x", "kill / remove session; ended terminals: no confirm"),
                     ("/", "filter sessions (esc clears)"),
                     ("m", "MCP servers"),
                     ("q", "quit (agents keep running)"),
@@ -638,6 +682,35 @@ mod tests {
         f.on_key(key(KeyCode::Home));
         f.on_key(key(KeyCode::Delete));
         assert_eq!(f.text, "afé");
+    }
+
+    #[test]
+    fn new_dialog_terminal_has_no_model_or_prompt() {
+        let tools = vec!["shell".into(), "claude".into(), "codex".into()];
+        let mut d = NewDialog::new(
+            false,
+            tools,
+            std::path::Path::new("/home/u/proj"),
+            "/home/u",
+        );
+        // "terminal" is listed last.
+        assert_eq!(d.tools, ["claude", "codex", "shell"]);
+        assert!(!d.terminal());
+        d.on_key(key(KeyCode::Tab));
+        typed_dialog(&mut d, "opus");
+        d.on_key(key(KeyCode::BackTab));
+        // `t` jumps to "terminal" (its label, not its id).
+        d.on_key(key(KeyCode::Char('t')));
+        assert!(d.terminal());
+        // The cursor skips the model and prompt rows.
+        d.on_key(key(KeyCode::Tab));
+        assert_eq!(d.focus, Field::Folder);
+        d.on_key(key(KeyCode::Tab));
+        assert_eq!(d.focus, Field::Tool);
+        let spec = d.spec().unwrap();
+        assert_eq!(spec.tool, "shell");
+        assert_eq!(spec.model, None);
+        assert_eq!(spec.cwd, std::path::Path::new("/home/u/proj"));
     }
 
     #[test]
