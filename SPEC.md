@@ -136,7 +136,48 @@ acceptance checks pass.
 - Notifications.
 - **Accept:** I use it for a full workday instead of plain terminal tabs.
 
-### M5 — later / maybe
+### M5 — one screen
+Talk to agents without leaving the dashboard. The session list stays visible while I type
+into an agent, so I can keep an eye on the others and rename / kill / switch at any moment.
+
+```
+┌ harness ─ [hevy] [side-proj] [+] ─────────────────────────────────────┐
+│ SESSIONS                     │ fix-login (claude · opus)   ✎ TYPING   │
+│ ● fix-login     claude  2m   │ ╭───────────────────────────────────╮  │
+│ ◐ refactor-api  codex   12m  │ │ > add a test for the expired-token│  │
+│ ○ docs-pass     gemini  1h   │ │   case_                           │  │
+│ ! migrate-db    claude  ⚠    │ ╰───────────────────────────────────╯  │
+├──────────────────────────────┴────────────────────────────────────────┤
+│ MCP  ✓ github (42)  ✓ trello (18)  ⚠ exa (needs auth)  ✗ local-db     │
+├───────────────────────────────────────────────────────────────────────┤
+│ typing into fix-login · Ctrl-] back to list · Ctrl-] f full screen    │
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+- The right pane becomes **interactive**: `Enter` (or `i`) on a session focuses the pane and
+  every key goes to the agent, exactly as when attached. The agent's real screen is shown
+  live in the pane (colours, cursor, its own UI), not a copy of the text.
+- The pane is clearly marked when it has focus (highlighted border + "TYPING" label + footer
+  hint), so I always know whether keys go to the agent or to harness.
+- `Ctrl-]` returns focus to the session list; the agent keeps running. All dashboard keys
+  (`r` rename, `x` kill, `n` new, `/` filter, ↑/↓, tabs…) work as before from the list.
+- Quick switch without leaving typing mode: `Ctrl-]` then `↑`/`↓` moves to the
+  previous/next session and focuses it straight away.
+- The agent is sized to the pane (not the full terminal) and is resized whenever the pane or
+  terminal changes size. When I go back to full-screen attach, it's resized to full size.
+- Full-screen attach is still available: `f` on the list (or `Ctrl-]` `f` while typing)
+  zooms the session to the whole terminal; `Ctrl-]` from there comes back to the dashboard.
+- Choosing the default for `Enter` (pane vs full screen) is a setting in `config.json`;
+  default is the pane.
+- Status dots, notifications and the MCP bar keep updating while I type. A session I'm
+  typing into counts as "attached" (no notification for it, its "done" is marked seen).
+- Mouse wheel over the pane scrolls the agent's scrollback; typing jumps back to the bottom.
+- **Accept:** with 3 sessions open (Claude + Codex), I give each a prompt, answer a
+  permission question, rename one and kill one — all without ever leaving the dashboard
+  screen. Claude Code and Codex look and behave correctly in the pane (input box, colours,
+  cursor, resizing the terminal window).
+
+### M6 — later / maybe
 - One place to define MCP servers that get synced into every tool.
 - MCP gateway: agents connect through harness so I can see each tool call live.
 - An "orchestrator" session that can list, read and message other sessions.

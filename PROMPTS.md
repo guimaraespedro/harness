@@ -44,6 +44,19 @@ steps in the README yourself before moving on. If something's off, describe what
 > worktree sessions, rename, kill, filter, project tabs, auto-titles, resume after daemon
 > restart, and notifications. Update README and commit.
 
+## M5
+
+> Read SPEC.md and CLAUDE.md. M0–M4 are done. Build milestone M5: one screen. Make the
+> dashboard's right pane an interactive terminal for the selected session, so I can type
+> into agents while the session list stays visible, with Ctrl-] to return focus to the list
+> and `f` for full-screen attach. Render the agent's real screen in the pane (colours,
+> cursor, wide characters), size the agent's PTY to the pane and resize on every change,
+> and forward keys exactly like attach does — including the extended keyboard modes Claude
+> Code and Codex switch on (see the Ctrl-] fix in git history). Make it obvious when the pane
+> has focus. Add TestBackend + insta snapshots for focused/unfocused states and integration
+> tests with the fake agent for typing, focus switching, resize and Ctrl-] in every keyboard
+> mode. Update README "How to try it" for M5 and commit.
+
 ---
 
 ## When things break
