@@ -30,9 +30,6 @@ use std::time::{Duration, Instant};
 const REFRESH: Duration = Duration::from_millis(100);
 /// Shortest time between two redraws while the pane's agent is printing.
 const FRAME: Duration = Duration::from_millis(12);
-/// After `Ctrl-]` leaves the pane, `↑`/`↓` within this long type into the previous / next
-/// session straight away.
-pub const QUICK_SWITCH: Duration = Duration::from_millis(1500);
 /// Lines the mouse wheel scrolls.
 const WHEEL_LINES: isize = 3;
 /// Colour of the pane's border and labels while you're typing into it.
@@ -136,8 +133,9 @@ pub struct App {
     /// The session you're typing into in the right pane (it has the keyboard). `None`:
     /// the list has it.
     pub pane: Option<PaneTerm>,
-    /// When `Ctrl-]` last left the pane (for `Ctrl-]` `↑`/`↓`/`f`).
-    quick_switch: Option<Instant>,
+    /// `Ctrl-]` just left the pane and no key has been pressed since (`Ctrl-]` `f` zooms
+    /// and comes back to typing).
+    just_left: bool,
     /// What `Enter` does (`config.json` `"enter"`).
     pub enter_opens: EnterOpens,
     /// Size of the pane's terminal area (cols, rows), if the window is big enough.
@@ -203,7 +201,7 @@ impl App {
             filter_editing: false,
             last_status: None,
             pane: None,
-            quick_switch: None,
+            just_left: false,
             enter_opens: EnterOpens::default(),
             pane_size: None,
             preview_scroll: 0,
@@ -225,7 +223,7 @@ impl App {
     /// `Ctrl-]` left the pane: the list has the keys again.
     pub fn leave_pane(&mut self) {
         self.pane = None;
-        self.quick_switch = Some(Instant::now());
+        self.just_left = true;
     }
 
     /// The session's stream ended while you were typing into it.
@@ -239,11 +237,6 @@ impl App {
                 .unwrap_or(p.id);
             self.show_message(format!("{name} ended"));
         }
-    }
-
-    fn quick_switch_active(&self) -> bool {
-        self.quick_switch
-            .is_some_and(|t| t.elapsed() < QUICK_SWITCH)
     }
 
     /// What `Enter` on session `id` does.
@@ -454,29 +447,14 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        // Right after `Ctrl-]` left the pane: ↑/↓ type into the previous / next session,
-        // f zooms the one you were typing into.
-        if self.quick_switch.is_some() && self.dialog.is_none() {
-            let active = self.quick_switch_active();
-            self.quick_switch = None;
-            if active {
-                let delta = match key.code {
-                    KeyCode::Up => Some(-1),
-                    KeyCode::Down => Some(1),
-                    _ => None,
-                };
-                if let Some(delta) = delta {
-                    self.move_selection(delta);
-                    return match self.selected_visible() {
-                        Some(s) => Action::Focus(s.id.clone()),
-                        None => Action::None,
-                    };
-                }
-                if key.code == KeyCode::Char('f') {
-                    if let Some(s) = self.selected_visible() {
-                        return Action::Zoom(s.id.clone());
-                    }
-                }
+        // `Ctrl-]` `f`: full screen for the session you were typing into, and back to typing
+        // afterwards. Every other key after `Ctrl-]` (arrows included) is a plain list key.
+        if std::mem::take(&mut self.just_left)
+            && self.dialog.is_none()
+            && key.code == KeyCode::Char('f')
+        {
+            if let Some(s) = self.selected_visible() {
+                return Action::Zoom(s.id.clone());
             }
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1043,16 +1021,6 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
                 Span::raw(" back to list · "),
                 Span::styled("Ctrl-] f", bold),
                 Span::raw(" full screen"),
-            ])
-            .render(keys_area, buf);
-        }
-        _ if app.quick_switch_active() && app.dialog.is_none() => {
-            Line::from(vec![
-                Span::raw(" "),
-                Span::styled("↑/↓", bold),
-                Span::raw(" type into previous / next · "),
-                Span::styled("f", bold),
-                Span::raw(" full screen · other keys: list"),
             ])
             .render(keys_area, buf);
         }
@@ -1797,7 +1765,7 @@ impl Ui<'_> {
             Ok(stream) => {
                 self.app.selected = Some(id.to_string());
                 self.app.preview = None;
-                self.app.quick_switch = None;
+                self.app.just_left = false;
                 self.app.pane = Some(PaneTerm::new(id, rows, cols));
                 self.pane_in = PaneInput::default();
                 self.link = Some(Link {
@@ -1936,7 +1904,7 @@ impl Ui<'_> {
     /// into it in the pane.
     fn full_screen(&mut self, id: &str, back_to_pane: bool) -> anyhow::Result<()> {
         self.close_pane();
-        self.app.quick_switch = None;
+        self.app.just_left = false;
         let api = self.api;
         let res = self.screen.suspended(|| api.attach(id))?;
         self.keys.clear();
@@ -2744,38 +2712,45 @@ mod tests {
     }
 
     #[test]
-    fn quick_switch_after_ctrl_bracket() {
+    fn arrows_after_ctrl_bracket_only_move_the_selection() {
         let mut app = typing_app();
         let order: Vec<_> = app.visible().iter().map(|s| s.id.clone()).collect();
         assert_eq!(order, ["d4444", "b22", "a1", "c333", "e1"]);
-        // Ctrl-] then ↓: straight into the next session.
+        // Ctrl-] then ↓ / ↑, however quickly: the selection moves, nothing gets focus.
         app.leave_pane();
-        assert!(
-            matches!(app.on_key(KeyEvent::from(KeyCode::Down)), Action::Focus(id) if id == "c333")
-        );
-        assert_eq!(app.selected.as_deref(), Some("c333"));
-        // Ctrl-] then ↑.
-        app.leave_pane();
-        assert!(matches!(app.on_key(KeyEvent::from(KeyCode::Up)), Action::Focus(id) if id == "a1"));
-        // Ctrl-] then f: full screen, coming back to typing afterwards.
-        app.leave_pane();
-        assert!(matches!(app.on_key(key('f')), Action::Zoom(id) if id == "a1"));
-        // Only the first key after Ctrl-]: then arrows just move the selection.
-        app.leave_pane();
-        assert!(matches!(app.on_key(key('j')), Action::None));
-        assert_eq!(app.selected.as_deref(), Some("c333"));
-        assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Up)),
-            Action::None
-        ));
-        assert_eq!(app.selected.as_deref(), Some("a1"));
-        // ... and only shortly after Ctrl-].
-        app.leave_pane();
-        app.quick_switch = Some(Instant::now() - QUICK_SWITCH);
         assert!(matches!(
             app.on_key(KeyEvent::from(KeyCode::Down)),
             Action::None
         ));
+        assert_eq!(app.selected.as_deref(), Some("c333"));
+        app.leave_pane();
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Up)),
+            Action::None
+        ));
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Up)),
+            Action::None
+        ));
+        assert_eq!(app.selected.as_deref(), Some("b22"));
+        assert!(!app.typing());
+        // Enter is what types into it.
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Focus(id) if id == "b22")
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_f_zooms_and_comes_back_to_typing() {
+        let mut app = typing_app();
+        // Ctrl-] f: full screen, coming back to typing afterwards.
+        app.leave_pane();
+        assert!(matches!(app.on_key(key('f')), Action::Zoom(id) if id == "a1"));
+        // f after anything else: full screen, coming back to the list.
+        app.leave_pane();
+        app.on_key(key('j'));
+        app.on_key(key('k'));
+        assert!(matches!(app.on_key(key('f')), Action::Attach(id) if id == "a1"));
         // Other dashboard keys work as usual right after Ctrl-].
         app.leave_pane();
         app.on_key(key('r'));

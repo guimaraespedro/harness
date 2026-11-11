@@ -273,7 +273,7 @@ fn ctrl_bracket_leaves_the_pane_in_every_keyboard_mode() {
 }
 
 #[test]
-fn ctrl_bracket_then_arrows_switches_sessions_while_typing() {
+fn arrows_after_ctrl_bracket_move_through_the_list_without_typing() {
     let env = TestEnv::new();
     let ids: Vec<String> = ["one", "two", "three"]
         .iter()
@@ -283,42 +283,41 @@ fn ctrl_bracket_then_arrows_switches_sessions_while_typing() {
     t.wait_for("PREVIEW:");
     // Let them go idle so the list order settles (activity-based status).
     std::thread::sleep(Duration::from_secs(4));
-    t.type_text("kkkkk\r");
-    t.wait_for("✎ TYPING");
     let typing_into =
         |env: &TestEnv| -> Option<String> { ids.iter().find(|id| attached(env, id) == 1).cloned() };
+    let previewed = |t: &Terminal| -> String {
+        let v = t.visible();
+        let i = v.find("PREVIEW: ").expect("a preview") + "PREVIEW: ".len();
+        v[i..].split(" (").next().unwrap().to_string()
+    };
+    t.type_text("kkkkk\r");
+    t.wait_for("✎ TYPING");
     wait_until("one session attached", || typing_into(&env).is_some());
-    let first = typing_into(&env).unwrap();
 
-    // Ctrl-] ↓ in one go (as a fast typist sends it): typing into the next one.
+    // Ctrl-] then ↓ right away, even in the same burst: only the selection moves.
     t.type_text("\x1d\x1b[B");
-    wait_until("typing into the next session", || {
-        typing_into(&env).is_some_and(|id| id != first)
-    });
+    t.wait_gone("✎ TYPING");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!t.visible().contains("✎ TYPING"), "{}", t.visible());
+    let second = previewed(&t);
+    // Ctrl-] then ↓ ↑ as separate keystrokes, quickly.
+    t.type_text("\r");
     t.wait_for("✎ TYPING");
-    let second = typing_into(&env).unwrap();
-    t.type_text("for the second\r");
-    wait_pane(&t, COLS, ROWS, "echo: for the second");
-    let name = session(&env, &second)["name"].as_str().unwrap().to_string();
-    t.wait_for(&format!("typing into {name}"));
-
-    // Ctrl-] then ↑ (separate keystrokes): back to the first.
     t.type_text("\x1d");
     t.wait_gone("✎ TYPING");
+    t.type_text("\x1b[B");
     t.type_text("\x1b[A");
-    wait_until("typing into the first again", || {
-        typing_into(&env).as_deref() == Some(first.as_str())
-    });
-    t.wait_for("✎ TYPING");
-
-    // A while after Ctrl-], arrows just move through the list.
-    t.type_text("\x1d");
-    t.wait_gone("✎ TYPING");
-    std::thread::sleep(Duration::from_millis(1800));
     t.type_text("\x1b[B");
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!t.visible().contains("✎ TYPING"));
-    assert!(ids.iter().all(|id| attached(&env, id) == 0));
+    assert!(!t.visible().contains("✎ TYPING"), "{}", t.visible());
+    assert_ne!(previewed(&t), second, "the selection moved on");
+    wait_until("nothing attached", || {
+        ids.iter().all(|id| attached(&env, id) == 0)
+    });
+    // Enter types into the selected one.
+    let third = previewed(&t);
+    t.type_text("\r");
+    t.wait_for(&format!("typing into {third}"));
 }
 
 #[test]
@@ -361,9 +360,10 @@ fn the_agent_is_sized_to_the_pane_and_follows_resizes() {
         last_line_with(&t, 90, 24, "size: ") == Some(size(90, 24))
     });
 
-    // `f` from the list (not right after Ctrl-]): Ctrl-] comes back to the list.
+    // `f` from the list (not as the first key after Ctrl-]): Ctrl-] comes back to the
+    // list.
     leave(&mut t);
-    std::thread::sleep(Duration::from_millis(1700));
+    t.type_text("jk");
     t.type_text("f");
     t.wait_gone("SESSIONS");
     t.type_text("size\r");

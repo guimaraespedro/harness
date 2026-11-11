@@ -485,10 +485,13 @@ increasing precedence. Nothing outside the adapters knows these paths.
 
 ### Keys
 
-- **`Ctrl-]` `↑`/`↓` vs plain `↑`/`↓`.** The spec wants both "Ctrl-] returns to the list,
-  where ↑/↓ work as before" and "Ctrl-] then ↑/↓ switches and keeps typing". Resolved with a
-  short window: only the **first** key after `Ctrl-]`, and only within **1.5 s**, does the
-  quick switch. The footer shows the hint during that time.
+- **Arrows never start typing.** The first version had `Ctrl-]` then `↑`/`↓` (within
+  1.5 s) jump straight into typing in the next session. In use, arrows pressed to browse
+  right after leaving the pane focused sessions by surprise, so it was removed (owner's
+  call): on the list, arrows only move the selection, and Enter / `i` start typing.
+- **`Ctrl-]` `f`** (`f` as the first key after `Ctrl-]`, no time limit) zooms the session
+  you were typing into and `Ctrl-]` from full screen comes back to typing; `f` at any other
+  time comes back to the list.
 - **`f`** = full screen from the list; `Ctrl-]` `f` from typing. Coming back with `Ctrl-]`
   returns to where you were (typing, or the list).
 - **`i`** always types into the pane; **Enter** follows `"enter"` in `config.json`

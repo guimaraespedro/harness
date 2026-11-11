@@ -32,7 +32,7 @@ doesn't stop them.
 - **Type into agents right in the dashboard.** `Enter` on a session turns the right pane
   into that agent: its real screen, colours and cursor, sized to the pane. Every key goes to
   it while the session list stays in view, so you can watch the others. `Ctrl-]` gives the
-  keys back to the list; `Ctrl-]` `↑`/`↓` jumps straight into the previous / next session.
+  keys back to the list, where the arrows pick another session and `Enter` types into it.
 - **Full screen when you want it.** `f` (or `harness attach <name>`) turns the whole
   terminal into that agent, exactly as if you'd run it yourself. `Ctrl-]` takes you back.
   When you reattach, your screen and scrollback are where you left them.
@@ -140,7 +140,7 @@ close the dashboard (the agents keep running).
 | `↑`/`↓` or `j`/`k` | Select a session |
 | `←`/`→` or `Tab` | Switch project tab |
 | `Enter` or `i` | Type into the session in the right pane (resumes a stopped one) |
-| `Ctrl-]` | While typing: back to the list. Then, right away, `↑`/`↓` types into the previous / next session, `f` goes full screen |
+| `Ctrl-]` | While typing: back to the list. `Ctrl-]` `f` goes full screen (and `Ctrl-]` comes back to typing) |
 | `f` | Full screen (attach). `Ctrl-]` comes back |
 | mouse wheel | Scroll the pane through the session's history |
 | `n` | New session: tool, model, first prompt, folder |

@@ -161,8 +161,8 @@ into an agent, so I can keep an eye on the others and rename / kill / switch at 
   hint), so I always know whether keys go to the agent or to harness.
 - `Ctrl-]` returns focus to the session list; the agent keeps running. All dashboard keys
   (`r` rename, `x` kill, `n` new, `/` filter, ↑/↓, tabs…) work as before from the list.
-- Quick switch without leaving typing mode: `Ctrl-]` then `↑`/`↓` moves to the
-  previous/next session and focuses it straight away.
+- Switching sessions: `Ctrl-]`, `↑`/`↓` to pick another one, `Enter` to type into it.
+  Arrows on the list only ever move the selection; they never start typing by themselves.
 - The agent is sized to the pane (not the full terminal) and is resized whenever the pane or
   terminal changes size. When I go back to full-screen attach, it's resized to full size.
 - Full-screen attach is still available: `f` on the list (or `Ctrl-]` `f` while typing)

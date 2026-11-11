@@ -30,9 +30,9 @@ cargo install --path crates/harness
    work again (`r` rename, `x` kill, `n` new, `/` filter, ↑/↓, tabs…). The agent keeps
    running.
 
-3. **Jump between agents while typing:** press `Ctrl-]` and then, straight away, `↓` or `↑`.
-   You're now typing into the next / previous session. (Wait more than a second after
-   `Ctrl-]` and the arrows just move through the list, as usual.)
+3. **Switch to another agent:** `Ctrl-]`, then `↓`/`↑` to pick another session (the
+   arrows only move the selection, however fast you press them), then Enter to type into
+   it.
 
 4. **Full screen when you want it:** `f` on the list (or `Ctrl-]` then `f` while typing)
    gives the whole terminal to the agent; `Ctrl-]` comes back. If you zoomed in from
