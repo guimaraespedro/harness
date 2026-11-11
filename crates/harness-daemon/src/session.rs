@@ -1,15 +1,17 @@
 //! One agent process running in a PTY, owned by the daemon.
 
+use crate::input::LineTracker;
 use crate::vt::{VirtualTerminal, Vt100Terminal};
+use harness_core::title::title_from_prompt;
 use harness_core::{
     Adapter, ScreenSnapshot, SessionInfo, SessionState, SpawnSpec, Status, StatusEvent,
-    SESSION_ID_ENV,
+    WorktreeInfo, SESSION_ID_ENV,
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -59,20 +61,45 @@ struct Pty {
 
 pub struct Session {
     pub id: String,
-    pub name: String,
     pub tool: String,
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub created_at: u64,
+    pub model: Option<String>,
+    pub args: Vec<String>,
+    pub worktree: Option<WorktreeInfo>,
     pub adapter: Option<Arc<dyn Adapter>>,
     /// Status comes from the tool's hooks (otherwise from output activity).
     pub uses_hooks: bool,
+    name: Mutex<Title>,
+    /// Watch what's typed for the first prompt (tools whose hooks don't report prompts).
+    typed: Mutex<Option<LineTracker>>,
+    /// The user removed it (`x`): don't save it again.
+    removed: AtomicBool,
+    /// The process has exited and its exit handler has run (hooks released etc.). Always
+    /// true for sessions restored from the database.
+    finished: AtomicBool,
     state: Mutex<SessionState>,
     attached: AtomicUsize,
     activity: Mutex<Activity>,
     term: Mutex<TermState>,
     tx: broadcast::Sender<Output>,
     pty: Option<Pty>,
+}
+
+/// A session's name, and whether it's still a placeholder the first prompt replaces.
+struct Title {
+    name: String,
+    auto: bool,
+}
+
+/// What applying a hook event did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// Anything worth saving changed.
+    pub changed: bool,
+    /// The status changed to this.
+    pub became: Option<Status>,
 }
 
 /// Lock a mutex, recovering from poisoning: one panicking thread must not take the whole
@@ -92,6 +119,8 @@ pub struct AttachStart {
 pub struct NewSession {
     pub id: String,
     pub name: String,
+    /// `name` is a placeholder: replace it with a title from the first prompt.
+    pub auto_title: bool,
     pub tool: String,
     pub adapter: Arc<dyn Adapter>,
     pub uses_hooks: bool,
@@ -99,6 +128,12 @@ pub struct NewSession {
     pub client_env: BTreeMap<String, String>,
     pub rows: u16,
     pub cols: u16,
+    pub model: Option<String>,
+    pub args: Vec<String>,
+    pub worktree: Option<WorktreeInfo>,
+    /// When resuming: the original start time and the tool's conversation id.
+    pub created_at: Option<u64>,
+    pub native_id: Option<String>,
 }
 
 impl Session {
@@ -148,6 +183,7 @@ impl Session {
         let mut command = vec![req.spec.program.clone()];
         command.extend(req.spec.args.iter().cloned());
 
+        let track_input = req.auto_title && !(req.uses_hooks && req.adapter.prompts_in_hooks());
         let session = Arc::new(Session::new(
             SessionInfo {
                 id: req.id,
@@ -155,12 +191,16 @@ impl Session {
                 tool: req.tool,
                 cwd: req.spec.cwd.clone(),
                 command,
-                created_at: now_secs(),
+                created_at: req.created_at.unwrap_or_else(now_secs),
                 state: SessionState::Running,
                 attached: 0,
                 status: Status::Idle,
                 status_since: now_secs(),
-                native_id: None,
+                native_id: req.native_id,
+                model: req.model,
+                args: req.args,
+                auto_title: req.auto_title,
+                worktree: req.worktree,
             },
             Some(req.adapter),
             req.uses_hooks,
@@ -171,6 +211,9 @@ impl Session {
                 killer: Mutex::new(killer),
             }),
         ));
+        if track_input {
+            *lock(&session.typed) = Some(LineTracker::default());
+        }
 
         // Writer thread: PTY writes can block, so they never happen on the async runtime.
         std::thread::Builder::new()
@@ -217,6 +260,7 @@ impl Session {
                     drop(term);
                 }
                 on_exit(&s);
+                s.finished.store(true, Ordering::SeqCst);
             })?;
 
         Ok(session)
@@ -246,13 +290,22 @@ impl Session {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Session {
             id: info.id,
-            name: info.name,
             tool: info.tool,
             cwd: info.cwd,
             command: info.command,
             created_at: info.created_at,
+            model: info.model,
+            args: info.args,
+            worktree: info.worktree,
             adapter,
             uses_hooks,
+            name: Mutex::new(Title {
+                name: info.name,
+                auto: info.auto_title,
+            }),
+            typed: Mutex::new(None),
+            removed: AtomicBool::new(false),
+            finished: AtomicBool::new(pty.is_none()),
             state: Mutex::new(info.state),
             attached: AtomicUsize::new(0),
             activity: Mutex::new(Activity {
@@ -314,11 +367,55 @@ impl Session {
         (a.status, a.since)
     }
 
+    pub fn name(&self) -> String {
+        lock(&self.name).name.clone()
+    }
+
+    /// Rename (by the user): no automatic title after this.
+    pub fn rename(&self, name: &str) {
+        let mut t = lock(&self.name);
+        t.name = name.to_string();
+        t.auto = false;
+        *lock(&self.typed) = None;
+    }
+
+    /// Title the session from `prompt` if it still has a placeholder name. Returns true
+    /// if it was renamed.
+    pub fn title_from(&self, prompt: &str) -> bool {
+        let mut t = lock(&self.name);
+        if !t.auto {
+            return false;
+        }
+        let Some(title) = title_from_prompt(prompt) else {
+            return false;
+        };
+        t.name = title;
+        t.auto = false;
+        *lock(&self.typed) = None;
+        true
+    }
+
+    pub fn mark_removed(&self) {
+        self.removed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::SeqCst)
+    }
+
     pub fn info(&self) -> SessionInfo {
         let (status, status_since) = self.effective_status();
+        let (name, auto_title) = {
+            let t = lock(&self.name);
+            (t.name.clone(), t.auto)
+        };
         SessionInfo {
             id: self.id.clone(),
-            name: self.name.clone(),
+            name,
             tool: self.tool.clone(),
             cwd: self.cwd.clone(),
             command: self.command.clone(),
@@ -328,24 +425,32 @@ impl Session {
             status,
             status_since,
             native_id: lock(&self.activity).native_id.clone(),
+            model: self.model.clone(),
+            args: self.args.clone(),
+            auto_title,
+            worktree: self.worktree.clone(),
         }
     }
 
-    /// Apply a hook event. Returns true if anything changed.
-    pub fn apply(&self, ev: StatusEvent) -> bool {
+    /// Apply a hook event.
+    pub fn apply(&self, ev: StatusEvent) -> Applied {
+        let mut out = Applied::default();
+        if let Some(p) = &ev.prompt {
+            out.changed |= self.title_from(p);
+        }
         let attached = self.attached.load(Ordering::SeqCst) > 0;
         let mut a = lock(&self.activity);
-        let mut changed = !a.hooks_seen;
+        out.changed |= !a.hooks_seen;
         a.hooks_seen = true;
         if let Some(id) = ev.native_id {
             if a.native_id.as_deref() != Some(id.as_str()) {
                 a.native_id = Some(id);
-                changed = true;
+                out.changed = true;
             }
         }
         if let Some(mut st) = ev.status {
             if ev.only_from.is_some_and(|from| from != a.status) {
-                return changed;
+                return out;
             }
             // Finishing while you watch: you've already seen it.
             if st == Status::Done && attached {
@@ -354,10 +459,16 @@ impl Session {
             if st != a.status {
                 a.status = st;
                 a.since = now_secs();
-                changed = true;
+                out.changed = true;
+                out.became = Some(st);
             }
         }
-        changed
+        out
+    }
+
+    /// Clients currently attached.
+    pub fn attached(&self) -> usize {
+        self.attached.load(Ordering::SeqCst)
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -429,11 +540,17 @@ impl Session {
         self.attached.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Type bytes into the agent.
-    pub fn write_input(&self, bytes: &[u8]) {
+    /// Type bytes into the agent. Returns true if this titled the session (its first
+    /// typed line, for tools whose hooks don't report prompts).
+    pub fn write_input(&self, bytes: &[u8]) -> bool {
         if let Some(pty) = &self.pty {
             let _ = lock(&pty.input).send(bytes.to_vec());
         }
+        let lines = match lock(&self.typed).as_mut() {
+            Some(t) => t.feed(bytes),
+            None => return false,
+        };
+        lines.iter().any(|l| self.title_from(l))
     }
 
     pub fn screen_text(&self) -> String {

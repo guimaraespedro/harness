@@ -1,10 +1,12 @@
 //! Shared types for harness: sessions, the daemon protocol, the adapter trait and paths.
 
 pub mod adapter;
+pub mod config;
 pub mod mcp;
 pub mod paths;
 pub mod protocol;
 pub mod session;
+pub mod title;
 
 pub use adapter::{
     program_override, shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, SessionHook,
@@ -15,7 +17,7 @@ pub use mcp::{
     McpTransport,
 };
 pub use protocol::{Request, Response};
-pub use session::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status};
+pub use session::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status, WorktreeInfo};
 
 /// Environment variables harness sets for every agent process.
 pub const SESSION_ID_ENV: &str = "HARNESS_SESSION_ID";

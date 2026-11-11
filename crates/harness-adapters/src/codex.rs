@@ -81,7 +81,14 @@ impl Adapter for Codex {
             "Interrupt" => StatusEvent::status(Status::Idle),
             _ => StatusEvent::default(),
         };
-        Ok(ev.with_native_id(field("session_id")))
+        let prompt = (field("hook_event_name") == Some("UserPromptSubmit"))
+            .then(|| field("prompt"))
+            .flatten();
+        Ok(ev.with_native_id(field("session_id")).with_prompt(prompt))
+    }
+
+    fn prompts_in_hooks(&self) -> bool {
+        true // `UserPromptSubmit` carries `prompt`
     }
 
     fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
@@ -383,6 +390,12 @@ mod tests {
         assert_eq!(
             ev(r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#).status,
             Some(Status::Running)
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#)
+                .prompt
+                .as_deref(),
+            Some("hi")
         );
         assert_eq!(
             ev(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#).status,

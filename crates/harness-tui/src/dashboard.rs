@@ -1,9 +1,11 @@
 //! The dashboard: project tabs, session list with status, live preview of the selected
-//! session, the MCP bar and screen, and attach/detach.
+//! session, the MCP bar and screen, attach/detach, and the dialogs to start, rename and
+//! kill sessions.
 //!
 //! Rendering is a pure function of [`App`] (see [`render`]) so it can be snapshot-tested
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
+use crate::dialog::{tilde, Dialog, DialogResult, NewDialog, NewSessionSpec, TextField};
 use crate::mcp::{self, McpView};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -36,14 +38,33 @@ pub trait DaemonApi {
     /// MCP servers for every session's folder plus `folders`; `recheck` re-runs all
     /// health checks.
     fn mcp(&self, folders: &[PathBuf], recheck: bool) -> anyhow::Result<McpReport>;
+    /// Tools sessions can be started with.
+    fn tools(&self) -> anyhow::Result<Vec<String>>;
+    fn new_session(&self, spec: &NewSessionSpec) -> anyhow::Result<SessionInfo>;
+    fn rename(&self, id: &str, name: &str) -> anyhow::Result<()>;
+    /// Kill (if running) and remove from the list.
+    fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()>;
 }
 
 /// A project = the git repository a session's folder is in, or else the folder itself.
+/// A git worktree counts as its main repository, so worktree sessions share its tab.
 pub fn project_root(cwd: &Path) -> PathBuf {
-    cwd.ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(cwd)
-        .to_path_buf()
+    for dir in cwd.ancestors() {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            return dir.to_path_buf();
+        }
+        if git.is_file() {
+            // A worktree: `.git` says `gitdir: <repo>/.git/worktrees/<name>`.
+            let main = std::fs::read_to_string(&git).ok().and_then(|t| {
+                let gitdir = t.strip_prefix("gitdir:")?.trim().to_string();
+                let (repo, _) = gitdir.rsplit_once("/.git/worktrees/")?;
+                Some(PathBuf::from(repo))
+            });
+            return main.unwrap_or_else(|| dir.to_path_buf());
+        }
+    }
+    cwd.to_path_buf()
 }
 
 pub struct Project {
@@ -79,12 +100,28 @@ pub struct App {
     start_dir: PathBuf,
     /// The user's home folder, shown as `~`.
     pub home: String,
+    /// A dialog on top of the dashboard.
+    pub dialog: Option<Dialog>,
+    /// `/`: only sessions matching this are listed.
+    pub filter: TextField,
+    /// Typing into the filter (vs. moving through the filtered list).
+    pub filter_editing: bool,
+    /// Last seen status per session, to ring the bell when one starts waiting or finishes.
+    last_status: Option<HashMap<String, Status>>,
 }
 
 pub enum Action {
     None,
     Quit,
     Attach(String),
+    /// Open the new-session dialog (`true` = in a worktree); needs the tool list.
+    OpenNew(bool),
+    Create(NewSessionSpec),
+    Rename(String, String),
+    Kill {
+        id: String,
+        delete_worktree: bool,
+    },
 }
 
 /// Sort order: needs me first (waiting, then done), then most recent activity.
@@ -116,6 +153,81 @@ impl App {
             mcp_recheck: false,
             start_dir: start_dir.to_path_buf(),
             home: std::env::var("HOME").unwrap_or_default(),
+            dialog: None,
+            filter: TextField::default(),
+            filter_editing: false,
+            last_status: None,
+        }
+    }
+
+    /// Did a session start waiting for me, or finish, since the last call? (Never on the
+    /// first call, so opening the dashboard doesn't ring.)
+    pub fn take_bell(&mut self) -> bool {
+        let now: HashMap<String, Status> = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_running())
+            .map(|s| (s.id.clone(), s.status))
+            .collect();
+        let ring = self.last_status.as_ref().is_some_and(|before| {
+            now.iter().any(|(id, st)| {
+                matches!(st, Status::Waiting | Status::Done)
+                    && before.get(id).is_some_and(|b| b != st)
+            })
+        });
+        self.last_status = Some(now);
+        ring
+    }
+
+    /// Forget what was seen before (after an attach: the bell already rang in there).
+    pub fn reset_bell(&mut self) {
+        self.last_status = None;
+    }
+
+    /// The folder new sessions start in: the selected project, else where the dashboard
+    /// was opened.
+    fn new_session_folder(&self) -> PathBuf {
+        self.project
+            .clone()
+            .unwrap_or_else(|| project_root(&self.start_dir))
+    }
+
+    pub fn open_new_dialog(&mut self, worktree: bool, tools: Vec<String>) {
+        let folder = self.new_session_folder();
+        self.dialog = Some(Dialog::New(NewDialog::new(
+            worktree, tools, &folder, &self.home,
+        )));
+    }
+
+    /// The daemon answered a `Create`. Without a first prompt you'll want to type, so it
+    /// attaches; with one the agent is already working: stay here (it shows up as done when
+    /// it's finished).
+    pub fn created(&mut self, result: anyhow::Result<SessionInfo>, had_prompt: bool) -> Action {
+        match result {
+            Ok(s) => {
+                self.dialog = None;
+                self.filter = TextField::default();
+                self.filter_editing = false;
+                let root = project_root(&s.cwd);
+                self.roots.insert(s.cwd.clone(), root.clone());
+                self.project = Some(root);
+                self.selected = Some(s.id.clone());
+                if self.sessions.iter().all(|x| x.id != s.id) {
+                    self.sessions.push(s.clone());
+                }
+                if !had_prompt {
+                    return Action::Attach(s.id);
+                }
+                self.show_message(format!("started {}", s.name));
+                Action::None
+            }
+            Err(e) => {
+                if let Some(Dialog::New(d)) = &mut self.dialog {
+                    d.busy = false;
+                    d.error = Some(format!("{e:#}"));
+                }
+                Action::None
+            }
         }
     }
 
@@ -177,12 +289,14 @@ impl App {
         out
     }
 
-    /// Sessions in the selected project, in display order.
+    /// Sessions in the selected project (matching the filter), in display order.
     pub fn visible(&self) -> Vec<&SessionInfo> {
+        let needle = self.filter.text.trim().to_lowercase();
         let mut v: Vec<&SessionInfo> = self
             .sessions
             .iter()
             .filter(|s| self.project.as_ref() == Some(&self.root_of(s)))
+            .filter(|s| needle.is_empty() || matches_filter(s, &needle))
             .collect();
         v.sort_by(|a, b| {
             (rank(a), std::cmp::Reverse(a.status_since), &a.id).cmp(&(
@@ -248,6 +362,30 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        if let Some(dialog) = &mut self.dialog {
+            return match dialog.on_key(key) {
+                DialogResult::Stay => Action::None,
+                DialogResult::Close => {
+                    self.dialog = None;
+                    Action::None
+                }
+                DialogResult::Create(spec) => Action::Create(spec),
+                DialogResult::Rename(id, name) => {
+                    self.dialog = None;
+                    Action::Rename(id, name)
+                }
+                DialogResult::Kill {
+                    id,
+                    delete_worktree,
+                } => {
+                    self.dialog = None;
+                    Action::Kill {
+                        id,
+                        delete_worktree,
+                    }
+                }
+            };
+        }
         if let View::Mcp(view) = &self.view {
             let mut view = view.clone();
             let back = self.on_mcp_key(&mut view, key);
@@ -258,8 +396,59 @@ impl App {
             };
             return Action::None;
         }
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter = TextField::default();
+                    self.filter_editing = false;
+                }
+                KeyCode::Enter => self.filter_editing = false,
+                KeyCode::Up => self.move_selection(-1),
+                KeyCode::Down => self.move_selection(1),
+                _ => {
+                    self.filter.on_key(key);
+                }
+            }
+            self.keep_selection_visible();
+            return Action::None;
+        }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
+            KeyCode::Esc if !self.filter.text.is_empty() => {
+                self.filter = TextField::default();
+                self.keep_selection_visible();
+                Action::None
+            }
+            KeyCode::Char('/') => {
+                self.filter_editing = true;
+                Action::None
+            }
+            KeyCode::Char('?') => {
+                self.dialog = Some(Dialog::Help);
+                Action::None
+            }
+            KeyCode::Char('n') => Action::OpenNew(false),
+            KeyCode::Char('w') => Action::OpenNew(true),
+            KeyCode::Char('r') => {
+                if let Some(s) = self.selected_visible() {
+                    self.dialog = Some(Dialog::Rename {
+                        id: s.id.clone(),
+                        field: TextField::new(&s.name),
+                    });
+                }
+                Action::None
+            }
+            KeyCode::Char('x') => {
+                if let Some(s) = self.selected_visible() {
+                    self.dialog = Some(Dialog::Kill {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        running: s.is_running(),
+                        worktree: s.worktree.as_ref().map(|w| w.branch.clone()),
+                    });
+                }
+                Action::None
+            }
             KeyCode::Char('m') => {
                 self.view = View::Mcp(McpView::default());
                 self.mcp_fetched = None; // fetch right away
@@ -281,24 +470,26 @@ impl App {
                 self.switch_tab(-1);
                 Action::None
             }
-            KeyCode::Enter => match self.selected_session() {
-                Some(s) if s.is_running() => Action::Attach(s.id.clone()),
-                Some(s) => {
-                    let msg = format!(
-                        "{} has {} — its last screen is in the preview",
-                        s.name,
-                        if s.state == SessionState::Stopped {
-                            "stopped"
-                        } else {
-                            "ended"
-                        }
-                    );
-                    self.show_message(msg);
-                    Action::None
-                }
+            // Attaching to a session that isn't running resumes it.
+            KeyCode::Enter => match self.selected_visible() {
+                Some(s) => Action::Attach(s.id.clone()),
                 None => Action::None,
             },
             _ => Action::None,
+        }
+    }
+
+    /// The selected session, if it's in the (filtered) list.
+    fn selected_visible(&self) -> Option<&SessionInfo> {
+        let id = self.selected.as_ref()?;
+        self.visible().into_iter().find(|s| &s.id == id)
+    }
+
+    /// After the filter changed: select the first match if the selection was filtered out.
+    fn keep_selection_visible(&mut self) {
+        if self.selected_visible().is_none() {
+            self.selected = self.visible().first().map(|s| s.id.clone());
+            self.preview = None;
         }
     }
 
@@ -396,6 +587,16 @@ impl App {
         }
         self.preview = self.selected.as_ref().and_then(|id| api.screen(id).ok());
     }
+}
+
+/// Case-insensitive match on name, tool, id or worktree branch. `needle` is lowercase.
+fn matches_filter(s: &SessionInfo, needle: &str) -> bool {
+    s.name.to_lowercase().contains(needle)
+        || s.tool.to_lowercase().contains(needle)
+        || s.id.starts_with(needle)
+        || s.worktree
+            .as_ref()
+            .is_some_and(|w| w.branch.to_lowercase().contains(needle))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -551,18 +752,48 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     Line::from(bar).render(Rect::new(x0 + 1, mcp_y, inner_w, 1), buf);
     let keys_area = Rect::new(x0 + 1, keys_y, inner_w, 1);
     match app.current_message() {
+        _ if app.filter_editing => {
+            let label = " / filter: ";
+            let hint = "  ⏎ done  esc clear ";
+            Line::styled(label, bold).render(keys_area, buf);
+            let lw = label.chars().count() as u16;
+            let hw = (hint.chars().count() as u16).min(keys_area.width.saturating_sub(lw + 10));
+            let field_w = keys_area.width.saturating_sub(lw + hw);
+            app.filter.render(
+                buf,
+                Rect::new(keys_area.x + lw, keys_y, field_w, 1),
+                true,
+                "",
+            );
+            Line::styled(hint, dim)
+                .render(Rect::new(keys_area.x + lw + field_w, keys_y, hw, 1), buf);
+        }
         Some(msg) => {
             Line::styled(format!(" {msg}"), Style::new().fg(Color::Yellow)).render(keys_area, buf)
         }
         None => {
+            // As many as fit, most important first.
+            let enter = match app.selected_session() {
+                Some(s) if !s.is_running() => "resume",
+                _ => "attach",
+            };
             let mut spans = Vec::new();
+            let mut used = 0usize;
             for (k, what) in [
-                ("⏎", "attach"),
-                ("↑↓", "select"),
-                ("←→", "project"),
+                ("⏎", enter),
+                ("n", "new"),
+                ("w", "worktree"),
+                ("r", "rename"),
+                ("x", "kill"),
+                ("/", "filter"),
                 ("m", "mcp"),
                 ("q", "quit"),
             ] {
+                let w = 1 + k.chars().count() + 1 + what.chars().count() + 1;
+                if used + w > inner_w as usize {
+                    break;
+                }
+                used += w;
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(k, bold));
                 spans.push(Span::raw(format!(" {what} ")));
@@ -586,13 +817,38 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         Span::raw(" waiting for me"),
     ])
     .render(Rect::new(x0, legend_y, area.width, 1), buf);
+    // `?` on the right of the legend (the key bar is full at 80 columns).
+    let help = "? all keys ";
+    let help_w = help.chars().count() as u16;
+    if area.width >= 58 + help_w {
+        Line::from(vec![Span::styled("?", bold), Span::styled(&help[1..], dim)]).render(
+            Rect::new(x0 + area.width - help_w, legend_y, help_w, 1),
+            buf,
+        );
+    }
+
+    if let Some(d) = &app.dialog {
+        let project = app.new_session_folder();
+        let name = project
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tilde(&project, &app.home));
+        d.render(buf, area, &name);
+    }
 }
 
 fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Style, dim: Style) {
     if area.height == 0 {
         return;
     }
-    Line::styled(" SESSIONS", bold).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    let mut header = vec![Span::styled(" SESSIONS", bold)];
+    if !app.filter.text.is_empty() {
+        header.push(Span::styled(
+            format!("  /{}", app.filter.text),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
+    Line::from(header).render(Rect::new(area.x, area.y, area.width, 1), buf);
     let rows = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     if let Some(err) = &app.error {
         let msg = format!(" Can't reach the harness daemon: {err}");
@@ -600,10 +856,19 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
         return;
     }
     let visible = app.visible();
+    if visible.is_empty() && !app.filter.text.is_empty() {
+        Line::styled(" No session matches the filter.", dim)
+            .render(Rect::new(rows.x, rows.y, rows.width, 1), buf);
+        return;
+    }
     if visible.is_empty() {
         let lines = [
             Line::styled(" No sessions yet.", dim),
-            Line::styled(" In a project folder, run:", dim),
+            Line::from(vec![
+                Span::styled(" Press ", dim),
+                Span::styled("n", bold),
+                Span::styled(" to start one, or run", dim),
+            ]),
             Line::styled("   harness new claude", bold),
         ];
         for (i, l) in lines.into_iter().take(rows.height as usize).enumerate() {
@@ -670,10 +935,16 @@ fn render_preview(buf: &mut Buffer, area: Rect, app: &App, bold: Style, dim: Sty
     let Some(s) = app.selected_session() else {
         return;
     };
+    let mut what = vec![s.tool.clone()];
+    what.extend(s.model.clone());
+    if let Some(w) = &s.worktree {
+        what.push(format!("⎇ {}", w.branch));
+    }
+    what.push(s.status_label());
     Line::from(vec![
         Span::styled(" PREVIEW: ", bold),
         Span::styled(s.name.clone(), bold),
-        Span::styled(format!(" ({} · {})", s.tool, s.status_label()), dim),
+        Span::styled(format!(" ({})", what.join(" · ")), dim),
     ])
     .render(Rect::new(area.x, area.y, area.width, 1), buf);
     let Some(snap) = &app.preview else { return };
@@ -815,14 +1086,24 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Run the dashboard until the user quits. Agents keep running afterwards.
-pub fn run(api: &dyn DaemonApi, start_dir: &Path) -> anyhow::Result<()> {
+fn ring_bell() {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"\x07");
+    let _ = out.flush();
+}
+
+/// Run the dashboard until the user quits. Agents keep running afterwards. `bell`: ring
+/// the terminal bell when a session starts waiting for you or finishes.
+pub fn run(api: &dyn DaemonApi, start_dir: &Path, bell: bool) -> anyhow::Result<()> {
     let mut app = App::new(start_dir);
     let mut screen = Screen::enter()?;
     let mut last_refresh: Option<Instant> = None;
     loop {
         if last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.refresh(api);
+            if app.take_bell() && bell {
+                ring_bell();
+            }
             last_refresh = Some(Instant::now());
         }
         screen.term.draw(|f| render(f, &app, now_secs()))?;
@@ -833,9 +1114,50 @@ pub fn run(api: &dyn DaemonApi, start_dir: &Path) -> anyhow::Result<()> {
         }
         // Handle everything queued before drawing again.
         loop {
-            let action = match event::read()? {
+            let mut action = match event::read()? {
                 Event::Key(k) => app.on_key(k),
                 _ => Action::None,
+            };
+            // Some actions lead to another (creating a session attaches to it).
+            let action = loop {
+                action = match action {
+                    Action::OpenNew(worktree) => match api.tools() {
+                        Ok(tools) => {
+                            app.open_new_dialog(worktree, tools);
+                            Action::None
+                        }
+                        Err(e) => {
+                            app.show_message(format!("{e:#}"));
+                            Action::None
+                        }
+                    },
+                    Action::Create(spec) => {
+                        // Show "starting…" while the daemon works (a worktree takes a moment).
+                        screen.term.draw(|f| render(f, &app, now_secs()))?;
+                        let had_prompt = spec.prompt.is_some();
+                        let res = api.new_session(&spec);
+                        last_refresh = None;
+                        app.created(res, had_prompt)
+                    }
+                    Action::Rename(id, name) => {
+                        if let Err(e) = api.rename(&id, &name) {
+                            app.show_message(format!("{e:#}"));
+                        }
+                        last_refresh = None;
+                        Action::None
+                    }
+                    Action::Kill {
+                        id,
+                        delete_worktree,
+                    } => {
+                        if let Err(e) = api.kill(&id, delete_worktree) {
+                            app.show_message(format!("{e:#}"));
+                        }
+                        last_refresh = None;
+                        Action::None
+                    }
+                    other => break other,
+                };
             };
             match action {
                 Action::Quit => return Ok(()),
@@ -844,10 +1166,12 @@ pub fn run(api: &dyn DaemonApi, start_dir: &Path) -> anyhow::Result<()> {
                     if let Err(e) = res {
                         app.show_message(format!("{e:#}"));
                     }
+                    // Bells for what happened meanwhile rang in the attached session.
+                    app.reset_bell();
                     last_refresh = None;
                     break;
                 }
-                Action::None => {}
+                _ => {}
             }
             if !event::poll(Duration::ZERO)? {
                 break;
@@ -885,6 +1209,10 @@ mod tests {
             status,
             status_since: NOW - ago,
             native_id: None,
+            model: None,
+            args: vec![],
+            auto_title: false,
+            worktree: None,
         }
     }
 
@@ -1089,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_move_selection_and_attach_only_running_sessions() {
+    fn keys_move_selection_and_attach_or_resume() {
         let mut app = sample_app();
         let order: Vec<_> = app.visible().iter().map(|s| s.name.clone()).collect();
         assert_eq!(
@@ -1112,11 +1440,10 @@ mod tests {
             app.on_key(KeyEvent::from(KeyCode::Down));
         }
         assert_eq!(app.selected.as_deref(), Some("e1"));
-        assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::None
-        ));
-        assert!(app.current_message().unwrap().contains("ended"));
+        // An ended session is resumed by attaching to it.
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Attach(id) if id == "e1")
+        );
         app.on_key(KeyEvent::from(KeyCode::Char('k')));
         assert_eq!(app.selected.as_deref(), Some("c333"));
         assert!(matches!(
@@ -1257,6 +1584,227 @@ mod tests {
             Action::None
         ));
         assert_eq!(app.view, View::Sessions);
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::from(KeyCode::Char(c))
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_key(key(c));
+        }
+    }
+
+    #[test]
+    fn new_session_dialog() {
+        let mut app = sample_app();
+        assert!(matches!(app.on_key(key('n')), Action::OpenNew(false)));
+        app.open_new_dialog(
+            false,
+            vec!["claude".into(), "codex".into(), "gemini".into()],
+        );
+        app.on_key(KeyEvent::from(KeyCode::Right)); // codex
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        type_str(&mut app, "gpt-5.5");
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        type_str(&mut app, "fix the login bug");
+        insta::assert_snapshot!(draw(&app, 80, 22));
+        let spec = match app.on_key(KeyEvent::from(KeyCode::Enter)) {
+            Action::Create(spec) => spec,
+            _ => panic!("expected Create"),
+        };
+        assert_eq!(spec.tool, "codex");
+        assert_eq!(spec.cwd, PathBuf::from("/nonexistent/hevy"));
+        // The daemon refuses: the dialog stays open with the error.
+        app.created(Err(anyhow::anyhow!("codex is not installed")), true);
+        insta::assert_snapshot!("new_session_dialog_error", draw(&app, 80, 22));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        // It worked, with a prompt: stay on the dashboard, new session selected.
+        let mut s = session(
+            "n1",
+            "fix the login bug",
+            "/nonexistent/hevy",
+            Status::Idle,
+            0,
+        );
+        s.tool = "codex".into();
+        assert!(matches!(app.created(Ok(s.clone()), true), Action::None));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.selected.as_deref(), Some("n1"));
+        // Without a prompt it attaches right away.
+        app.open_new_dialog(false, vec!["claude".into()]);
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        s.id = "n2".into();
+        assert!(matches!(app.created(Ok(s), false), Action::Attach(id) if id == "n2"));
+        // Esc cancels.
+        app.open_new_dialog(false, vec!["claude".into()]);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn worktree_dialog() {
+        let mut app = sample_app();
+        assert!(matches!(app.on_key(key('w')), Action::OpenNew(true)));
+        app.open_new_dialog(true, vec!["claude".into(), "codex".into()]);
+        for _ in 0..4 {
+            app.on_key(KeyEvent::from(KeyCode::Tab));
+        }
+        type_str(&mut app, "feature/login");
+        insta::assert_snapshot!(draw(&app, 80, 22));
+        match app.on_key(KeyEvent::from(KeyCode::Enter)) {
+            Action::Create(spec) => {
+                assert!(spec.worktree);
+                assert_eq!(spec.branch.as_deref(), Some("feature/login"));
+                assert_eq!(spec.prompt, None);
+            }
+            _ => panic!("expected Create"),
+        }
+    }
+
+    #[test]
+    fn rename_dialog() {
+        let mut app = sample_app();
+        app.on_key(key('r'));
+        insta::assert_snapshot!(draw(&app, 80, 20));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        // Empty names aren't accepted.
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::None
+        ));
+        type_str(&mut app, "db migration");
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Rename(id, n) if id == "d4444" && n == "db migration")
+        );
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn kill_dialog() {
+        let mut app = sample_app();
+        let mut sessions = app.sessions.clone();
+        sessions[3].worktree = Some(harness_core::WorktreeInfo {
+            repo: "/nonexistent/hevy".into(),
+            branch: "harness/d4444".into(),
+        });
+        app.set_sessions(sessions);
+        app.on_key(key('x'));
+        insta::assert_snapshot!(draw(&app, 80, 20));
+        assert!(matches!(app.on_key(key('n')), Action::None));
+        assert!(app.dialog.is_none());
+        app.on_key(key('x'));
+        assert!(matches!(
+            app.on_key(key('d')),
+            Action::Kill { id, delete_worktree: true } if id == "d4444"
+        ));
+        // An ended session is only taken off the list.
+        for _ in 0..10 {
+            app.on_key(KeyEvent::from(KeyCode::Down));
+        }
+        app.on_key(key('x'));
+        assert!(draw(&app, 80, 20).contains("Remove old-run from the list?"));
+        assert!(matches!(
+            app.on_key(key('y')),
+            Action::Kill { id, delete_worktree: false } if id == "e1"
+        ));
+    }
+
+    #[test]
+    fn filter_sessions() {
+        let mut app = sample_app();
+        app.on_key(key('/'));
+        type_str(&mut app, "LOG");
+        // Matches are case-insensitive; the selection moves to a match.
+        let names: Vec<_> = app.visible().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["fix-login"]);
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        insta::assert_snapshot!(draw(&app, 80, 16));
+        // Enter keeps the filter; keys work on the filtered list again.
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(!app.filter_editing);
+        assert!(draw(&app, 80, 16).contains("SESSIONS  /LOG"));
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Attach(id) if id == "a1")
+        );
+        // Esc clears it.
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.visible().len(), 5);
+        // No match.
+        app.on_key(key('/'));
+        type_str(&mut app, "zzz");
+        assert!(app.visible().is_empty());
+        assert!(draw(&app, 80, 16).contains("No session matches"));
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Esc)),
+            Action::None
+        ));
+        assert_eq!(app.visible().len(), 5);
+    }
+
+    #[test]
+    fn help_screen() {
+        let mut app = sample_app();
+        app.on_key(key('?'));
+        insta::assert_snapshot!(draw(&app, 80, 20));
+        app.on_key(key('x'));
+        assert!(app.dialog.is_none(), "any key closes help");
+    }
+
+    #[test]
+    fn bell_when_a_session_starts_waiting_or_finishes() {
+        let mut app = sample_app();
+        assert!(!app.take_bell(), "no bell when the dashboard opens");
+        assert!(!app.take_bell());
+        let mut sessions = app.sessions.clone();
+        sessions[0].status = Status::Done; // fix-login was running
+        app.set_sessions(sessions.clone());
+        assert!(app.take_bell());
+        assert!(!app.take_bell(), "only once");
+        sessions[0].status = Status::Idle;
+        app.set_sessions(sessions.clone());
+        assert!(!app.take_bell());
+        // A new session that starts out waiting rings too only if it was seen before.
+        let mut fresh = session("z9", "fresh", "/nonexistent/hevy", Status::Waiting, 0);
+        fresh.created_at = NOW;
+        sessions.push(fresh);
+        app.set_sessions(sessions);
+        assert!(!app.take_bell());
+    }
+
+    #[test]
+    fn preview_header_shows_model_and_worktree() {
+        let mut app = sample_app();
+        let mut sessions = app.sessions.clone();
+        sessions[3].model = Some("opus".into());
+        sessions[3].worktree = Some(harness_core::WorktreeInfo {
+            repo: "/nonexistent/hevy".into(),
+            branch: "harness/d4444".into(),
+        });
+        app.set_sessions(sessions);
+        let text = draw(&app, 120, 16);
+        assert!(
+            text.contains("PREVIEW: migrate-db (claude · opus · ⎇ harness/d4444 · waiting)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn worktrees_share_their_repositorys_tab() {
+        let dir = std::env::temp_dir().join(format!("harness-wt-{}", std::process::id()));
+        let repo = dir.join("repo");
+        let wt = dir.join("wt").join("feature");
+        std::fs::create_dir_all(repo.join(".git").join("worktrees").join("feature")).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}/.git/worktrees/feature\n", repo.display()),
+        )
+        .unwrap();
+        assert_eq!(project_root(&wt.join("src")), repo);
+        assert_eq!(project_root(&repo), repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

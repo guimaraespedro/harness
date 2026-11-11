@@ -256,17 +256,28 @@ fn sessions_come_back_after_a_daemon_restart() {
     let ls = String::from_utf8_lossy(&env.cmd(&["ls"]).stdout).into_owned();
     assert!(ls.contains("keeper") && ls.contains("stopped"), "{ls}");
 
-    // Its last screen is still viewable.
-    let mut t = env.terminal(&["attach", &id]);
-    t.wait_for("echo: hello");
-    t.wait_for("stopped when the harness daemon stopped");
-    assert!(t.wait_exit().success());
-
-    // And the dashboard lists it.
-    let mut t = env.terminal(&[]);
+    // The dashboard lists it, with its last screen in the preview; Enter resumes it with
+    // the tool's own resume command and the same conversation id.
+    let mut t = env.terminal_sized(&[], 24, 100);
     t.wait_for("· keeper");
+    t.wait_for("echo: hello");
+    t.wait_for("⏎ resume");
     t.type_text("\r");
-    t.wait_for("keeper has stopped");
+    t.wait_for(&format!("fakeagent resumed {}", native.as_str().unwrap()));
+    wait_until("running again", || {
+        session(&env, &id)["state"]["state"] == "running"
+    });
+    // Hooks are back too: status works again.
+    t.type_text("ask\r");
+    t.wait_for("Allow? (y/n)");
+    wait_status(&env, &id, "waiting");
+    t.type_text("y\r");
+    t.wait_for("done");
+    t.type_text("\x1d");
+    t.wait_for("○ keeper");
+    let s = session(&env, &id);
+    assert_eq!(s["name"], "keeper");
+    assert_eq!(s["native_id"], native);
     t.type_text("q");
     assert!(t.wait_exit().success());
 }

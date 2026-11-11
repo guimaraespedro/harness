@@ -49,11 +49,39 @@ impl TestEnv {
             }}
         });
         std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        // OS notifications go to a file instead of the notification center.
+        let notify_log = home.path().join("notifications.log");
         Self {
             home,
             workdir,
-            env: Vec::new(),
+            env: vec![(
+                "HARNESS_NOTIFY_LOG".into(),
+                notify_log.to_string_lossy().into_owned(),
+            )],
         }
+    }
+
+    /// OS notifications the daemon sent so far (`title\tbody` lines).
+    pub fn notifications(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.path().join("notifications.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// Write `~/.harness/config.json` (keeping the fake agent registered).
+    pub fn set_config(&self, extra: serde_json::Value) {
+        let mut config = serde_json::json!({
+            "tools": { "fakeagent": {
+                "command": fakeagent_bin(),
+                "resume_args": ["--resume", "{id}"],
+            }}
+        });
+        if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
+            c.extend(e.clone());
+        }
+        std::fs::write(self.home.path().join("config.json"), config.to_string()).unwrap();
     }
 
     /// Like `new`, but `harness new claude|codex|gemini|opencode` run the fake agent

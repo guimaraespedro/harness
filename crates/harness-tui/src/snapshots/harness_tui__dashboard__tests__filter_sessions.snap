@@ -1,0 +1,20 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 80, 16)"
+---
+"┌ harness ─ [hevy !] [side-proj] ──────────────────────────────────────────────┐"
+"│ SESSIONS  /LOG                │ PREVIEW: fix-login (claude · running)        │"
+"│ ● fix-login       claude   2m │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"│                               │                                              │"
+"├───────────────────────────────┴──────────────────────────────────────────────┤"
+"│ MCP  ⚠ exa (needs auth)  ✓ github (42)  … slow  ✓ trello (18)                │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ / filter: LOG                                              ⏎ done  esc clear │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me           ? all keys "

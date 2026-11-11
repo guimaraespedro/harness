@@ -1,12 +1,12 @@
 //! SQLite storage (`~/.harness/harness.db`): sessions, so they survive a daemon restart, and
 //! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up.
 
-use harness_core::{SessionInfo, SessionState, Status};
+use harness_core::{SessionInfo, SessionState, Status, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -68,6 +68,17 @@ impl Store {
                 PRIMARY KEY (tool, cwd)
             );",
         )?;
+        if version < 2 {
+            // M4: what's needed to resume a session, its title and its worktree. A fresh
+            // database gets these too (the CREATE above is the v1 shape).
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN model TEXT;
+                 ALTER TABLE sessions ADD COLUMN args TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE sessions ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE sessions ADD COLUMN wt_repo TEXT;
+                 ALTER TABLE sessions ADD COLUMN wt_branch TEXT;",
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -82,11 +93,16 @@ impl Store {
         let (state, code) = state_str(&info.state);
         self.conn().execute(
             "INSERT INTO sessions (id, name, tool, cwd, command, created_at, state, exit_code,
-                                   status, status_since, native_id, rows, cols)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                   status, status_since, native_id, rows, cols, model, args,
+                                   auto_title, wt_repo, wt_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
-                name = ?2, state = ?7, exit_code = ?8, status = ?9, status_since = ?10,
-                native_id = ?11, rows = ?12, cols = ?13",
+                name = ?2, command = ?5, state = ?7, exit_code = ?8, status = ?9,
+                status_since = ?10, native_id = ?11, rows = ?12, cols = ?13, model = ?14,
+                args = ?15, auto_title = ?16, wt_repo = ?17, wt_branch = ?18
+             -- A removed session stays removed, even if a save was already on its way.
+             WHERE sessions.state != 'removed'",
             params![
                 info.id,
                 info.name,
@@ -101,8 +117,23 @@ impl Store {
                 info.native_id,
                 rows,
                 cols,
+                info.model,
+                serde_json::to_string(&info.args)?,
+                info.auto_title,
+                info.worktree
+                    .as_ref()
+                    .map(|w| w.repo.to_string_lossy().into_owned()),
+                info.worktree.as_ref().map(|w| w.branch.clone()),
             ],
         )?;
+        Ok(())
+    }
+
+    /// The user removed a session (`x`). Its row stays, marked `removed`, so a late save
+    /// from the dying session can't bring it back.
+    pub fn remove(&self, id: &str) -> anyhow::Result<()> {
+        self.conn()
+            .execute("UPDATE sessions SET state = 'removed' WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -117,12 +148,20 @@ impl Store {
         )?;
         let mut stmt = conn.prepare(
             "SELECT id, name, tool, cwd, command, created_at, status, status_since, native_id,
-                    rows, cols
+                    rows, cols, model, args, auto_title, wt_repo, wt_branch
              FROM sessions WHERE state = 'stopped' ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |r| {
             let command: String = r.get(4)?;
             let status: String = r.get(6)?;
+            let args: String = r.get(12)?;
+            let worktree = match (r.get::<_, Option<String>>(14)?, r.get(15)?) {
+                (Some(repo), Some(branch)) => Some(WorktreeInfo {
+                    repo: PathBuf::from(repo),
+                    branch,
+                }),
+                _ => None,
+            };
             Ok(SavedSession {
                 info: SessionInfo {
                     id: r.get(0)?,
@@ -136,6 +175,10 @@ impl Store {
                     status: Status::parse(&status).unwrap_or_default(),
                     status_since: r.get::<_, i64>(7)?.max(0) as u64,
                     native_id: r.get(8)?,
+                    model: r.get(11)?,
+                    args: serde_json::from_str(&args).unwrap_or_default(),
+                    auto_title: r.get(13)?,
+                    worktree,
                 },
                 rows: r.get(9)?,
                 cols: r.get(10)?,
@@ -199,6 +242,13 @@ mod tests {
             status: Status::Waiting,
             status_since: 150,
             native_id: Some("native".into()),
+            model: Some("opus".into()),
+            args: vec!["--verbose".into()],
+            auto_title: true,
+            worktree: Some(WorktreeInfo {
+                repo: "/tmp/repo".into(),
+                branch: "harness/a".into(),
+            }),
         }
     }
 
@@ -229,7 +279,57 @@ mod tests {
         assert_eq!(s.info.native_id.as_deref(), Some("native"));
         assert_eq!(s.info.status, Status::Waiting);
         assert_eq!((s.rows, s.cols), (30, 100));
+        assert_eq!(s.info.model.as_deref(), Some("opus"));
+        assert_eq!(s.info.args, vec!["--verbose"]);
+        assert!(s.info.auto_title);
+        assert_eq!(s.info.worktree.as_ref().unwrap().branch, "harness/a");
         assert_eq!(store.session_state("b").unwrap().as_deref(), Some("exited"));
+    }
+
+    #[test]
+    fn removed_sessions_stay_removed() {
+        let store = Store::in_memory().unwrap();
+        store
+            .save(&info("a", SessionState::Running), 24, 80)
+            .unwrap();
+        store.remove("a").unwrap();
+        // The session's exit handler saves it once more after the kill.
+        store
+            .save(&info("a", SessionState::Exited { code: None }), 24, 80)
+            .unwrap();
+        assert_eq!(
+            store.session_state("a").unwrap().as_deref(),
+            Some("removed")
+        );
+        assert!(store.load_for_restart().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_a_version_1_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                    tool TEXT NOT NULL, cwd TEXT NOT NULL, command TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, state TEXT NOT NULL, exit_code INTEGER,
+                    status TEXT NOT NULL, status_since INTEGER NOT NULL, native_id TEXT,
+                    rows INTEGER NOT NULL, cols INTEGER NOT NULL);
+                 INSERT INTO sessions VALUES ('old', 'proj', 'claude', '/p', '[\"claude\"]',
+                    1, 'running', NULL, 'idle', 1, 'n1', 24, 80);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let loaded = store.load_for_restart().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].info.native_id.as_deref(), Some("n1"));
+        assert!(loaded[0].info.args.is_empty() && loaded[0].info.worktree.is_none());
+        // Opening again doesn't try to add the columns twice.
+        drop(store);
+        Store::open(&path).unwrap();
     }
 
     #[test]

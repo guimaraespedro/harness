@@ -1,13 +1,17 @@
 //! The daemon: owns sessions and serves clients over the Unix socket.
 
+use crate::notify::{Notifier, SafePoint};
 use crate::session::{NewSession, Output, Session};
 use crate::store::Store;
+use crate::worktree;
 use harness_adapters::Registry;
+use harness_core::config::Settings;
 use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::encode_line;
+use harness_core::title::title_from_prompt;
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
-    SessionState, HOOK_TOKEN_ENV,
+    SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
 };
 use harness_mcp::{McpManager, SessionRef};
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +40,28 @@ pub struct Daemon {
     shutting_down: AtomicBool,
     shutdown: Notify,
     mcp: Arc<McpManager>,
+    /// Session ids that just started waiting / finished while nobody was attached to them:
+    /// clients attached to *other* sessions ring the bell.
+    bells: broadcast::Sender<String>,
+    notifier: Notifier,
+    /// One resume at a time, so two clients attaching at once don't start the tool twice.
+    resume_lock: Mutex<()>,
+}
+
+/// Everything needed to start (or restart) an agent process for a session.
+struct StartPlan {
+    id: String,
+    name: String,
+    auto_title: bool,
+    tool: String,
+    adapter: Arc<dyn Adapter>,
+    opts: LaunchOpts,
+    rows: u16,
+    cols: u16,
+    worktree: Option<WorktreeInfo>,
+    /// Resuming: the original start time and the tool's conversation id.
+    created_at: Option<u64>,
+    native_id: Option<String>,
 }
 
 /// Run the daemon until it is asked to shut down. Returns `Ok(())` immediately if another
@@ -71,6 +97,9 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
                 .unwrap_or_else(|| PathBuf::from("/")),
             std::env::vars().collect(),
         ),
+        bells: broadcast::channel(64).0,
+        notifier: Notifier::from_env(),
+        resume_lock: Mutex::new(()),
     });
     daemon.cleanup_stale_hooks();
     // Files generated for sessions of a previous run; those sessions are gone.
@@ -184,6 +213,9 @@ impl Daemon {
     }
 
     fn save(&self, s: &Session) {
+        if s.is_removed() {
+            return;
+        }
         self.save_info(&s.info(), s.size());
     }
 
@@ -321,7 +353,7 @@ impl Daemon {
         }
         let matches: Vec<_> = sessions
             .values()
-            .filter(|s| s.name == key || s.id.starts_with(key))
+            .filter(|s| s.name() == key || s.id.starts_with(key))
             .collect();
         match matches.as_slice() {
             [one] => Ok(Arc::clone(one)),
@@ -358,16 +390,48 @@ impl Daemon {
             return Ok(());
         }
 
-        if let Request::Attach { id, cols, rows } = req {
-            return match self.find(&id) {
+        if let Request::Attach {
+            id,
+            cols,
+            rows,
+            env,
+        } = req
+        {
+            let session = self
+                .find(&id)
+                .map_err(|e| anyhow::anyhow!(e))
+                .and_then(|s| {
+                    if s.is_running() {
+                        Ok(s)
+                    } else {
+                        self.resume(&s, env, rows, cols)
+                    }
+                });
+            return match session {
                 Ok(session) => self.attach(session, rows, cols, reader, write).await,
-                Err(message) => {
-                    write
-                        .write_all(&encode_line(&Response::Error { message })?)
-                        .await?;
+                Err(e) => {
+                    let resp = Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                    write.write_all(&encode_line(&resp)?).await?;
                     Ok(())
                 }
             };
+        }
+
+        if let Request::Kill {
+            id,
+            delete_worktree,
+        } = req
+        {
+            let resp = match self.remove_session(&id, delete_worktree).await {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
+            };
+            write.write_all(&encode_line(&resp)?).await?;
+            return Ok(());
         }
 
         let resp = self.handle_request(req);
@@ -396,6 +460,8 @@ impl Daemon {
                 env,
                 cols,
                 rows,
+                worktree,
+                branch,
             } => match self.new_session(
                 tool,
                 LaunchOpts {
@@ -407,8 +473,8 @@ impl Daemon {
                     hook: None,
                 },
                 name,
-                cols,
-                rows,
+                (rows, cols),
+                worktree.then_some(branch),
             ) {
                 Ok(s) => Response::Created { session: s.info() },
                 Err(e) => Response::Error {
@@ -434,20 +500,35 @@ impl Daemon {
                 token,
                 payload,
             } => self.hook_event(&session, &token, payload.as_bytes()),
-            Request::Kill { id } => match self.find(&id) {
+            Request::Rename { id, name } => match self.find(&id) {
                 Ok(s) => {
-                    s.kill();
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Response::Error {
+                            message: "a session name can't be empty".into(),
+                        };
+                    }
+                    s.rename(name);
+                    self.save(&s);
                     Response::Ok
                 }
                 Err(message) => Response::Error { message },
+            },
+            Request::Tools => match Registry::load(&self.paths.config_file()) {
+                Ok(r) => Response::Tools { tools: r.ids() },
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
             },
             Request::Shutdown => {
                 self.shutdown.notify_one();
                 Response::Ok
             }
-            Request::Attach { .. } | Request::Mcp { .. } => Response::Error {
-                message: "handled separately".into(),
-            },
+            Request::Attach { .. } | Request::Mcp { .. } | Request::Kill { .. } => {
+                Response::Error {
+                    message: "handled separately".into(),
+                }
+            }
         }
     }
 
@@ -494,8 +575,14 @@ impl Daemon {
         match adapter.parse_hook(payload) {
             Ok(ev) => {
                 tracing::debug!(session = %id, ?ev, "hook event");
-                if session.apply(ev) {
+                let applied = session.apply(ev);
+                if applied.changed {
                     self.save(&session);
+                }
+                if let Some(st @ (Status::Waiting | Status::Done)) = applied.became {
+                    if session.attached() == 0 {
+                        self.needs_you(&session, st);
+                    }
                 }
                 Response::Ok
             }
@@ -508,13 +595,39 @@ impl Daemon {
         }
     }
 
+    /// A session moved to waiting / done while nobody was attached to it: OS notification,
+    /// and a bell for clients attached to other sessions.
+    fn needs_you(&self, s: &Session, status: Status) {
+        let settings = Settings::load_or_default(&self.paths.config_file());
+        let name = s.name();
+        if settings.notifications.os {
+            let what = if status == Status::Waiting {
+                "is waiting for you"
+            } else {
+                "is done"
+            };
+            let project = s
+                .cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.notifier.show(
+                &format!("harness · {project}"),
+                &format!("{name} ({}) {what}", s.tool),
+            );
+        }
+        if settings.notifications.bell {
+            let _ = self.bells.send(s.id.clone());
+        }
+    }
+
     fn new_session(
         self: &Arc<Self>,
         tool: String,
         mut opts: LaunchOpts,
         name: Option<String>,
-        cols: u16,
-        rows: u16,
+        (rows, cols): (u16, u16),
+        worktree: Option<Option<String>>,
     ) -> anyhow::Result<Arc<Session>> {
         // Re-read config each time so newly added custom tools work without a restart.
         let registry = Registry::load(&self.paths.config_file())?;
@@ -524,11 +637,140 @@ impl Daemon {
                 registry.ids().join(", ")
             )
         })?;
-        let cwd = opts.cwd.clone();
-        if !cwd.is_dir() {
-            anyhow::bail!("folder {} does not exist", cwd.display());
+        if !opts.cwd.is_dir() {
+            anyhow::bail!("folder {} does not exist", opts.cwd.display());
         }
         let id = self.fresh_id();
+        let created = match worktree {
+            Some(branch) => Some(worktree::create(
+                &opts.cwd,
+                branch.as_deref(),
+                &id,
+                &self.paths.worktrees_dir(),
+            )?),
+            None => None,
+        };
+        if let Some(c) = &created {
+            opts.cwd = c.cwd.clone();
+        }
+        // Explicit name > title from the first prompt > placeholder (replaced by the first
+        // prompt typed later).
+        let (name, auto_title) = match name.filter(|n| !n.trim().is_empty()) {
+            Some(n) => (n.trim().to_string(), false),
+            None => match opts.prompt.as_deref().and_then(title_from_prompt) {
+                Some(t) => (t, false),
+                None => {
+                    let placeholder = match &created {
+                        Some(c) => c.info.branch.clone(),
+                        None => opts
+                            .cwd
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| tool.clone()),
+                    };
+                    (placeholder, true)
+                }
+            },
+        };
+        let plan = StartPlan {
+            id,
+            name,
+            auto_title,
+            tool,
+            adapter,
+            opts,
+            rows,
+            cols,
+            worktree: created.as_ref().map(|c| c.info.clone()),
+            created_at: None,
+            native_id: None,
+        };
+        let res = self.start(plan);
+        if let (Err(_), Some(c)) = (&res, &created) {
+            worktree::discard(c);
+        }
+        res
+    }
+
+    /// Start a session that isn't running (stopped by a daemon restart, or exited) again:
+    /// with the tool's own resume command if it has one and we know the conversation id,
+    /// otherwise as a fresh start of the same tool in the same folder. Keeps its id, name
+    /// and place in the list.
+    fn resume(
+        self: &Arc<Self>,
+        old: &Arc<Session>,
+        env: BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> anyhow::Result<Arc<Session>> {
+        let _one_at_a_time = self.resume_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Someone else may have resumed (or removed) it meanwhile.
+        let current = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&old.id)
+            .cloned();
+        let Some(current) = current else {
+            anyhow::bail!("session {} was removed", old.id);
+        };
+        if current.is_running() {
+            return Ok(current);
+        }
+        if !current.is_finished() {
+            anyhow::bail!("{} is still shutting down; try again", current.name());
+        }
+        let registry = Registry::load(&self.paths.config_file())?;
+        let adapter = registry.get(&current.tool).ok_or_else(|| {
+            anyhow::anyhow!(
+                "can't resume: the tool `{}` is no longer configured",
+                current.tool
+            )
+        })?;
+        let info = current.info();
+        tracing::info!(session = %info.id, native_id = ?info.native_id, "resuming");
+        self.start(StartPlan {
+            id: info.id,
+            name: info.name,
+            auto_title: info.auto_title,
+            tool: info.tool,
+            adapter,
+            opts: LaunchOpts {
+                cwd: info.cwd,
+                args: info.args,
+                model: info.model,
+                prompt: None,
+                env,
+                hook: None,
+            },
+            rows,
+            cols,
+            worktree: info.worktree,
+            created_at: Some(info.created_at),
+            native_id: info.native_id,
+        })
+    }
+
+    /// Start the agent process for a session and add it to the list (replacing an old entry
+    /// with the same id).
+    fn start(self: &Arc<Self>, plan: StartPlan) -> anyhow::Result<Arc<Session>> {
+        let StartPlan {
+            id,
+            name,
+            auto_title,
+            tool,
+            adapter,
+            mut opts,
+            rows,
+            cols,
+            worktree,
+            created_at,
+            native_id,
+        } = plan;
+        let cwd = opts.cwd.clone();
+        if !cwd.is_dir() {
+            anyhow::bail!("folder {} does not exist (any more)", cwd.display());
+        }
         let run_dir = self.paths.run_dir().join(&id);
         create_private_dir(&self.paths.run_dir())?;
         opts.hook = Some(SessionHook {
@@ -537,7 +779,12 @@ impl Daemon {
             token: self.token.clone(),
             run_dir: run_dir.clone(),
         });
-        let mut spec = match adapter.launch(&opts) {
+        // Resume the tool's conversation if it can; otherwise start it fresh.
+        let resumed = native_id
+            .as_deref()
+            .and_then(|nid| adapter.resume(nid, &opts));
+        let native_id = if resumed.is_some() { native_id } else { None };
+        let mut spec = match resumed.map(Ok).unwrap_or_else(|| adapter.launch(&opts)) {
             Ok(spec) => spec,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&run_dir);
@@ -549,11 +796,6 @@ impl Daemon {
             HOME_ENV.into(),
             self.paths.home.to_string_lossy().into_owned(),
         );
-        let name = name.unwrap_or_else(|| {
-            cwd.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| tool.clone())
-        });
         let folder_hooks = self.acquire_hooks(&adapter, &cwd);
         let uses_hooks = folder_hooks || spec.launch_hooks;
         let dir = self.paths.scrollback_dir();
@@ -563,6 +805,7 @@ impl Daemon {
             NewSession {
                 id: id.clone(),
                 name,
+                auto_title,
                 tool: tool.clone(),
                 adapter,
                 uses_hooks,
@@ -570,10 +813,17 @@ impl Daemon {
                 client_env: opts.env,
                 rows,
                 cols,
+                model: opts.model,
+                args: opts.args,
+                worktree,
+                created_at,
+                native_id,
             },
             move |s| {
-                if let Err(e) = s.flush_scrollback(&dir) {
-                    tracing::warn!(session = %s.id, "flushing scrollback failed: {e:#}");
+                if !s.is_removed() {
+                    if let Err(e) = s.flush_scrollback(&dir) {
+                        tracing::warn!(session = %s.id, "flushing scrollback failed: {e:#}");
+                    }
                 }
                 let _ = std::fs::remove_dir_all(&cleanup_dir);
                 let Some(d) = daemon.upgrade() else { return };
@@ -603,6 +853,44 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, Arc::clone(&session));
         Ok(session)
+    }
+
+    /// `x`: kill a session if it's running and take it off the list (and out of the
+    /// database). With `delete_worktree`, also remove the git worktree harness made for it,
+    /// unless that has uncommitted changes.
+    async fn remove_session(&self, key: &str, delete_worktree: bool) -> anyhow::Result<()> {
+        let s = self.find(key).map_err(|e| anyhow::anyhow!(e))?;
+        s.mark_removed();
+        s.kill();
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&s.id);
+        self.store.remove(&s.id)?;
+        let _ = std::fs::remove_file(self.paths.scrollback_dir().join(format!("{}.log", s.id)));
+        tracing::info!(session = %s.id, "session removed");
+        let Some(wt) = s.worktree.clone().filter(|_| delete_worktree) else {
+            return Ok(());
+        };
+        // Let the agent exit and its hooks be cleaned up first (they live in the
+        // worktree; git would count them as changes).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !s.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cwd = s.cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            let top = worktree::top_of(&cwd).unwrap_or(cwd);
+            worktree::remove(&wt, &top).map_err(|e| {
+                anyhow::anyhow!(
+                    "the session is gone, but its worktree was kept: {e} \
+                     (it's at {}; branch {})",
+                    top.display(),
+                    wt.branch
+                )
+            })
+        })
+        .await?
     }
 
     fn fresh_id(&self) -> String {
@@ -647,15 +935,36 @@ impl Daemon {
         let _guard = DetachGuard(Arc::clone(&session));
         tracing::info!(session = %session.id, "client attached");
         let mut rx = start.rx;
+        let mut bells = self.bells.subscribe();
+        // Where the agent's output is, so a bell never lands inside an escape sequence.
+        let mut safe = SafePoint::default();
+        safe.feed(&start.replay);
+        let mut bell_due = false;
         let mut buf = vec![0u8; 8 * 1024];
         loop {
+            if bell_due && safe.safe() {
+                write.write_all(b"\x07").await?;
+                bell_due = false;
+            }
             tokio::select! {
                 n = reader.read(&mut buf) => match n {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => session.write_input(&buf[..n]),
+                    Ok(n) => {
+                        if session.write_input(&buf[..n]) {
+                            self.save(&session); // titled from the first typed line
+                        }
+                    }
+                },
+                bell = bells.recv() => match bell {
+                    Ok(id) if id != session.id => bell_due = true,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
                 },
                 msg = rx.recv() => match msg {
-                    Ok(Output::Data(bytes)) => write.write_all(&bytes).await?,
+                    Ok(Output::Data(bytes)) => {
+                        safe.feed(&bytes);
+                        write.write_all(&bytes).await?
+                    }
                     Ok(Output::Exited(code)) => {
                         let msg = match code {
                             Some(c) => format!("session exited with code {c}"),
@@ -666,6 +975,8 @@ impl Daemon {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let redraw = session.resync(&mut rx);
+                        safe = SafePoint::default();
+                        safe.feed(&redraw);
                         write.write_all(&redraw).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,

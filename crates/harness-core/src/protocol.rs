@@ -32,21 +32,42 @@ pub enum Request {
         env: BTreeMap<String, String>,
         cols: u16,
         rows: u16,
+        /// Start it in a fresh git worktree of the repository `cwd` is in.
+        #[serde(default)]
+        worktree: bool,
+        /// Branch to create for the worktree (default: `harness/<session id>`).
+        #[serde(default)]
+        branch: Option<String>,
     },
     List,
+    /// Attach to a session. A session that isn't running (stopped by a daemon restart, or
+    /// exited) is resumed first, with the tool's own resume command, in `env`.
     Attach {
         id: String,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
     },
     Resize {
         id: String,
         cols: u16,
         rows: u16,
     },
+    /// Kill a session (if it's running) and remove it from the list.
     Kill {
         id: String,
+        /// Also remove the git worktree harness created for it (refused if it has
+        /// uncommitted changes).
+        #[serde(default)]
+        delete_worktree: bool,
     },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// The tools sessions can be started with.
+    Tools,
     /// The visible screen of a session (for the dashboard preview).
     Screen {
         id: String,
@@ -88,6 +109,9 @@ pub enum Response {
     Sessions {
         sessions: Vec<SessionInfo>,
     },
+    Tools {
+        tools: Vec<String>,
+    },
     /// Sent right before the connection switches to raw attach mode.
     Attached {
         session: SessionInfo,
@@ -118,10 +142,11 @@ mod tests {
             id: "abc".into(),
             cols: 80,
             rows: 24,
+            env: BTreeMap::new(),
         };
         let line = encode_line(&r).unwrap();
         assert_eq!(*line.last().unwrap(), b'\n');
         let back: Request = serde_json::from_slice(&line).unwrap();
-        assert!(matches!(back, Request::Attach { id, cols: 80, rows: 24 } if id == "abc"));
+        assert!(matches!(back, Request::Attach { id, cols: 80, rows: 24, .. } if id == "abc"));
     }
 }

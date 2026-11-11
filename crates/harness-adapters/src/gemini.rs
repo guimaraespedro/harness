@@ -94,7 +94,14 @@ impl Adapter for Gemini {
             "AfterAgent" => StatusEvent::status(Status::Done),
             _ => StatusEvent::default(),
         };
-        Ok(ev.with_native_id(field("session_id")))
+        let prompt = (field("hook_event_name") == Some("BeforeAgent"))
+            .then(|| field("prompt"))
+            .flatten();
+        Ok(ev.with_native_id(field("session_id")).with_prompt(prompt))
+    }
+
+    fn prompts_in_hooks(&self) -> bool {
+        true // `BeforeAgent` carries `prompt`
     }
 
     fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
@@ -368,6 +375,16 @@ mod tests {
         assert_eq!(
             ev(r#"{"hook_event_name":"BeforeAgent","prompt":"x"}"#).status,
             Some(Status::Running)
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"BeforeAgent","prompt":"add tests"}"#)
+                .prompt
+                .as_deref(),
+            Some("add tests")
+        );
+        assert_eq!(
+            ev(r#"{"hook_event_name":"AfterAgent","prompt":"x"}"#).prompt,
+            None
         );
         assert_eq!(
             ev(r#"{"hook_event_name":"Notification","notification_type":"ToolPermission","message":"m"}"#).status,

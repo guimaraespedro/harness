@@ -3,7 +3,8 @@
 //! Prints a banner and a `> ` prompt, then reads lines:
 //! - `work N`   pretend to work for N seconds (prints progress), then `done`
 //! - `lines N`  print N numbered lines (`line 0001` …) to fill scrollback
-//! - `ask`      ask for permission (`Allow? (y/n)`); `y` then does the work and prints `done`
+//! - `ask [N]`  ask for permission (`Allow? (y/n)`), after N seconds (default 0); `y` then
+//!   does the work and prints `done`
 //! - `idle`     send Claude's "waiting for your input" idle notification
 //! - `exit [C]` exit with code C (default 0)
 //! - `keyboard` switch on the extended keyboard modes Claude Code uses (kitty protocol
@@ -54,6 +55,8 @@ struct Hooks {
     flavor: Flavor,
     session_id: String,
     cwd: String,
+    /// The line being answered (sent as the prompt in prompt-submit hooks).
+    prompt: std::cell::RefCell<String>,
 }
 
 fn read_json(path: &str) -> Value {
@@ -150,6 +153,7 @@ impl Hooks {
                 flavor,
                 session_id,
                 cwd,
+                prompt: Default::default(),
             },
             resume,
         )
@@ -157,11 +161,12 @@ impl Hooks {
 
     fn fire(&self, moment: Moment) {
         use Moment::*;
+        let prompt = self.prompt.borrow().clone();
         match &self.flavor {
             Flavor::Claude(settings) => {
                 let (event, extra) = match moment {
                     Start => ("SessionStart", json!({ "source": "startup" })),
-                    Prompt => ("UserPromptSubmit", json!({ "prompt": "x" })),
+                    Prompt => ("UserPromptSubmit", json!({ "prompt": prompt })),
                     Ask => (
                         "Notification",
                         json!({
@@ -184,7 +189,10 @@ impl Hooks {
             Flavor::Codex(settings) => {
                 let (event, extra) = match moment {
                     Start => ("SessionStart", json!({ "source": "startup" })),
-                    Prompt => ("UserPromptSubmit", json!({ "prompt": "x", "turn_id": "1" })),
+                    Prompt => (
+                        "UserPromptSubmit",
+                        json!({ "prompt": prompt, "turn_id": "1" }),
+                    ),
                     Ask => (
                         "PermissionRequest",
                         json!({ "tool_name": "Bash", "tool_input": { "command": "rm -rf build" } }),
@@ -198,7 +206,7 @@ impl Hooks {
             Flavor::Gemini(settings) => {
                 let (event, extra) = match moment {
                     Start => ("SessionStart", json!({ "source": "startup" })),
-                    Prompt => ("BeforeAgent", json!({ "prompt": "x" })),
+                    Prompt => ("BeforeAgent", json!({ "prompt": prompt })),
                     Ask => (
                         "Notification",
                         json!({ "notification_type": "ToolPermission", "message": "Allow?", "details": {} }),
@@ -339,6 +347,7 @@ fn main() {
         let mut parts = line.split_whitespace();
         let cmd = parts.next();
         if cmd.is_some() && cmd != Some("exit") {
+            *hooks.prompt.borrow_mut() = line.to_string();
             hooks.fire(Moment::Prompt);
         }
         match (cmd, parts.next()) {
@@ -355,7 +364,9 @@ fn main() {
                 }
                 println!("done");
             }
-            (Some("ask"), _) => {
+            (Some("ask"), n) => {
+                let secs: u64 = n.and_then(|n| n.parse().ok()).unwrap_or(0);
+                std::thread::sleep(Duration::from_secs(secs));
                 println!("Bash(rm -rf build)");
                 hooks.fire(Moment::Ask);
                 let _ = write!(out, "Allow? (y/n) ");

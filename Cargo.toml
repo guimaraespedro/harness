@@ -39,3 +39,4 @@ toml = "0.8"
 rmcp = { version = "3.9", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 futures = "0.3"
+notify-rust = "4"

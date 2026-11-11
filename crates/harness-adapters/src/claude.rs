@@ -92,6 +92,10 @@ impl Adapter for Claude {
         parse(payload)
     }
 
+    fn prompts_in_hooks(&self) -> bool {
+        true // `UserPromptSubmit` carries `prompt`
+    }
+
     fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
         mcp_sources(ctx)
     }
@@ -566,7 +570,10 @@ fn parse(payload: &[u8]) -> anyhow::Result<StatusEvent> {
     };
     match str_field("hook_event_name") {
         "SessionStart" => ev.status = Some(Status::Idle),
-        "UserPromptSubmit" => ev.status = Some(Status::Running),
+        "UserPromptSubmit" => {
+            ev.status = Some(Status::Running);
+            ev = ev.with_prompt(Some(str_field("prompt")));
+        }
         "Stop" => ev.status = Some(Status::Done),
         "PostToolUse" => {
             ev.status = Some(Status::Running);
@@ -607,6 +614,15 @@ mod tests {
 
     fn ev(json: &str) -> StatusEvent {
         Claude.parse_hook(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn prompt_submit_carries_the_prompt() {
+        let e =
+            ev(r#"{"hook_event_name":"UserPromptSubmit","session_id":"s","prompt":"fix the bug"}"#);
+        assert_eq!(e.prompt.as_deref(), Some("fix the bug"));
+        assert_eq!(e.status, Some(Status::Running));
+        assert_eq!(ev(r#"{"hook_event_name":"Stop"}"#).prompt, None);
     }
 
     #[test]

@@ -135,6 +135,9 @@ pub struct StatusEvent {
     pub native_id: Option<String>,
     /// Only apply `status` if the session is currently in this state.
     pub only_from: Option<Status>,
+    /// The prompt the user just submitted, if the event carries it (used to title the
+    /// session after its first prompt).
+    pub prompt: Option<String>,
 }
 
 impl StatusEvent {
@@ -156,6 +159,11 @@ impl StatusEvent {
 
     pub fn with_native_id(mut self, id: Option<&str>) -> Self {
         self.native_id = id.filter(|s| !s.is_empty()).map(String::from);
+        self
+    }
+
+    pub fn with_prompt(mut self, prompt: Option<&str>) -> Self {
+        self.prompt = prompt.filter(|s| !s.trim().is_empty()).map(String::from);
         self
     }
 }
@@ -186,6 +194,13 @@ pub trait Adapter: Send + Sync {
     /// Turn a hook payload (what the CLI wrote to the hook's stdin) into a status event.
     fn parse_hook(&self, _payload: &[u8]) -> anyhow::Result<StatusEvent> {
         anyhow::bail!("{} does not send hook events", self.id())
+    }
+
+    /// Whether this CLI's hooks report the text of each prompt the user submits
+    /// ([`StatusEvent::prompt`]). If not, harness titles the session from the first line
+    /// typed into it instead.
+    fn prompts_in_hooks(&self) -> bool {
+        false
     }
 
     /// The MCP servers this CLI would load for a session in `ctx.cwd`: every config file

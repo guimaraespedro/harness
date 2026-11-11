@@ -4,9 +4,11 @@ mod mcp_cmd;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use client::Client;
+use harness_core::config::Settings;
 use harness_core::paths::Paths;
 use harness_core::{format_age, Request, Response, ScreenSnapshot, SessionInfo};
 use harness_tui::attach::AttachEnd;
+use harness_tui::dialog::NewSessionSpec;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::ExitCode;
@@ -42,12 +44,27 @@ enum Cmd {
         /// Start it in the background without attaching.
         #[arg(short, long)]
         detach: bool,
+        /// Start it in a new git worktree of this repository (under ~/.harness/worktrees),
+        /// on a new branch: BRANCH, or `harness/<session id>` if not given.
+        #[arg(short, long, value_name = "BRANCH", num_args = 0..=1, default_missing_value = "")]
+        worktree: Option<String>,
         /// Extra arguments passed to the tool (after `--`).
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Attach to a running session (by id, id prefix or name). Ctrl-] detaches.
+    /// Attach to a session (by id, id prefix or name). Ctrl-] detaches. A session that
+    /// isn't running (e.g. after a reboot) is resumed with its tool's own resume command.
     Attach { id: String },
+    /// Rename a session.
+    Rename { id: String, name: String },
+    /// Stop a session (if it's running) and remove it from the list.
+    Kill {
+        id: String,
+        /// Also delete the git worktree harness created for it (refused if it has
+        /// uncommitted changes; the branch is kept).
+        #[arg(long)]
+        delete_worktree: bool,
+    },
     /// List sessions.
     Ls {
         /// Print JSON instead of a table.
@@ -105,7 +122,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // Start the daemon (if needed) before taking over the screen.
             client.request(&Request::Ping, true)?;
             let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
-            harness_tui::dashboard::run(&DashboardApi { client: &client }, &cwd)?;
+            let settings = Settings::load_or_default(&paths.config_file());
+            harness_tui::dashboard::run(
+                &DashboardApi { client: &client },
+                &cwd,
+                settings.notifications.bell,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::HookEvent { session, token }) => {
@@ -139,13 +161,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             model,
             prompt,
             detach,
+            worktree,
             args,
         }) => {
             let cwd = std::env::current_dir().context("current folder")?;
             let (cols, rows) = harness_tui::terminal::size();
-            let env: BTreeMap<String, String> = std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect();
             let req = Request::New {
                 tool,
                 args,
@@ -153,9 +173,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 name,
                 model,
                 prompt,
-                env,
+                env: client_env(),
                 cols,
                 rows,
+                worktree: worktree.is_some(),
+                branch: worktree.filter(|b| !b.is_empty()),
             };
             let session = match client.request(&req, true)? {
                 Response::Created { session } => session,
@@ -174,11 +196,44 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })
         }
         Some(Cmd::Attach { id }) => attach_and_report(&client, &id),
+        Some(Cmd::Rename { id, name }) => {
+            expect_ok(client.request(&Request::Rename { id, name }, true)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Cmd::Kill {
+            id,
+            delete_worktree,
+        }) => {
+            expect_ok(client.request(
+                &Request::Kill {
+                    id,
+                    delete_worktree,
+                },
+                true,
+            )?)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Cmd::Mcp {
             refresh,
             json,
             tools,
         }) => mcp_cmd::run(&client, refresh, json, tools),
+    }
+}
+
+/// This process's environment (agents are started with the environment of the terminal
+/// that asked for them).
+fn client_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+fn expect_ok(resp: Response) -> anyhow::Result<()> {
+    match resp {
+        Response::Ok => Ok(()),
+        Response::Error { message } => anyhow::bail!(message),
+        other => anyhow::bail!("unexpected response: {other:?}"),
     }
 }
 
@@ -231,6 +286,56 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
     ) -> anyhow::Result<harness_core::McpReport> {
         mcp_cmd::fetch(self.client, folders.to_vec(), recheck)
     }
+
+    fn tools(&self) -> anyhow::Result<Vec<String>> {
+        match self.client.request(&Request::Tools, false)? {
+            Response::Tools { tools } => Ok(tools),
+            Response::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn new_session(&self, spec: &NewSessionSpec) -> anyhow::Result<SessionInfo> {
+        let (cols, rows) = harness_tui::terminal::size();
+        let req = Request::New {
+            tool: spec.tool.clone(),
+            args: Vec::new(),
+            cwd: spec.cwd.clone(),
+            name: None,
+            model: spec.model.clone(),
+            prompt: spec.prompt.clone(),
+            env: client_env(),
+            cols,
+            rows,
+            worktree: spec.worktree,
+            branch: spec.branch.clone(),
+        };
+        match self.client.request(&req, false)? {
+            Response::Created { session } => Ok(session),
+            Response::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn rename(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        expect_ok(self.client.request(
+            &Request::Rename {
+                id: id.into(),
+                name: name.into(),
+            },
+            false,
+        )?)
+    }
+
+    fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {
+        expect_ok(self.client.request(
+            &Request::Kill {
+                id: id.into(),
+                delete_worktree,
+            },
+            false,
+        )?)
+    }
 }
 
 /// Forward a hook payload to the daemon. Never fails loudly: a hook must not disturb the
@@ -271,6 +376,7 @@ fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)>
             id: id.to_string(),
             cols,
             rows,
+            env: client_env(),
         },
     )?;
     let session = match client::read_response(&mut stream)? {

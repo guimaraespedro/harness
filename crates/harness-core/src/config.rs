@@ -1,0 +1,79 @@
+//! User settings from `~/.harness/config.json` (besides custom tools, which the adapters
+//! crate reads from the same file).
+//!
+//! ```json
+//! { "notifications": { "bell": true, "os": true } }
+//! ```
+
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub notifications: Notifications,
+}
+
+/// What happens when a session starts waiting for you or finishes while you're not
+/// attached to it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notifications {
+    /// Ring the terminal bell (in the dashboard, and in whatever session you're attached
+    /// to).
+    #[serde(default = "yes")]
+    pub bell: bool,
+    /// Show an OS notification (macOS Notification Center / Linux desktop notification).
+    #[serde(default = "yes")]
+    pub os: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            bell: true,
+            os: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Read settings; a missing file means defaults. A broken file is an error (so a typo
+    /// doesn't silently do nothing).
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
+        };
+        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("invalid {}: {e}", path.display()))
+    }
+
+    /// Like [`load`](Self::load), but falls back to defaults on errors.
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_overrides() {
+        let dir = std::env::temp_dir().join(format!("harness-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.json");
+        assert!(Settings::load(&f).unwrap().notifications.os);
+        std::fs::write(&f, r#"{"tools":{},"notifications":{"os":false}}"#).unwrap();
+        let s = Settings::load(&f).unwrap();
+        assert!(!s.notifications.os && s.notifications.bell);
+        std::fs::write(&f, r#"{"notifications":{"sound":false}}"#).unwrap();
+        assert!(Settings::load(&f).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

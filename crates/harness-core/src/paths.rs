@@ -74,6 +74,11 @@ impl Paths {
         self.home.join("run")
     }
 
+    /// Git worktrees created for sessions (`harness new --worktree`, `w`).
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.home.join("worktrees")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.json")
     }

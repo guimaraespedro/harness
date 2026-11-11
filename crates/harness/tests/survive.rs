@@ -119,7 +119,7 @@ fn agent_keeps_running_when_terminal_window_closes() {
 }
 
 #[test]
-fn exited_session_is_listed_and_shows_final_screen() {
+fn exited_session_is_listed_and_starts_again_on_attach() {
     let env = TestEnv::new();
     let mut t1 = env.terminal(&["new", "fakeagent"]);
     t1.wait_for("fakeagent ready");
@@ -134,9 +134,18 @@ fn exited_session_is_listed_and_shows_final_screen() {
     assert_eq!(s["state"]["code"], 3);
     assert!(String::from_utf8_lossy(&env.cmd(&["ls"]).stdout).contains("exited (3)"));
 
-    let mut t2 = env.terminal(&["attach", s["id"].as_str().unwrap()]);
-    t2.wait_for("bye");
-    t2.wait_for("exited with code 3");
+    // Attaching starts it again (a custom tool without a conversation id: a fresh start),
+    // keeping its id and name.
+    let id = s["id"].as_str().unwrap().to_string();
+    let mut t2 = env.terminal(&["attach", &id]);
+    t2.wait_for("fakeagent ready");
+    let again = only_session(&env);
+    assert_eq!(again["id"], id.as_str());
+    assert_eq!(again["name"], s["name"]);
+    assert_eq!(again["state"]["state"], "running");
+    t2.type_text("hi\r");
+    t2.wait_for("echo: hi");
+    t2.type_text("\x1d");
     assert!(t2.wait_exit().success());
 }
 

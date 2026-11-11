@@ -72,6 +72,26 @@ pub struct SessionInfo {
     /// The tool's own conversation id (e.g. Claude Code's `session_id`), used to resume.
     #[serde(default)]
     pub native_id: Option<String>,
+    /// Model asked for when the session was started (`None` = the tool's default).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Extra arguments the tool was started with (passed again when resuming).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The name is a placeholder (the folder name) that the first prompt will replace.
+    #[serde(default)]
+    pub auto_title: bool,
+    /// Set when harness created a git worktree for this session.
+    #[serde(default)]
+    pub worktree: Option<WorktreeInfo>,
+}
+
+/// A git worktree harness created for a session (`w` / `harness new --worktree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    /// The repository it was created from (its main folder).
+    pub repo: PathBuf,
+    pub branch: String,
 }
 
 impl SessionInfo {
