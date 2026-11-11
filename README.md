@@ -17,6 +17,76 @@ The binary is `target/release/harness`. To use it as plain `harness` from anywhe
 cargo install --path crates/harness
 ```
 
+## How to try it — M4: daily driver
+
+**Before you start (once):** stop the old background process and install the new build.
+This ends any sessions that are still running. (They'll be listed as stopped afterwards,
+and you can resume them with Enter. That's step 6.)
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+```
+
+1. **Start sessions from the dashboard.** In a project folder run `harness`, then press `n`.
+   A dialog asks for the **tool** (`←`/`→`), a **model** (optional), a **first prompt**
+   (optional) and the **folder** (your current project; change it to start somewhere else).
+   `↑`/`↓` or Tab moves between fields, Enter starts it, Esc cancels.
+   - With a prompt, e.g. *"list the TODOs in this repo"*, you stay on the dashboard. The
+     session is **named after the prompt** and shows `●` while it works.
+   - Without a prompt you're attached straight away. The **first thing you ask** becomes its
+     name (check it after `Ctrl-]`).
+
+2. **Parallel agents without collisions:** press `w`. This is the same dialog plus a branch
+   name (leave it empty for `harness/<id>`). harness creates a git worktree on a new branch
+   under `~/.harness/worktrees/` and starts the agent there. The session sits in the **same
+   project tab** as your repo, and its preview header shows `⎇ <branch>`. Check with:
+
+   ```sh
+   git worktree list
+   ```
+
+   From the shell: `harness new claude --worktree` (or `--worktree my-branch`).
+
+3. **Rename, filter, kill.**
+   - `r` renames the selected session.
+   - `/` filters the list as you type (name, tool or branch). Enter keeps the filter, Esc
+     clears it.
+   - `x` asks, then stops the session and removes it from the list. On a worktree session
+     it offers `y` (keep the worktree) or `d` (delete the worktree). harness won't delete a
+     worktree with uncommitted changes, and it never deletes the branch.
+   - `?` lists every key.
+   - From the shell: `harness rename <id|name> "new name"`, `harness kill <id|name>`.
+
+4. **Project tabs:** sessions are grouped by repository, and `←`/`→` (or Tab) switches.
+   Start a session with the folder set to another project and a tab appears for it. A tab
+   shows `!` when one of its sessions is waiting for you.
+
+5. **Notifications.** Start a session with a short prompt (`n`, prompt *"what is 2+2?"*,
+   Enter) and stay on the dashboard, or attach to a *different* session. When it finishes
+   you get a **macOS notification** ("harness · <project>: … is done") and a **terminal
+   bell**. You get the same when a session starts waiting for your permission. Nothing
+   fires for the session you're attached to.
+   - If no banner appears, allow notifications for your terminal app (iTerm2) in System
+     Settings → Notifications.
+   - To switch either one off, put this in `~/.harness/config.json`:
+     `{"notifications": {"bell": false, "os": false}}`.
+
+6. **Resume after a restart** (or reboot). Simulate one:
+
+   ```sh
+   harness daemon --stop
+   harness
+   ```
+
+   Your sessions are still listed, dimmed with `·`, with their last screen in the preview,
+   and the key bar says `⏎ resume`. Press Enter: harness runs the tool's own resume command
+   (e.g. `claude --resume <id>`) in the same folder and attaches. You're back in the same
+   conversation, under the same name. `harness attach <name>` does the same from the shell.
+   The same works for a session whose agent exited (e.g. you typed `/exit`).
+
+7. **Acceptance:** use `harness` instead of plain terminal tabs for a full workday.
+
 ## How to try it — M3: MCP servers
 
 **Before you start (once):** stop the old background process and install the new build.
@@ -225,7 +295,7 @@ cargo install --path crates/harness
 
 8. **Restart survival:** `harness daemon --stop` stops the background process (and ends the
    agents). Run `harness` again: the sessions are still listed as `stopped`, and the preview
-   shows their last screen. (Resuming them arrives in M4.)
+   shows their last screen. (Since M4, Enter resumes them.)
 
 ## How to try it — M0: sessions that survive
 

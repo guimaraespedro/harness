@@ -327,3 +327,108 @@ increasing precedence. Nothing outside the adapters knows these paths.
   work and no extra crypto library is built.
 - Tests run every check against `fakemcp` (stdio, Streamable HTTP, SSE, 401s, crashes,
   hangs, paging), never a real server.
+
+## M4
+
+### Starting sessions (`n`, `w`)
+
+- **The dialog** has Tool (`←`/`→`, or a tool's first letter), Model, Prompt and Folder;
+  `↑`/`↓`/Tab move between fields, Enter starts from any field, Esc cancels. Folder defaults
+  to the selected project tab (or where the dashboard was opened) and can be edited — that's
+  how you start a session in a new project, instead of the `[+]` tab in the SPEC mock-up.
+- **With a first prompt** the dashboard stays put with the new session selected (it's busy;
+  it turns `◐` when done). **Without one** you're attached right away, like `harness new`.
+- **`w`** is the same dialog plus Branch (empty = `harness/<session id>`); Folder becomes the
+  repository. `harness new <tool> --worktree [BRANCH]` does the same from the shell.
+
+### Worktrees
+
+- **Where:** `~/.harness/worktrees/<repo>-<4 hex>/<branch>` (the hex tells same-named repos
+  apart). Keeps your project folders clean and puts every harness worktree in one place.
+- **Branch:** a new branch from the repository's current `HEAD`. If the branch already
+  exists it's checked out instead (git refuses if it's checked out elsewhere). A session
+  started in a subfolder starts in the same subfolder of the worktree. Creating a worktree
+  from inside another worktree branches off the main repository.
+- **Tabs:** a worktree's sessions are listed under its main repository's tab (harness reads
+  the worktree's `.git` file), so parallel agents on one repo stay together.
+- **Removing:** `x` on a worktree session asks `y` (keep the worktree and branch) or `d`
+  (delete the worktree). Deleting uses `git worktree remove` without `--force`: if the
+  worktree has uncommitted or untracked files it's kept and you're told where it is. The
+  **branch is never deleted** (it may hold the agent's commits); delete it yourself with
+  `git branch -D`. Nothing else ever deletes a worktree.
+- Tools that trust folders one by one (Claude, Codex, Gemini) ask about each new worktree.
+
+### Rename, kill, filter, help
+
+- **`r` / `harness rename`**: empty names are refused. A renamed session is never
+  auto-titled afterwards.
+- **`x` / `harness kill`** stops the agent and **removes the session from the list** (and
+  its saved output). On a stopped or ended session it just removes it. There's no "kill but
+  keep listed" state: to pause an agent, exit it in the tool and resume it later (Enter).
+  Removed sessions stay in the database marked `removed`, so a late save from the dying
+  process can't bring them back.
+- **`/` filter** works within the current project tab: case-insensitive match on name, tool
+  or worktree branch, or an id prefix. It filters as you type; Enter keeps the filter and
+  returns to the list (keys work on the filtered list); Esc clears it.
+- **`?`** shows every key. It's advertised at the right of the legend line because the key
+  bar is full at 80 columns.
+
+### Auto-titles
+
+- **Where the title comes from:** the dialog's / `--prompt` first prompt (immediately);
+  otherwise the first prompt the tool reports through its hooks (Claude and Codex
+  `UserPromptSubmit`, Gemini `BeforeAgent`); for tools whose hooks don't carry the prompt
+  (OpenCode, custom tools, or a hook-capable tool whose hooks didn't install), the first
+  line typed into the session while attached. Typed-line capture is best effort: typing,
+  backspace, Ctrl-U/Ctrl-W and pastes work; arrow keys and other escape sequences are
+  dropped. (OpenCode's plugin API may expose prompt text, but that wasn't verifiable against
+  1.19.5, so it isn't used.)
+- **What makes a title:** the first non-empty line, whitespace collapsed, cut at a word to
+  at most 40 characters (`…`). Slash commands (`/model`) and lines with fewer than two
+  letters/digits (answers like `y` or `1`) are skipped, so the next real prompt titles it.
+- **Only placeholders are replaced** (sessions started without `--name`), and only once.
+  The placeholder is the folder name (the branch, for worktrees).
+
+### Resume after a daemon restart
+
+- **Enter on a session that isn't running** (dashboard), or `harness attach` on it, resumes
+  it: the tool's own resume command (`claude --resume <id>`, `codex resume <id>`, `gemini
+  --resume <id>`, `opencode --session <id>`, a custom tool's `resume_args`) with the stored
+  conversation id, model and extra arguments, in the same folder, with the environment of
+  the terminal you're resuming from. It keeps its id, name and place in the list. This
+  covers sessions **stopped** by a daemon restart and sessions that **exited** (e.g. `/exit`).
+- If there's no conversation id (Codex before its first prompt, custom tools, which have no
+  hooks) or the tool can't resume, the same tool is started fresh in the same folder.
+- **Not automatic.** The spec says sessions "reappear and can be resumed"; restarting every
+  agent at boot could spend money and pop up trust prompts nobody's looking at.
+- After resuming, the screen is whatever the tool draws (the old screen isn't carried over).
+- The database moved to schema 2 (model, args, title flag, worktree); older databases are
+  migrated on start.
+
+### Notifications
+
+- **The daemon decides** (it sees the hook events): when a session becomes *waiting* or
+  *done* and **no client is attached to it**, it shows an OS notification ("harness ·
+  <project>" / "<name> (<tool>) is waiting for you" or "is done") via notify-rust.
+- **Bell:** the dashboard rings when it sees a session go waiting/done; a client attached to
+  a *different* session gets a `BEL` slipped into its stream, only between escape sequences
+  (a `BEL` inside an OSC title sequence would end it early). After you come back from an
+  attach, the dashboard doesn't ring again for what happened meanwhile.
+- Only hook-driven sessions notify: activity-based ones (custom tools) never report
+  waiting/done.
+- **macOS:** the notification is shown as coming from the terminal the daemon was started
+  from (iTerm2, Terminal, WezTerm, Ghostty or VS Code, from `TERM_PROGRAM`), so it gets
+  that app's icon and notification settings; otherwise notify-rust's default. **Uncertain:**
+  notify-rust uses macOS's older `NSUserNotificationCenter` API; it builds and runs here,
+  but whether a banner appears depends on the app's notification permission — not
+  something tests can see.
+- **Settings** in `~/.harness/config.json`: `"notifications": {"bell": true, "os": true}`.
+- **Tests** set `HARNESS_NOTIFY_LOG=<file>`: notifications are appended there instead of
+  shown, so test runs never touch the notification center.
+
+### Also fixed
+
+- An MCP server that crashes immediately sometimes showed a raw "Broken pipe" error instead
+  of "the server exited or closed its output before answering" (it depended on whether it
+  died before or after harness sent `initialize`). Both now get the friendly message; this
+  was the intermittently failing `crashing_server_shows_its_stderr` test.
