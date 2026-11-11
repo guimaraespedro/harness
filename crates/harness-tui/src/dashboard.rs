@@ -1,12 +1,13 @@
 //! The dashboard: project tabs, session list with status, live preview of the selected
-//! session, and attach/detach.
+//! session, the MCP bar and screen, and attach/detach.
 //!
 //! Rendering is a pure function of [`App`] (see [`render`]) so it can be snapshot-tested
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
+use crate::mcp::{self, McpView};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use harness_core::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status};
+use harness_core::{format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 const REFRESH: Duration = Duration::from_millis(100);
 /// How long a one-line message stays in the key bar.
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
+/// How often MCP status is fetched (the daemon does the checking).
+const MCP_REFRESH: Duration = Duration::from_secs(1);
 
 /// What the dashboard needs from the daemon.
 pub trait DaemonApi {
@@ -30,6 +33,9 @@ pub trait DaemonApi {
     /// Attach full-screen until the user detaches or the session ends. Called with the
     /// terminal in its normal state (main screen, not raw).
     fn attach(&self, id: &str) -> anyhow::Result<()>;
+    /// MCP servers for every session's folder plus `folders`; `recheck` re-runs all
+    /// health checks.
+    fn mcp(&self, folders: &[PathBuf], recheck: bool) -> anyhow::Result<McpReport>;
 }
 
 /// A project = the git repository a session's folder is in, or else the folder itself.
@@ -46,6 +52,13 @@ pub struct Project {
     pub waiting: bool,
 }
 
+/// Which screen is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    Sessions,
+    Mcp(McpView),
+}
+
 pub struct App {
     pub sessions: Vec<SessionInfo>,
     /// Root of the selected project tab.
@@ -56,6 +69,16 @@ pub struct App {
     pub error: Option<String>,
     message: Option<(String, Instant)>,
     roots: HashMap<PathBuf, PathBuf>,
+    pub view: View,
+    pub mcp: Option<McpReport>,
+    pub mcp_error: Option<String>,
+    mcp_fetched: Option<Instant>,
+    /// The user asked to re-run every MCP health check.
+    mcp_recheck: bool,
+    /// The folder the dashboard was opened in (its MCP config is shown too).
+    start_dir: PathBuf,
+    /// The user's home folder, shown as `~`.
+    pub home: String,
 }
 
 pub enum Action {
@@ -86,6 +109,13 @@ impl App {
             error: None,
             message: None,
             roots: HashMap::new(),
+            view: View::Sessions,
+            mcp: None,
+            mcp_error: None,
+            mcp_fetched: None,
+            mcp_recheck: false,
+            start_dir: start_dir.to_path_buf(),
+            home: std::env::var("HOME").unwrap_or_default(),
         }
     }
 
@@ -215,9 +245,26 @@ impl App {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Action::Quit;
+        }
+        if let View::Mcp(view) = &self.view {
+            let mut view = view.clone();
+            let back = self.on_mcp_key(&mut view, key);
+            self.view = if back {
+                View::Sessions
+            } else {
+                View::Mcp(view)
+            };
+            return Action::None;
+        }
         match key.code {
-            KeyCode::Char('c') if ctrl => Action::Quit,
             KeyCode::Char('q') => Action::Quit,
+            KeyCode::Char('m') => {
+                self.view = View::Mcp(McpView::default());
+                self.mcp_fetched = None; // fetch right away
+                Action::None
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1);
                 Action::None
@@ -255,8 +302,87 @@ impl App {
         }
     }
 
+    /// Keys on the MCP screen. Returns true to go back to the sessions.
+    fn on_mcp_key(&mut self, view: &mut McpView, key: KeyEvent) -> bool {
+        let keys: Vec<String> = self
+            .mcp
+            .as_ref()
+            .map(|r| r.servers.iter().map(|s| s.key.clone()).collect())
+            .unwrap_or_default();
+        let cur = view
+            .selected
+            .as_ref()
+            .and_then(|k| keys.iter().position(|x| x == k))
+            .unwrap_or(0);
+        let mut select = |delta: isize| {
+            if !keys.is_empty() {
+                let i = (cur as isize + delta).clamp(0, keys.len() as isize - 1) as usize;
+                view.selected = Some(keys[i].clone());
+            }
+        };
+        match key.code {
+            KeyCode::Char('R') => {
+                self.mcp_recheck = true;
+                self.mcp_fetched = None;
+                self.show_message("re-checking MCP servers…");
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Backspace
+                if view.detail =>
+            {
+                view.detail = false;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') => return true,
+            KeyCode::Up | KeyCode::Char('k') if view.detail => {
+                view.scroll = view.scroll.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') if view.detail => view.scroll += 1,
+            KeyCode::PageUp if view.detail => view.scroll = view.scroll.saturating_sub(10),
+            KeyCode::PageDown if view.detail => view.scroll += 10,
+            KeyCode::Up | KeyCode::Char('k') => select(-1),
+            KeyCode::Down | KeyCode::Char('j') => select(1),
+            KeyCode::PageUp => select(-10),
+            KeyCode::PageDown => select(10),
+            KeyCode::Enter | KeyCode::Right if !keys.is_empty() => {
+                select(0);
+                view.detail = true;
+                view.scroll = 0;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Fetch MCP status if it's due (or `force`).
+    pub fn refresh_mcp(&mut self, api: &dyn DaemonApi) {
+        if self.mcp_fetched.is_some_and(|t| t.elapsed() < MCP_REFRESH) {
+            return;
+        }
+        self.mcp_fetched = Some(Instant::now());
+        let recheck = std::mem::take(&mut self.mcp_recheck);
+        match api.mcp(std::slice::from_ref(&self.start_dir), recheck) {
+            Ok(r) => {
+                self.set_mcp(r);
+                self.mcp_error = None;
+            }
+            Err(e) => self.mcp_error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Replace the MCP report, keeping the selection on the MCP screen.
+    pub fn set_mcp(&mut self, report: McpReport) {
+        if let View::Mcp(view) = &mut self.view {
+            let exists = |k: &String| report.servers.iter().any(|s| &s.key == k);
+            if !view.selected.as_ref().is_some_and(exists) {
+                view.selected = report.servers.first().map(|s| s.key.clone());
+                view.detail = false;
+            }
+        }
+        self.mcp = Some(report);
+    }
+
     /// Fetch sessions and the selected session's screen.
     pub fn refresh(&mut self, api: &dyn DaemonApi) {
+        self.refresh_mcp(api);
         match api.sessions() {
             Ok(s) => {
                 self.error = None;
@@ -300,7 +426,7 @@ fn age_label(s: &SessionInfo, now: u64) -> String {
 }
 
 /// Pad or cut `s` to exactly `w` columns (cut text ends with `…`).
-fn fit(s: &str, w: usize) -> String {
+pub(crate) fn fit(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n <= w {
         format!("{s:<w$}")
@@ -313,7 +439,7 @@ fn fit(s: &str, w: usize) -> String {
     }
 }
 
-fn hline(buf: &mut Buffer, y: u16, x0: u16, x1: u16, left: &str, right: &str) {
+pub(crate) fn hline(buf: &mut Buffer, y: u16, x0: u16, x1: u16, left: &str, right: &str) {
     for x in x0..=x1 {
         let sym = if x == x0 {
             left
@@ -333,6 +459,17 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     let buf = frame.buffer_mut();
     if area.width < 40 || area.height < 10 {
         Line::from("harness: window too small").render(area, buf);
+        return;
+    }
+    if let View::Mcp(view) = &app.view {
+        let data = mcp::ScreenData {
+            report: app.mcp.as_ref(),
+            error: app.mcp_error.as_deref(),
+            sessions: &app.sessions,
+            home: &app.home,
+            now,
+        };
+        mcp::render(buf, area, view, &data, app.current_message());
         return;
     }
     let dim = Style::new().fg(Color::DarkGray);
@@ -402,12 +539,16 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     let preview = Rect::new(div_x + 1, body_top, x1 - div_x - 1, body_h);
     render_preview(buf, preview, app, bold, dim);
 
-    // MCP bar (M3) and key help.
-    Line::from(vec![
-        Span::styled(" MCP  ", bold),
-        Span::styled("server status arrives in M3", dim),
-    ])
-    .render(Rect::new(x0 + 1, mcp_y, inner_w, 1), buf);
+    // MCP bar: servers the selected session's tool loads in its folder.
+    let mut bar = vec![Span::styled(" MCP  ", bold)];
+    let bar_w = (inner_w as usize).saturating_sub(7);
+    match (&app.mcp, &app.mcp_error) {
+        _ if app.error.is_some() => bar.push(Span::styled("unavailable", dim)),
+        (_, Some(_)) => bar.push(Span::styled("unavailable", dim)),
+        (None, None) => bar.push(Span::styled("checking…", dim)),
+        (Some(r), None) => bar.extend(mcp::bar_spans(r, app.selected_session(), bar_w)),
+    }
+    Line::from(bar).render(Rect::new(x0 + 1, mcp_y, inner_w, 1), buf);
     let keys_area = Rect::new(x0 + 1, keys_y, inner_w, 1);
     match app.current_message() {
         Some(msg) => {
@@ -419,6 +560,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
                 ("⏎", "attach"),
                 ("↑↓", "select"),
                 ("←→", "project"),
+                ("m", "mcp"),
                 ("q", "quit"),
             ] {
                 spans.push(Span::raw(" "));
@@ -711,6 +853,8 @@ pub fn run(api: &dyn DaemonApi, start_dir: &Path) -> anyhow::Result<()> {
                 break;
             }
         }
+        // `m` / `R` ask for MCP status right away (otherwise it's fetched once a second).
+        app.refresh_mcp(api);
         // Selection may have changed: refresh the preview right away.
         if last_refresh.is_some() {
             app.preview = app.selected.as_ref().and_then(|id| api.screen(id).ok());
@@ -721,6 +865,8 @@ pub fn run(api: &dyn DaemonApi, start_dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_core::mcp::{McpOrigin, McpTool};
+    use harness_core::{McpHealth, McpScope, McpServerInfo};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -763,8 +909,110 @@ mod tests {
         t.backend().to_string()
     }
 
+    fn server(
+        name: &str,
+        kind: &str,
+        target: &str,
+        health: McpHealth,
+        sessions: &[&str],
+    ) -> McpServerInfo {
+        McpServerInfo {
+            key: format!("{name}#0"),
+            name: name.into(),
+            kind: kind.into(),
+            target: target.into(),
+            origins: vec![McpOrigin {
+                tool: "claude".into(),
+                file: "/home/u/.claude.json".into(),
+                scope: McpScope::User,
+            }],
+            health,
+            checking: false,
+            checked_at: Some(NOW - 120),
+            sessions: sessions.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn ok(n: usize, ms: u64) -> McpHealth {
+        McpHealth::Ok {
+            tools: (1..=n)
+                .map(|i| McpTool {
+                    name: format!("tool_{i}"),
+                    description: format!("Does thing number {i}"),
+                })
+                .collect(),
+            latency_ms: ms,
+        }
+    }
+
+    fn sample_mcp() -> McpReport {
+        let all = ["a1", "b22", "c333", "d4444"];
+        let mut github = server(
+            "github",
+            "http",
+            "https://api.githubcopilot.com/mcp/",
+            ok(42, 312),
+            &all,
+        );
+        github.origins.push(McpOrigin {
+            tool: "codex".into(),
+            file: "/home/u/.codex/config.toml".into(),
+            scope: McpScope::User,
+        });
+        let mut db = server(
+            "local-db",
+            "stdio",
+            "npx -y @acme/db-mcp --url postgres://localhost/dev",
+            McpHealth::Failing {
+                error: "the server exited or closed its output before answering (connection \
+                        closed: initialize response)\n\nWhat it printed (stderr):\n\
+                        Error: connect ECONNREFUSED 127.0.0.1:5432\n    at TCPConnectWrap"
+                    .into(),
+                latency_ms: Some(1840),
+            },
+            &["d4444"],
+        );
+        db.origins[0] = McpOrigin {
+            tool: "claude".into(),
+            file: "/nonexistent/hevy/.mcp.json".into(),
+            scope: McpScope::Project,
+        };
+        McpReport {
+            servers: vec![
+                server(
+                    "exa",
+                    "http",
+                    "https://mcp.exa.ai/mcp",
+                    McpHealth::NeedsAuth {
+                        detail: "the server asks for a login".into(),
+                    },
+                    &all,
+                ),
+                github,
+                db,
+                server("old", "stdio", "old-mcp", McpHealth::Disabled, &[]),
+                {
+                    let mut s = server("slow", "stdio", "uvx slow-mcp", McpHealth::Checking, &all);
+                    s.checking = true;
+                    s.checked_at = None;
+                    s
+                },
+                server(
+                    "trello",
+                    "sse",
+                    "https://trello.example.com/sse",
+                    ok(18, 95),
+                    &all,
+                ),
+            ],
+            config_errors: vec![],
+        }
+    }
+
     fn sample_app() -> App {
         let mut app = App::new(Path::new("/nonexistent/hevy"));
+        app.home = "/home/u".into();
+        app.mcp = Some(sample_mcp());
         let mut exited = session("e1", "old-run", "/nonexistent/hevy", Status::Idle, 9000);
         exited.state = SessionState::Exited { code: Some(0) };
         app.set_sessions(vec![
@@ -823,6 +1071,7 @@ mod tests {
     fn dashboard_empty() {
         let mut app = App::new(Path::new("/nonexistent"));
         app.set_sessions(Vec::new());
+        app.mcp = Some(McpReport::default());
         insta::assert_snapshot!(draw(&app, 80, 14));
     }
 
@@ -889,6 +1138,125 @@ mod tests {
         app.set_sessions(sessions);
         assert_eq!(app.selected.as_deref(), Some("b22"));
         assert_eq!(app.visible()[0].id, "d4444");
+    }
+
+    fn open_mcp(app: &mut App) {
+        app.on_key(KeyEvent::from(KeyCode::Char('m')));
+        let report = app.mcp.take().unwrap();
+        app.set_mcp(report); // what the next refresh does
+    }
+
+    #[test]
+    fn mcp_bar_follows_selected_session() {
+        let mut app = sample_app();
+        // migrate-db (selected) has the failing local-db too.
+        let text = draw(&app, 100, 20);
+        assert!(text.contains("✗ local-db"), "{text}");
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        let text = draw(&app, 100, 20);
+        assert!(!text.contains("local-db"), "{text}");
+        assert!(text.contains("✓ github (42)"));
+        assert!(text.contains("⚠ exa (needs auth)"));
+        assert!(
+            !text.contains("– old"),
+            "disabled servers stay out of the bar"
+        );
+    }
+
+    #[test]
+    fn mcp_bar_cuts_to_width() {
+        let app = sample_app();
+        let spans = mcp::bar_spans(app.mcp.as_ref().unwrap(), app.selected_session(), 40);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.chars().count() <= 40, "{text}");
+        assert!(text.ends_with("more"), "{text}");
+    }
+
+    #[test]
+    fn mcp_screen_list() {
+        let mut app = sample_app();
+        open_mcp(&mut app);
+        insta::assert_snapshot!(draw(&app, 110, 16));
+    }
+
+    #[test]
+    fn mcp_screen_narrow() {
+        let mut app = sample_app();
+        open_mcp(&mut app);
+        insta::assert_snapshot!(draw(&app, 64, 14));
+    }
+
+    #[test]
+    fn mcp_screen_detail_ok() {
+        let mut app = sample_app();
+        open_mcp(&mut app);
+        app.on_key(KeyEvent::from(KeyCode::Down)); // github
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        insta::assert_snapshot!(draw(&app, 80, 22));
+    }
+
+    #[test]
+    fn mcp_screen_detail_failing() {
+        let mut app = sample_app();
+        open_mcp(&mut app);
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Down)); // local-db
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        insta::assert_snapshot!(draw(&app, 80, 22));
+    }
+
+    #[test]
+    fn mcp_screen_empty_and_config_error() {
+        let mut app = sample_app();
+        app.mcp = Some(McpReport {
+            servers: vec![],
+            config_errors: vec![harness_core::mcp::McpConfigError {
+                tool: "gemini".into(),
+                file: "/home/u/.gemini/settings.json".into(),
+                error: "not valid JSON: expected value at line 3 column 5".into(),
+            }],
+        });
+        open_mcp(&mut app);
+        insta::assert_snapshot!(draw(&app, 80, 12));
+        app.mcp = Some(McpReport::default());
+        insta::assert_snapshot!("mcp_screen_nothing_configured", draw(&app, 80, 12));
+    }
+
+    #[test]
+    fn mcp_keys() {
+        let mut app = sample_app();
+        open_mcp(&mut app);
+        let view = |app: &App| match &app.view {
+            View::Mcp(v) => v.clone(),
+            View::Sessions => panic!("left the MCP screen"),
+        };
+        assert_eq!(view(&app).selected.as_deref(), Some("exa#0"));
+        for _ in 0..20 {
+            app.on_key(KeyEvent::from(KeyCode::Char('j')));
+        }
+        assert_eq!(view(&app).selected.as_deref(), Some("trello#0"));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(view(&app).detail);
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(view(&app).scroll, 1);
+        // R re-checks from anywhere on the MCP screen.
+        app.on_key(KeyEvent::from(KeyCode::Char('R')));
+        assert!(app.mcp_recheck);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!view(&app).detail);
+        // A refresh keeps the selection.
+        let r = app.mcp.clone().unwrap();
+        app.set_mcp(r);
+        assert_eq!(view(&app).selected.as_deref(), Some("trello#0"));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.view, View::Sessions);
+        // q on the MCP screen goes back rather than quitting.
+        open_mcp(&mut app);
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Char('q'))),
+            Action::None
+        ));
+        assert_eq!(app.view, View::Sessions);
     }
 
     #[test]

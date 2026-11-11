@@ -1,0 +1,16 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 80, 12)"
+---
+"┌ harness ─ MCP servers ───────────────────────────────────────────────────────┐"
+"│ No MCP servers are configured in any of your AI tools                        │"
+"│ (user config, or project config in your sessions' folders).                  │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ 0 servers                                                                    │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ details  ↑↓ select  R re-check all  esc back                               │"
+"└──────────────────────────────────────────────────────────────────────────────┘"

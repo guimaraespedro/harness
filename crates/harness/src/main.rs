@@ -1,4 +1,5 @@
 mod client;
+mod mcp_cmd;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -52,6 +53,19 @@ enum Cmd {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+    },
+    /// List the MCP servers configured in your AI tools (for this folder and every
+    /// session's folder), with their health. Waits for checks that are still running.
+    Mcp {
+        /// Re-run every health check instead of showing the latest results.
+        #[arg(short = 'R', long)]
+        refresh: bool,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Also list each server's tools.
+        #[arg(short, long)]
+        tools: bool,
     },
     /// Forward an agent CLI's hook event (JSON on stdin) to the daemon. Run by the hooks
     /// harness installs; always exits 0 and prints nothing.
@@ -160,6 +174,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })
         }
         Some(Cmd::Attach { id }) => attach_and_report(&client, &id),
+        Some(Cmd::Mcp {
+            refresh,
+            json,
+            tools,
+        }) => mcp_cmd::run(&client, refresh, json, tools),
     }
 }
 
@@ -203,6 +222,14 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
 
     fn attach(&self, id: &str) -> anyhow::Result<()> {
         attach(self.client, id).map(|_| ())
+    }
+
+    fn mcp(
+        &self,
+        folders: &[std::path::PathBuf],
+        recheck: bool,
+    ) -> anyhow::Result<harness_core::McpReport> {
+        mcp_cmd::fetch(self.client, folders.to_vec(), recheck)
     }
 }
 

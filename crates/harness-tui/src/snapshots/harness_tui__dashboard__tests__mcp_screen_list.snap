@@ -1,0 +1,20 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 110, 16)"
+---
+"┌ harness ─ MCP servers ─────────────────────────────────────────────────────────────────────────────────────┐"
+"│ NAME     STATUS       TOOLS TYPE  TARGET                                            FROM           LATENCY │"
+"│ exa      ⚠ needs auth       http  https://mcp.exa.ai/mcp                            claude user            │"
+"│ github   ✓ ok            42 http  https://api.githubcopilot.com/mcp/                claude user +1  312 ms │"
+"│ local-db ✗ failing          stdio npx -y @acme/db-mcp --url postgres://localhost/d… claude project   1.8 s │"
+"│ old      – off              stdio old-mcp                                           claude user            │"
+"│ slow     … checking         stdio uvx slow-mcp                                      claude user            │"
+"│ trello   ✓ ok            18 sse   https://trello.example.com/sse                    claude user      95 ms │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"│                                                                                                            │"
+"├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ 6 servers · 2 ok · 1 needs auth · 1 failing · 1 off · checking 1…                                          │"
+"├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ details  ↑↓ select  R re-check all  esc back                                                             │"
+"└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"

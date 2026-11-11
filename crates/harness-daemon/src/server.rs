@@ -9,6 +9,7 @@ use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
     SessionState, HOOK_TOKEN_ENV,
 };
+use harness_mcp::{McpManager, SessionRef};
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -21,6 +22,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, Notify};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// MCP health checks re-run this often (and on startup, and on request).
+const MCP_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 pub struct Daemon {
     paths: Paths,
@@ -32,6 +35,7 @@ pub struct Daemon {
     hooks: Mutex<HashMap<(String, PathBuf), (usize, HookGuard)>>,
     shutting_down: AtomicBool,
     shutdown: Notify,
+    mcp: Arc<McpManager>,
 }
 
 /// Run the daemon until it is asked to shut down. Returns `Ok(())` immediately if another
@@ -60,6 +64,13 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         hooks: Mutex::new(HashMap::new()),
         shutting_down: AtomicBool::new(false),
         shutdown: Notify::new(),
+        mcp: McpManager::new(
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/")),
+            std::env::vars().collect(),
+        ),
     });
     daemon.cleanup_stale_hooks();
     // Files generated for sessions of a previous run; those sessions are gone.
@@ -73,6 +84,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
             loop {
                 tick.tick().await;
                 d.flush_all();
+            }
+        })
+    };
+
+    // MCP health checks: now, then every 10 minutes.
+    let mcp_timer = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(MCP_RECHECK);
+            loop {
+                tick.tick().await;
+                d.mcp_report(Vec::new(), true).await;
             }
         })
     };
@@ -99,6 +122,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
 
     tracing::info!("shutting down");
     flusher.abort();
+    mcp_timer.abort();
     daemon.shutting_down.store(true, Ordering::SeqCst);
     for s in daemon.all_sessions() {
         if s.is_running() {
@@ -326,6 +350,14 @@ impl Daemon {
             }
         };
 
+        if let Request::Mcp { folders, refresh } = req {
+            let report = self.mcp_report(folders, refresh).await;
+            write
+                .write_all(&encode_line(&Response::Mcp { report })?)
+                .await?;
+            return Ok(());
+        }
+
         if let Request::Attach { id, cols, rows } = req {
             return match self.find(&id) {
                 Ok(session) => self.attach(session, rows, cols, reader, write).await,
@@ -413,10 +445,30 @@ impl Daemon {
                 self.shutdown.notify_one();
                 Response::Ok
             }
-            Request::Attach { .. } => Response::Error {
-                message: "attach is handled separately".into(),
+            Request::Attach { .. } | Request::Mcp { .. } => Response::Error {
+                message: "handled separately".into(),
             },
         }
+    }
+
+    /// MCP servers for every session's folder plus `folders`.
+    async fn mcp_report(&self, folders: Vec<PathBuf>, recheck: bool) -> harness_core::McpReport {
+        let adapters = Registry::load(&self.paths.config_file())
+            .unwrap_or_else(|e| {
+                tracing::warn!("reading config failed: {e:#}");
+                Registry::load(Path::new("/nonexistent")).unwrap_or_default()
+            })
+            .all();
+        let sessions = self
+            .all_sessions()
+            .iter()
+            .map(|s| SessionRef {
+                id: s.id.clone(),
+                tool: s.tool.clone(),
+                cwd: s.cwd.clone(),
+            })
+            .collect();
+        self.mcp.report(adapters, folders, sessions, recheck).await
     }
 
     fn hook_event(&self, id: &str, token: &str, payload: &[u8]) -> Response {
