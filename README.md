@@ -8,16 +8,16 @@ are done and which are waiting for you, across all your projects. Closing the wi
 doesn't stop them.
 
 ```
-┌ harness ─ [proj-1] [side-proj] ─────────────────────────────────────────┐
-│ SESSIONS                     │ PREVIEW: fix-login (claude · opus)     │
-│ ! migrate-db    claude  ⚠    │ > Reading src/auth/login.ts…           │
-│ ● fix-login     claude  2m   │ > Editing 3 files                      │
-│ ◐ refactor-api  codex   12m  │ …                                      │
-│ ○ docs-pass     gemini  1h   │                                        │
-├──────────────────────────────┴────────────────────────────────────────┤
+┌ harness ─ [proj-1] [side-proj] ┲━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+│ SESSIONS                     ┃ fix-login (claude · opus)   ✎ TYPING   ┃
+│ ! migrate-db    claude  ⚠    ┃ ╭───────────────────────────────────╮  ┃
+│ ● fix-login     claude  2m   ┃ │ > add a test for the expired-token│  ┃
+│ ◐ refactor-api  codex   12m  ┃ │   case_                           │  ┃
+│ ○ docs-pass     gemini  1h   ┃ ╰───────────────────────────────────╯  ┃
+├──────────────────────────────┺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
 │ MCP  ✓ github (42)  ✓ trello (18)  ⚠ exa (needs auth)  ✗ local-db     │
 ├───────────────────────────────────────────────────────────────────────┤
-│ ⏎ attach  n new  w worktree  m mcp  r rename  x kill  / filter  q quit│
+│ ✎ typing into fix-login · Ctrl-] back to list · Ctrl-] f full screen  │
 └───────────────────────────────────────────────────────────────────────┘
   ! waiting for you   ● running   ◐ done, unread   ○ idle
 ```
@@ -29,7 +29,11 @@ doesn't stop them.
 - **Agents run in the background.** A small background process owns every agent. You can
   close the dashboard, close the terminal window or open a new one, and the agents keep
   working.
-- **Attach and detach.** `Enter` on a session (or `harness attach <name>`) turns the whole
+- **Type into agents right in the dashboard.** `Enter` on a session turns the right pane
+  into that agent: its real screen, colours and cursor, sized to the pane. Every key goes to
+  it while the session list stays in view, so you can watch the others. `Ctrl-]` gives the
+  keys back to the list; `Ctrl-]` `↑`/`↓` jumps straight into the previous / next session.
+- **Full screen when you want it.** `f` (or `harness attach <name>`) turns the whole
   terminal into that agent, exactly as if you'd run it yourself. `Ctrl-]` takes you back.
   When you reattach, your screen and scrollback are where you left them.
 - **Resume after a restart.** If the background process stops (or the machine reboots),
@@ -44,10 +48,11 @@ doesn't stop them.
   sorted to the top.
 - **Real status, not guesswork.** For Claude Code, Codex, Gemini CLI and OpenCode, the
   status comes from each tool's own hooks. For other tools it comes from output activity.
-- **A live preview** of the selected session's screen, without attaching.
+- **A live preview** of the selected session's screen, without attaching. The mouse wheel
+  scrolls back through its history.
 - **Notifications.** When a session finishes or starts waiting for you, you get a macOS
   (or Linux) notification and a terminal bell. Nothing fires for the session you're
-  looking at.
+  typing into or attached to.
 
 ### Works with any agent CLI
 
@@ -112,8 +117,8 @@ harness
 ```
 
 The dashboard opens and starts the background process if it isn't running. Press `n` to
-start a session, `Enter` to attach, `Ctrl-]` to come back, and `q` to close the dashboard
-(the agents keep running).
+start a session, `Enter` to type into it, `Ctrl-]` to come back to the list, and `q` to
+close the dashboard (the agents keep running).
 
 ## Commands
 
@@ -134,7 +139,10 @@ start a session, `Enter` to attach, `Ctrl-]` to come back, and `q` to close the 
 |---|---|
 | `↑`/`↓` or `j`/`k` | Select a session |
 | `←`/`→` or `Tab` | Switch project tab |
-| `Enter` | Attach (or resume a stopped session). `Ctrl-]` detaches |
+| `Enter` or `i` | Type into the session in the right pane (resumes a stopped one) |
+| `Ctrl-]` | While typing: back to the list. Then, right away, `↑`/`↓` types into the previous / next session, `f` goes full screen |
+| `f` | Full screen (attach). `Ctrl-]` comes back |
+| mouse wheel | Scroll the pane through the session's history |
 | `n` | New session: tool, model, first prompt, folder |
 | `w` | New session in a fresh git worktree |
 | `m` | MCP screen (`R` re-checks, `Enter` shows details, `Esc` goes back) |
@@ -152,6 +160,7 @@ Everything lives in `~/.harness/`: the database, socket, logs, saved scrollback,
 ```json
 {
   "notifications": { "bell": true, "os": true },
+  "enter": "pane",
   "tools": {
     "aider": {
       "command": "aider",
@@ -164,13 +173,14 @@ Everything lives in `~/.harness/`: the database, socket, logs, saved scrollback,
 }
 ```
 
+`"enter"`: what `Enter` does in the dashboard: `"pane"` (type into it in the right pane,
+the default) or `"full-screen"` (attach full screen; `i` still opens the pane).
+
 Only `command` is required for a custom tool. Custom tools show `●` while they print
 output and `○` when quiet. They can't report "waiting" or "done".
 
 ## Coming next
 
-- **One screen (M5):** type into an agent right in the dashboard's right pane, so the
-  session list stays visible and you can switch, rename or kill without leaving.
 - **Later, maybe:** define MCP servers once and sync them into every tool; see each MCP tool
   call live; an orchestrator session that can talk to the others; sessions on remote
   machines over SSH.

@@ -432,3 +432,89 @@ increasing precedence. Nothing outside the adapters knows these paths.
   of "the server exited or closed its output before answering" (it depended on whether it
   died before or after harness sent `initialize`). Both now get the friendly message; this
   was the intermittently failing `crashing_server_shows_its_stderr` test.
+
+## M5
+
+### The pane
+
+- **One live stream per typing session.** Focusing the pane is an attach (same request as
+  full screen, sized to the pane), so everything about attach holds: it counts as attached
+  (no notifications for it, `done` becomes seen), a stopped session is resumed, and
+  `Ctrl-]` is detected in every keyboard encoding (same code as full-screen detach). When
+  the list has the keys there's no stream; the preview polls the daemon as before.
+- **The dashboard reads the terminal's bytes itself** instead of using crossterm's event
+  reader, so that while the pane has focus keys reach the agent untouched (kitty / xterm
+  encodings, pastes, Alt keys), and keys typed right behind the one that focuses or
+  unfocuses the pane (e.g. `Ctrl-]` `↓` arriving together) are handled by the right side.
+  For the list it parses legacy, kitty and modifyOtherKeys encodings, so keys still work if
+  they arrive in the agent's encoding just after `Ctrl-]`.
+- **Rendering:** a vt100 emulator in the dashboard, fed by the stream (10,000 lines of
+  scrollback), drawn cell by cell into the pane (colours, bold/dim/italic/underline/
+  inverse, wide characters). The real cursor is placed where the agent's is (hidden if the
+  agent hides it, or while scrolled up). Redraws are capped at ~80/s while the agent prints.
+- **Terminal questions.** Agents ask the terminal things at startup (Claude Code: device
+  attributes, version, kitty keyboard support; Codex: also cursor position and colours).
+  The pane answers what's about the pane itself (cursor position, size) and passes the rest
+  (device attributes, XTVERSION, kitty flags, mode reports, colour queries) to the real
+  terminal; its answer reaches the agent as typed input. Clipboard writes (OSC 52) and the
+  agent's own bell are passed on too; window titles and iTerm2 status sequences are not
+  (the dashboard owns the window). A session started while nobody is attached still gets
+  no answers, as before (agents cope: they time out and use defaults).
+- **Input modes are mirrored** onto the real terminal while you type: kitty keyboard flags,
+  modifyOtherKeys, bracketed paste, application cursor / keypad keys, focus events, mouse
+  mode and cursor shape, updated whenever the agent changes them, and reset to the
+  dashboard's own when you leave the pane (and on every exit path).
+- **Focus events:** if the agent asked for them, it's told it has focus when you start
+  typing into it and that it lost focus when you leave the pane (as if you'd switched
+  windows). The real window's focus changes are forwarded while you type.
+- **Highlight:** heavy cyan border around the pane, `✎ TYPING` in its header, and the
+  footer hint. All three, so it's obvious even without colours.
+
+### Sizes
+
+- **Pane size** = the pane minus a one-column margin and the header row. While typing,
+  every change (window resize) resizes the session at once.
+- **The selected session is sized to the pane** when you select it (or the window
+  changes), so the preview shows it properly — once per change, so two dashboards in
+  different-sized windows don't fight over it. Not if a client is attached to it elsewhere
+  (it would shrink under them), and not when `"enter": "full-screen"` is set.
+- **New sessions from the dashboard** start at pane size (full window size with
+  `"enter": "full-screen"`). `harness new` from the shell still uses the window size.
+- Full-screen attach resizes to the full window as before; afterwards it's sized back to the
+  pane.
+
+### Keys
+
+- **`Ctrl-]` `↑`/`↓` vs plain `↑`/`↓`.** The spec wants both "Ctrl-] returns to the list,
+  where ↑/↓ work as before" and "Ctrl-] then ↑/↓ switches and keeps typing". Resolved with a
+  short window: only the **first** key after `Ctrl-]`, and only within **1.5 s**, does the
+  quick switch. The footer shows the hint during that time.
+- **`f`** = full screen from the list; `Ctrl-]` `f` from typing. Coming back with `Ctrl-]`
+  returns to where you were (typing, or the list).
+- **`i`** always types into the pane; **Enter** follows `"enter"` in `config.json`
+  (`"pane"`, the default, or `"full-screen"`).
+- Key bar: `⏎ type` (`⏎ attach` with `"enter": "full-screen"`, `⏎ resume` for a stopped
+  session) and the new `f full`; at 80 columns `q quit` drops off when the label is longer
+  (it's in `?`).
+
+### Mouse
+
+- **The dashboard turns mouse reporting on** (clicks + wheel, SGR), needed for the wheel.
+  Side effect: selecting text with the mouse needs Option (iTerm2) / Shift (most others).
+- **Wheel over the pane:** while typing, if the agent turned the mouse on (Codex does), the
+  event goes to the agent in its own encoding, translated to pane coordinates; otherwise it
+  scrolls the pane's scrollback (3 lines a notch) and typing jumps back to the bottom. On
+  the list, the wheel over the pane scrolls the preview (the daemon renders the scrolled
+  view). Clicks outside the pane do nothing while typing; clicks do nothing on the list.
+
+### Bells
+
+- The pane's stream is opened "quiet": the daemon doesn't slip in bells for other sessions
+  (the dashboard rings its own for those), so you don't get two. The dashboard never rings
+  for the session you're typing into.
+
+### Tests
+
+- The fake agent learned `keys` (prints the raw bytes it receives), `size`, `kitty N`,
+  `mok N`, `plain`, `mouse`, `colors` and `cpr`, so tests check exact byte forwarding,
+  sizes, keyboard modes, rendering and the cursor-position answer end to end.

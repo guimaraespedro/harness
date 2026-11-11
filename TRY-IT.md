@@ -3,6 +3,65 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M5: one screen
+
+**Before you start (once):** stop the old background process and install the new build.
+This ends any sessions that are still running. (They stay listed; Enter resumes them.)
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+```
+
+1. **Type into an agent without leaving the dashboard.** In a project folder run
+   `harness`, select a session and press **Enter** (or `i`). The right pane becomes the
+   agent itself: its real screen, colours and cursor. You can tell keys now go to the
+   agent because
+   - the pane's border turns into a thick **cyan** line,
+   - its header says **`✎ TYPING`**,
+   - the bottom bar says *"✎ typing into <name> · Ctrl-] back to list · Ctrl-] f full
+     screen"*.
+
+   Type a prompt, use arrow keys, Esc, Ctrl-C, paste: everything goes to the agent, exactly
+   as in a full-screen attach. The session list stays visible on the left, and its dots
+   keep updating while you type.
+
+2. **Back to the list: `Ctrl-]`.** The border goes back to normal and the dashboard keys
+   work again (`r` rename, `x` kill, `n` new, `/` filter, ↑/↓, tabs…). The agent keeps
+   running.
+
+3. **Jump between agents while typing:** press `Ctrl-]` and then, straight away, `↓` or `↑`.
+   You're now typing into the next / previous session. (Wait more than a second after
+   `Ctrl-]` and the arrows just move through the list, as usual.)
+
+4. **Full screen when you want it:** `f` on the list (or `Ctrl-]` then `f` while typing)
+   gives the whole terminal to the agent; `Ctrl-]` comes back. If you zoomed in from
+   typing, you come back typing; from the list, back to the list.
+
+5. **The agent fits the pane.** Resize the iTerm2 window while typing into Claude Code or
+   Codex: it redraws to the new pane size (Claude's input box gets wider/narrower). In
+   full screen it uses the whole window, and it's back to pane size when you return.
+   Sessions you start from the dashboard start at pane size.
+
+6. **Scroll back:** the mouse wheel over the pane scrolls the session's history (the
+   header shows *"↑ N lines up"*); typing jumps back to the bottom. Agents that use the
+   mouse themselves (Codex) get the wheel and clicks instead, so Codex scrolls its own
+   transcript. Because the dashboard now uses the mouse, selecting text with the mouse
+   needs **Option** held down in iTerm2.
+
+7. **No double notifications:** the session you're typing into counts as attached: no
+   notification or bell for it, and when it finishes while you watch it shows `○` (seen),
+   not `◐`. Other sessions still notify.
+
+8. **Prefer the old behaviour?** Put `"enter": "full-screen"` in `~/.harness/config.json`:
+   Enter attaches full screen again, and `i` still types into the pane. (`"enter":
+   "pane"` is the default.)
+
+9. **Acceptance:** with 3 sessions open (e.g. 2 Claude + 1 Codex: `n`, pick the tool,
+   Enter), give each a prompt, answer a permission question, rename one and kill one, all
+   without leaving the dashboard screen. Claude Code and Codex should look and behave as
+   they do on their own: input box, colours, cursor, resizing the window.
+
 ## How to try it — M4: daily driver
 
 **Before you start (once):** stop the old background process and install the new build.
