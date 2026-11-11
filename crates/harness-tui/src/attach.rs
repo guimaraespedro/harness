@@ -88,13 +88,14 @@ fn is_ctrl_bracket(params: &[u8], fin: u8) -> bool {
     }
 }
 
-static WINCH: AtomicBool = AtomicBool::new(false);
+/// Set by the SIGWINCH handler: the window changed size.
+pub(crate) static WINCH: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_winch(_: libc::c_int) {
     WINCH.store(true, Ordering::SeqCst);
 }
 
-fn install_winch_handler() {
+pub(crate) fn install_winch_handler() {
     unsafe {
         libc::signal(
             libc::SIGWINCH,

@@ -48,6 +48,10 @@ pub enum Request {
         rows: u16,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        /// Don't slip a bell into the stream when another session needs you (the
+        /// dashboard's pane rings its own).
+        #[serde(default)]
+        quiet: bool,
     },
     Resize {
         id: String,
@@ -68,9 +72,12 @@ pub enum Request {
     },
     /// The tools sessions can be started with.
     Tools,
-    /// The visible screen of a session (for the dashboard preview).
+    /// The visible screen of a session (for the dashboard preview), or the screen
+    /// `scroll` lines up in its scrollback.
     Screen {
         id: String,
+        #[serde(default)]
+        scroll: usize,
     },
     /// Forwarded by `harness hook-event` from an agent CLI's hook.
     HookEvent {
@@ -143,6 +150,7 @@ mod tests {
             cols: 80,
             rows: 24,
             env: BTreeMap::new(),
+            quiet: false,
         };
         let line = encode_line(&r).unwrap();
         assert_eq!(*line.last().unwrap(), b'\n');

@@ -9,6 +9,14 @@
 //! - `exit [C]` exit with code C (default 0)
 //! - `keyboard` switch on the extended keyboard modes Claude Code uses (kitty protocol
 //!   flags 5, modifyOtherKeys 2, focus reporting)
+//! - `kitty N`  push kitty keyboard flags N; `mok N` set xterm modifyOtherKeys to N;
+//!   `plain` turn all of those off again
+//! - `mouse`    turn on mouse reporting (button events + motion, SGR encoding)
+//! - `keys`     raw mode: print every chunk of input it receives, escaped
+//!   (`key: \x1b[A`), until a lone `.`
+//! - `size`     print the terminal size (`size: COLSxROWS`)
+//! - `colors`   print coloured text and wide characters
+//! - `cpr`      ask the terminal where the cursor is (`ESC [ 6 n`) and print the answer
 //! - `args`     print the command-line arguments it was started with, one per line
 //! - anything else is echoed back as `echo: <text>`
 //!
@@ -313,6 +321,94 @@ for (const init of Object.values(mod)) {{
         .status();
 }
 
+/// Printable ASCII as is, everything else as `\xNN`.
+fn escaped(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x20..=0x7e if b != b'\\' => (b as char).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect()
+}
+
+/// The terminal in raw mode while this lives.
+struct Raw(Option<libc::termios>);
+
+impl Raw {
+    fn enter() -> Self {
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) != 0 {
+                return Raw(None);
+            }
+            let saved = t;
+            libc::cfmakeraw(&mut t);
+            // Keep output post-processing so `\n` still returns the carriage.
+            t.c_oflag |= libc::OPOST;
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+            Raw(Some(saved))
+        }
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+        }
+    }
+}
+
+/// Read what's available on stdin within `ms` milliseconds.
+fn read_some(ms: i32) -> Option<Vec<u8>> {
+    let mut pfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut pfd, 1, ms) } <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+    (n > 0).then(|| buf[..n as usize].to_vec())
+}
+
+fn report_keys(out: &mut std::io::Stdout) {
+    let _raw = Raw::enter();
+    println!("keys> (a lone . ends)");
+    let _ = out.flush();
+    while let Some(chunk) = read_some(-1) {
+        if chunk == b"." {
+            break;
+        }
+        println!("key: {}", escaped(&chunk));
+        let _ = out.flush();
+    }
+    drop(_raw);
+    println!("keys done");
+}
+
+fn cursor_report(out: &mut std::io::Stdout) {
+    let raw = Raw::enter();
+    let _ = write!(out, "\x1b[6n");
+    let _ = out.flush();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"R") {
+        match read_some(3000) {
+            Some(c) => reply.extend(c),
+            None => break,
+        }
+    }
+    drop(raw);
+    if reply.is_empty() {
+        println!("cpr: no answer");
+    } else {
+        println!("cpr: {}", escaped(&reply));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (hooks, resume) = Hooks::load(&args);
@@ -382,6 +478,36 @@ fn main() {
                 print!("\x1b[>5u\x1b[>4;2m\x1b[?1004h");
                 println!("keyboard modes on");
             }
+            (Some("kitty"), n) => {
+                let n = n.unwrap_or("1");
+                print!("\x1b[>{n}u");
+                println!("kitty {n} on");
+            }
+            (Some("mok"), n) => {
+                let n = n.unwrap_or("2");
+                print!("\x1b[>4;{n}m");
+                println!("modifyOtherKeys {n} on");
+            }
+            (Some("plain"), _) => {
+                print!("\x1b[<99u\x1b[>4;0m\x1b[?1004l\x1b[?1002l\x1b[?1006l");
+                println!("keyboard plain");
+            }
+            (Some("mouse"), _) => {
+                print!("\x1b[?1002h\x1b[?1006h");
+                println!("mouse on");
+            }
+            (Some("keys"), _) => report_keys(&mut out),
+            (Some("size"), _) => {
+                let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+                unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) };
+                println!("size: {}x{}", ws.ws_col, ws.ws_row);
+            }
+            (Some("colors"), _) => {
+                println!(
+                    "\x1b[31mred\x1b[0m \x1b[1;32mbold green\x1b[0m 漢字 \x1b[44mblue bg\x1b[0m end"
+                );
+            }
+            (Some("cpr"), _) => cursor_report(&mut out),
             (Some("args"), _) => {
                 for a in &args {
                     println!("arg: {a}");

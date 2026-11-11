@@ -371,7 +371,11 @@ pub enum Dialog {
         /// Branch, if harness made a worktree for it.
         worktree: Option<String>,
     },
-    Help,
+    /// The list of keys.
+    Help {
+        /// `Enter` attaches full screen (`"enter": "full-screen"` in config.json).
+        enter_full_screen: bool,
+    },
 }
 
 /// What a key did to a dialog.
@@ -413,7 +417,7 @@ impl Dialog {
                 }
                 _ => DialogResult::Stay,
             },
-            Dialog::Help => DialogResult::Close,
+            Dialog::Help { .. } => DialogResult::Close,
         }
     }
 
@@ -481,11 +485,26 @@ impl Dialog {
                     l.render(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), buf);
                 }
             }
-            Dialog::Help => {
+            Dialog::Help { enter_full_screen } => {
+                let (enter, other) = if *enter_full_screen {
+                    (
+                        ("⏎  f", "full screen (resumes it if stopped)"),
+                        ("i", "type into it here, in the right pane"),
+                    )
+                } else {
+                    (
+                        ("⏎  i", "type into it here (resumes it if stopped)"),
+                        ("f", "full screen; Ctrl-] comes back"),
+                    )
+                };
                 let keys: &[(&str, &str)] = &[
                     ("↑↓  j k", "select session"),
                     ("←→  tab", "switch project"),
-                    ("⏎", "attach (or resume); Ctrl-] comes back"),
+                    enter,
+                    other,
+                    ("Ctrl-]", "while typing: back to the list, then"),
+                    ("  ↑↓", "type into the previous / next session"),
+                    ("  f", "full screen"),
                     ("n", "new session"),
                     ("w", "new session in its own git worktree"),
                     ("r", "rename session"),

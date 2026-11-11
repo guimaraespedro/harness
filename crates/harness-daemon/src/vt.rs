@@ -17,15 +17,16 @@ pub trait VirtualTerminal: Send {
     fn replay(&self, with_scrollback: bool) -> Vec<u8>;
     /// Plain text of the visible screen (for tests, previews, `ls`).
     fn text(&self) -> String;
-    /// The visible screen with colours, for the dashboard preview.
-    fn snapshot(&self) -> ScreenSnapshot;
+    /// The visible screen with colours, for the dashboard preview; or, with `scroll` > 0,
+    /// the screen that many lines up in the scrollback.
+    fn snapshot(&mut self, scroll: usize) -> ScreenSnapshot;
     /// Current (rows, cols).
     fn size(&self) -> (u16, u16);
 }
 
 pub struct Vt100Terminal {
     parser: vt100::Parser,
-    modes: crate::modes::ModeTracker,
+    modes: harness_core::modes::ModeTracker,
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -86,15 +87,19 @@ impl VirtualTerminal for Vt100Terminal {
         self.parser.screen().contents()
     }
 
-    fn snapshot(&self) -> ScreenSnapshot {
+    fn snapshot(&mut self, scroll: usize) -> ScreenSnapshot {
+        self.parser.screen_mut().set_scrollback(scroll);
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
-        ScreenSnapshot {
+        let snap = ScreenSnapshot {
             rows: rows.get(),
             cols: cols.get(),
             formatted: screen.contents_formatted(),
             cursor: screen.cursor_position(),
-        }
+            scrolled: screen.scrollback(),
+        };
+        self.parser.screen_mut().set_scrollback(0);
+        snap
     }
 
     fn size(&self) -> (u16, u16) {
@@ -150,7 +155,7 @@ mod tests {
     fn snapshot_redraws_screen_with_colours() {
         let mut vt = Vt100Terminal::new(4, 20);
         vt.process(b"plain\r\n\x1b[32mgreen\x1b[0m");
-        let snap = vt.snapshot();
+        let snap = vt.snapshot(0);
         assert_eq!((snap.rows, snap.cols, snap.cursor), (4, 20, (1, 5)));
         let client = feed(4, 20, snap.formatted.as_bytes());
         assert_eq!(client.screen().contents(), vt.text());
@@ -158,6 +163,22 @@ mod tests {
             client.screen().cell(1, 0).unwrap().fgcolor(),
             vt100::Color::Idx(2)
         );
+    }
+
+    #[test]
+    fn snapshot_scrolled_up() {
+        let mut vt = Vt100Terminal::new(3, 20);
+        for i in 1..=10 {
+            vt.process(format!("line {i}\r\n").as_bytes());
+        }
+        let snap = vt.snapshot(4);
+        assert_eq!(snap.scrolled, 4);
+        let client = feed(3, 20, snap.formatted.as_bytes());
+        assert_eq!(client.screen().contents(), "line 5\nline 6\nline 7");
+        // Clamped to what there is; the live screen is untouched.
+        assert_eq!(vt.snapshot(500).scrolled, 8);
+        assert_eq!(vt.snapshot(0).scrolled, 0);
+        assert!(vt.text().starts_with("line 9"));
     }
 
     #[test]

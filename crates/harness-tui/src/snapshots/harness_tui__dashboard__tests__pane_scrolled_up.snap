@@ -1,0 +1,24 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: text
+---
+"┌ harness ─ [hevy !] [side-proj] ───┲━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
+"│ SESSIONS                          ┃ fix-login (claude · opus ·  ↑ 5 lines up  ✎ TYPING ┃"
+"│ ! migrate-db          claude    ⚠ ┃ output line 25                                     ┃"
+"│ ◐ refactor-api        claude  12m ┃ output line 26                                     ┃"
+"│ ● fix-login           claude   2m ┃ output line 27                                     ┃"
+"│ ○ docs-pass           claude   1h ┃ output line 28                                     ┃"
+"│ · old-run             claude  end ┃ output line 29                                     ┃"
+"│                                   ┃ output line 30                                     ┃"
+"│                                   ┃ output line 31                                     ┃"
+"│                                   ┃ output line 32                                     ┃"
+"│                                   ┃ output line 33                                     ┃"
+"│                                   ┃ output line 34                                     ┃"
+"│                                   ┃ output line 35                                     ┃"
+"│                                   ┃ output line 36                                     ┃"
+"├───────────────────────────────────┺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩"
+"│ MCP  ⚠ exa (needs auth)  ✓ github (42)  … slow  ✓ trello (18)                          │"
+"├────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ✎ typing into fix-login · Ctrl-] back to list · Ctrl-] f full screen                   │"
+"└────────────────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me                     ? all keys "

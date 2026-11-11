@@ -286,6 +286,52 @@ impl Terminal {
         String::from_utf8_lossy(&self.raw.lock().unwrap()).into_owned()
     }
 
+    /// How much raw output there is so far (a mark for [`raw_since`](Self::raw_since)).
+    pub fn raw_len(&self) -> usize {
+        self.raw.lock().unwrap().len()
+    }
+
+    /// Raw output written after `mark`.
+    pub fn raw_since(&self, mark: usize) -> String {
+        String::from_utf8_lossy(&self.raw.lock().unwrap()[mark..]).into_owned()
+    }
+
+    /// Look at the terminal's screen (cells, colours, cursor).
+    pub fn with_screen<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> R {
+        f(self.screen.lock().unwrap().screen())
+    }
+
+    /// Resize the terminal window (the client gets SIGWINCH).
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.screen
+            .lock()
+            .unwrap()
+            .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+        if let Some(m) = &self.master {
+            m.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        }
+    }
+
+    pub fn wait_gone(&self, needle: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if !self.visible().contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for {needle:?} to go away. Screen was:\n{}",
+            self.visible()
+        );
+    }
+
     /// Close the terminal window: the pty goes away and the client gets SIGHUP.
     pub fn close_window(mut self) {
         self.stop_reader.store(true, Ordering::SeqCst);

@@ -11,6 +11,7 @@ use harness_tui::attach::AttachEnd;
 use harness_tui::dialog::NewSessionSpec;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -126,7 +127,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             harness_tui::dashboard::run(
                 &DashboardApi { client: &client },
                 &cwd,
-                settings.notifications.bell,
+                harness_tui::dashboard::Options {
+                    bell: settings.notifications.bell,
+                    enter: settings.enter,
+                },
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -264,11 +268,14 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
         }
     }
 
-    fn screen(&self, id: &str) -> anyhow::Result<ScreenSnapshot> {
-        match self
-            .client
-            .request(&Request::Screen { id: id.into() }, false)?
-        {
+    fn screen(&self, id: &str, scroll: usize) -> anyhow::Result<ScreenSnapshot> {
+        match self.client.request(
+            &Request::Screen {
+                id: id.into(),
+                scroll,
+            },
+            false,
+        )? {
             Response::Screen { screen } => Ok(screen),
             Response::Error { message } => anyhow::bail!(message),
             other => anyhow::bail!("unexpected response: {other:?}"),
@@ -277,6 +284,22 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
 
     fn attach(&self, id: &str) -> anyhow::Result<()> {
         attach(self.client, id).map(|_| ())
+    }
+
+    fn open_pane(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<UnixStream> {
+        let (stream, _) = open_attach(self.client, id, cols, rows, true)?;
+        Ok(stream)
+    }
+
+    fn resize(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        expect_ok(self.client.request(
+            &Request::Resize {
+                id: id.into(),
+                cols,
+                rows,
+            },
+            false,
+        )?)
     }
 
     fn mcp(
@@ -295,8 +318,12 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
         }
     }
 
-    fn new_session(&self, spec: &NewSessionSpec) -> anyhow::Result<SessionInfo> {
-        let (cols, rows) = harness_tui::terminal::size();
+    fn new_session(
+        &self,
+        spec: &NewSessionSpec,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<SessionInfo> {
         let req = Request::New {
             tool: spec.tool.clone(),
             args: Vec::new(),
@@ -365,8 +392,15 @@ fn hook_event(client: &Client, session: Option<String>, token: Option<String>) {
     }
 }
 
-fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)> {
-    let (cols, rows) = harness_tui::terminal::size();
+/// Ask the daemon to attach to session `id` at `cols` x `rows` (resuming it if needed).
+/// On success the stream is in raw mode: the agent's output one way, keys the other.
+fn open_attach(
+    client: &Client,
+    id: &str,
+    cols: u16,
+    rows: u16,
+    quiet: bool,
+) -> anyhow::Result<(UnixStream, SessionInfo)> {
     let mut stream = client
         .connect()
         .map_err(|_| anyhow::anyhow!("the harness daemon is not running (no sessions)"))?;
@@ -377,13 +411,19 @@ fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)>
             cols,
             rows,
             env: client_env(),
+            quiet,
         },
     )?;
-    let session = match client::read_response(&mut stream)? {
-        Response::Attached { session } => session,
+    match client::read_response(&mut stream)? {
+        Response::Attached { session } => Ok((stream, session)),
         Response::Error { message } => anyhow::bail!(message),
         other => anyhow::bail!("unexpected response: {other:?}"),
-    };
+    }
+}
+
+fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)> {
+    let (cols, rows) = harness_tui::terminal::size();
+    let (stream, session) = open_attach(client, id, cols, rows, false)?;
     let sid = session.id.clone();
     let end = harness_tui::attach::run(stream, |cols, rows| {
         let _ = client.request(

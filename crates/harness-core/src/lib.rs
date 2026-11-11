@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod config;
 pub mod mcp;
+pub mod modes;
 pub mod paths;
 pub mod protocol;
 pub mod session;

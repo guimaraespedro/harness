@@ -2,7 +2,7 @@
 //! crate reads from the same file).
 //!
 //! ```json
-//! { "notifications": { "bell": true, "os": true } }
+//! { "notifications": { "bell": true, "os": true }, "enter": "pane" }
 //! ```
 
 use serde::Deserialize;
@@ -12,6 +12,21 @@ use std::path::Path;
 pub struct Settings {
     #[serde(default)]
     pub notifications: Notifications,
+    /// What `Enter` on a session in the dashboard does.
+    #[serde(default)]
+    pub enter: EnterOpens,
+}
+
+/// Where `Enter` on a session takes you.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnterOpens {
+    /// Type into it in the dashboard's right pane; the session list stays visible.
+    #[default]
+    Pane,
+    /// Attach full screen (the whole terminal becomes the agent).
+    #[serde(alias = "fullscreen", alias = "full_screen")]
+    FullScreen,
 }
 
 /// What happens when a session starts waiting for you or finishes while you're not
@@ -72,6 +87,13 @@ mod tests {
         std::fs::write(&f, r#"{"tools":{},"notifications":{"os":false}}"#).unwrap();
         let s = Settings::load(&f).unwrap();
         assert!(!s.notifications.os && s.notifications.bell);
+        assert_eq!(s.enter, EnterOpens::Pane);
+        std::fs::write(&f, r#"{"enter":"full-screen"}"#).unwrap();
+        assert_eq!(Settings::load(&f).unwrap().enter, EnterOpens::FullScreen);
+        std::fs::write(&f, r#"{"enter":"fullscreen"}"#).unwrap();
+        assert_eq!(Settings::load(&f).unwrap().enter, EnterOpens::FullScreen);
+        std::fs::write(&f, r#"{"enter":"window"}"#).unwrap();
+        assert!(Settings::load(&f).is_err());
         std::fs::write(&f, r#"{"notifications":{"sound":false}}"#).unwrap();
         assert!(Settings::load(&f).is_err());
         let _ = std::fs::remove_dir_all(&dir);

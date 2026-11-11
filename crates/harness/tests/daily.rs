@@ -76,14 +76,14 @@ fn new_session_dialog_starts_sessions_and_titles_them() {
     assert_eq!(s["tool"], "claude");
     assert_eq!(s["auto_title"], false);
 
-    // Without a prompt: attached right away; the first prompt typed names it (reported by
-    // Claude's UserPromptSubmit hook).
+    // Without a prompt: you type into it right away, in the pane; the first prompt typed
+    // names it (reported by Claude's UserPromptSubmit hook).
     t.type_text("n");
     t.wait_for("New session in");
     t.type_text("\r");
-    wait_until("attached to the new session", || {
+    wait_until("typing into the new session", || {
         let v = t.visible();
-        !v.contains("SESSIONS") && v.contains("fakeagent ready")
+        v.contains("✎ TYPING") && v.contains("fakeagent ready")
     });
     t.type_text("add tests for the auth module\r");
     t.wait_for("echo: add tests for the auth module");
@@ -272,9 +272,9 @@ fn worktree_sessions() {
     t.type_text("\t\t\t\t");
     t.type_text("feature/cart");
     t.type_text("\r");
-    wait_until("attached to the worktree session", || {
+    wait_until("typing into the worktree session", || {
         let v = t.visible();
-        !v.contains("SESSIONS") && v.contains("fakeagent ready")
+        v.contains("✎ TYPING") && v.contains("fakeagent ready")
     });
     t.type_text("\x1d");
     t.wait_for("○ feature/cart");

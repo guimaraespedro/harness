@@ -100,6 +100,11 @@ impl ModeTracker {
         }
     }
 
+    /// The agent asked for focus-in / focus-out reports (`CSI ? 1004 h`).
+    pub fn focus_reporting(&self) -> bool {
+        self.focus_reporting
+    }
+
     /// Escape sequences that put a fresh terminal into the tracked modes.
     pub fn replay(&self) -> String {
         let mut out = String::new();

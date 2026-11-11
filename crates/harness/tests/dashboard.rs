@@ -202,8 +202,8 @@ fn dashboard_shows_who_is_waiting_and_attaches_and_detaches() {
     t.wait_for("PREVIEW: beta");
     t.wait_for("Allow? (y/n)");
 
-    // Enter attaches: the whole terminal is the agent.
-    t.type_text("\r");
+    // `f` attaches full screen: the whole terminal is the agent.
+    t.type_text("f");
     wait_until("attached to beta", || {
         let v = t.visible();
         !v.contains("SESSIONS") && v.contains("Allow? (y/n)")
@@ -216,13 +216,13 @@ fn dashboard_shows_who_is_waiting_and_attaches_and_detaches() {
     t.wait_for("SESSIONS");
     t.wait_for("○ beta");
 
-    // gamma (done, unread) now sorts first; the selection stayed on beta. Go up and attach:
-    // done -> seen.
+    // gamma (done, unread) now sorts first; the selection stayed on beta. Go up and type
+    // into it (Enter): done -> seen.
     t.wait_for("◐ gamma");
     t.type_text("kkk");
     t.wait_for("PREVIEW: gamma");
     t.type_text("\r");
-    wait_until("attached to gamma", || !t.visible().contains("SESSIONS"));
+    t.wait_for("✎ TYPING");
     wait_status(&env, &gamma, "idle");
     t.type_text("\x1d");
     t.wait_for("○ gamma");
@@ -273,6 +273,8 @@ fn sessions_come_back_after_a_daemon_restart() {
     wait_status(&env, &id, "waiting");
     t.type_text("y\r");
     t.wait_for("done");
+    // It finished while we were typing into it: seen.
+    wait_status(&env, &id, "idle");
     t.type_text("\x1d");
     t.wait_for("○ keeper");
     let s = session(&env, &id);

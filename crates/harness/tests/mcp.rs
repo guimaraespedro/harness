@@ -300,7 +300,7 @@ fn mcp_bar_and_screen_in_the_dashboard() {
     t.type_text("R");
     t.wait_for("re-checking MCP servers");
     t.type_text("\x1b");
-    t.wait_for("⏎ attach");
+    t.wait_for("⏎ type");
     t.type_text("q");
     assert!(t.wait_exit().success());
 }

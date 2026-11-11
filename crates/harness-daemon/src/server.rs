@@ -395,6 +395,7 @@ impl Daemon {
             cols,
             rows,
             env,
+            quiet,
         } = req
         {
             let session = self
@@ -408,7 +409,7 @@ impl Daemon {
                     }
                 });
             return match session {
-                Ok(session) => self.attach(session, rows, cols, reader, write).await,
+                Ok(session) => self.attach(session, rows, cols, quiet, reader, write).await,
                 Err(e) => {
                     let resp = Response::Error {
                         message: format!("{e:#}"),
@@ -489,9 +490,9 @@ impl Daemon {
                 }
                 Err(message) => Response::Error { message },
             },
-            Request::Screen { id } => match self.find(&id) {
+            Request::Screen { id, scroll } => match self.find(&id) {
                 Ok(s) => Response::Screen {
-                    screen: s.snapshot(),
+                    screen: s.snapshot(scroll),
                 },
                 Err(message) => Response::Error { message },
             },
@@ -912,6 +913,7 @@ impl Daemon {
         session: Arc<Session>,
         rows: u16,
         cols: u16,
+        quiet: bool,
         mut reader: BufReader<R>,
         mut write: W,
     ) -> anyhow::Result<()>
@@ -956,7 +958,7 @@ impl Daemon {
                     }
                 },
                 bell = bells.recv() => match bell {
-                    Ok(id) if id != session.id => bell_due = true,
+                    Ok(id) if id != session.id && !quiet => bell_due = true,
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {}
                 },

@@ -121,6 +121,9 @@ pub struct ScreenSnapshot {
     pub formatted: String,
     /// Cursor (row, col).
     pub cursor: (u16, u16),
+    /// How many lines up in the scrollback this view is (0 = the live screen).
+    #[serde(default)]
+    pub scrolled: usize,
 }
 
 /// Compact age: `42s`, `5m`, `3h`, `2d`.

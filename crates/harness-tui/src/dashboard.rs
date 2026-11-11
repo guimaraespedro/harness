@@ -1,28 +1,42 @@
-//! The dashboard: project tabs, session list with status, live preview of the selected
-//! session, the MCP bar and screen, attach/detach, and the dialogs to start, rename and
-//! kill sessions.
+//! The dashboard: project tabs, session list with status, the right pane (a live preview
+//! of the selected session, or the session itself to type into), the MCP bar and screen,
+//! full-screen attach, and the dialogs to start, rename and kill sessions.
 //!
 //! Rendering is a pure function of [`App`] (see [`render`]) so it can be snapshot-tested
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
 use crate::dialog::{tilde, Dialog, DialogResult, NewDialog, NewSessionSpec, TextField};
+use crate::keys::{Input, KeyParser, Mouse, PaneChunk, PaneInput};
 use crate::mcp::{self, McpView};
+use crate::pane::{PaneTerm, DASHBOARD_MODES};
 use crate::terminal;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use harness_core::config::EnterOpens;
 use harness_core::{format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use ratatui::Frame;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How often the session list and preview refresh.
 const REFRESH: Duration = Duration::from_millis(100);
+/// Shortest time between two redraws while the pane's agent is printing.
+const FRAME: Duration = Duration::from_millis(12);
+/// After `Ctrl-]` leaves the pane, `↑`/`↓` within this long type into the previous / next
+/// session straight away.
+pub const QUICK_SWITCH: Duration = Duration::from_millis(1500);
+/// Lines the mouse wheel scrolls.
+const WHEEL_LINES: isize = 3;
+/// Colour of the pane's border and labels while you're typing into it.
+const ACCENT: Color = Color::Cyan;
 /// How long a one-line message stays in the key bar.
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// How often MCP status is fetched (the daemon does the checking).
@@ -31,16 +45,27 @@ const MCP_REFRESH: Duration = Duration::from_secs(1);
 /// What the dashboard needs from the daemon.
 pub trait DaemonApi {
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>>;
-    fn screen(&self, id: &str) -> anyhow::Result<ScreenSnapshot>;
+    /// A session's screen, or the view `scroll` lines up in its scrollback.
+    fn screen(&self, id: &str, scroll: usize) -> anyhow::Result<ScreenSnapshot>;
     /// Attach full-screen until the user detaches or the session ends. Called with the
     /// terminal in its normal state (main screen, not raw).
     fn attach(&self, id: &str) -> anyhow::Result<()>;
+    /// Attach for the pane: the session is sized `cols` x `rows` (and resumed if it isn't
+    /// running); the stream carries its output one way and typed bytes the other.
+    fn open_pane(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<UnixStream>;
+    fn resize(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<()>;
     /// MCP servers for every session's folder plus `folders`; `recheck` re-runs all
     /// health checks.
     fn mcp(&self, folders: &[PathBuf], recheck: bool) -> anyhow::Result<McpReport>;
     /// Tools sessions can be started with.
     fn tools(&self) -> anyhow::Result<Vec<String>>;
-    fn new_session(&self, spec: &NewSessionSpec) -> anyhow::Result<SessionInfo>;
+    /// Start a session with a `cols` x `rows` terminal.
+    fn new_session(
+        &self,
+        spec: &NewSessionSpec,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<SessionInfo>;
     fn rename(&self, id: &str, name: &str) -> anyhow::Result<()>;
     /// Kill (if running) and remove from the list.
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()>;
@@ -108,12 +133,32 @@ pub struct App {
     pub filter_editing: bool,
     /// Last seen status per session, to ring the bell when one starts waiting or finishes.
     last_status: Option<HashMap<String, Status>>,
+    /// The session you're typing into in the right pane (it has the keyboard). `None`:
+    /// the list has it.
+    pub pane: Option<PaneTerm>,
+    /// When `Ctrl-]` last left the pane (for `Ctrl-]` `↑`/`↓`/`f`).
+    quick_switch: Option<Instant>,
+    /// What `Enter` does (`config.json` `"enter"`).
+    pub enter_opens: EnterOpens,
+    /// Size of the pane's terminal area (cols, rows), if the window is big enough.
+    pub pane_size: Option<(u16, u16)>,
+    /// Lines the preview is scrolled up (mouse wheel), and for which session.
+    pub preview_scroll: usize,
+    preview_scroll_of: Option<String>,
+    /// The session (and pane size) last sized to the pane for the preview, so it's done
+    /// once per change rather than fought over (e.g. by two dashboards).
+    sized_for: Option<(String, (u16, u16))>,
 }
 
 pub enum Action {
     None,
     Quit,
+    /// Type into the session in the right pane.
+    Focus(String),
+    /// Attach full screen; `Ctrl-]` comes back to the list.
     Attach(String),
+    /// Attach full screen; `Ctrl-]` comes back to typing into it in the pane.
+    Zoom(String),
     /// Open the new-session dialog (`true` = in a worktree); needs the tool list.
     OpenNew(bool),
     Create(NewSessionSpec),
@@ -157,16 +202,67 @@ impl App {
             filter: TextField::default(),
             filter_editing: false,
             last_status: None,
+            pane: None,
+            quick_switch: None,
+            enter_opens: EnterOpens::default(),
+            pane_size: None,
+            preview_scroll: 0,
+            preview_scroll_of: None,
+            sized_for: None,
+        }
+    }
+
+    /// Is the right pane taking your keys?
+    pub fn typing(&self) -> bool {
+        self.pane.is_some()
+    }
+
+    /// The session being typed into.
+    pub fn typing_into(&self) -> Option<&str> {
+        self.pane.as_ref().map(|p| p.id.as_str())
+    }
+
+    /// `Ctrl-]` left the pane: the list has the keys again.
+    pub fn leave_pane(&mut self) {
+        self.pane = None;
+        self.quick_switch = Some(Instant::now());
+    }
+
+    /// The session's stream ended while you were typing into it.
+    pub fn pane_ended(&mut self) {
+        if let Some(p) = self.pane.take() {
+            let name = self
+                .sessions
+                .iter()
+                .find(|s| s.id == p.id)
+                .map(|s| s.name.clone())
+                .unwrap_or(p.id);
+            self.show_message(format!("{name} ended"));
+        }
+    }
+
+    fn quick_switch_active(&self) -> bool {
+        self.quick_switch
+            .is_some_and(|t| t.elapsed() < QUICK_SWITCH)
+    }
+
+    /// What `Enter` on session `id` does.
+    fn open(&self, id: String) -> Action {
+        match self.enter_opens {
+            EnterOpens::Pane => Action::Focus(id),
+            EnterOpens::FullScreen => Action::Attach(id),
         }
     }
 
     /// Did a session start waiting for me, or finish, since the last call? (Never on the
-    /// first call, so opening the dashboard doesn't ring.)
+    /// first call, so opening the dashboard doesn't ring; never for the session being
+    /// typed into.)
     pub fn take_bell(&mut self) -> bool {
+        let typing = self.typing_into();
         let now: HashMap<String, Status> = self
             .sessions
             .iter()
-            .filter(|s| s.is_running())
+            .filter(|s| s.is_running() && Some(s.id.as_str()) != typing)
             .map(|s| (s.id.clone(), s.status))
             .collect();
         let ring = self.last_status.as_ref().is_some_and(|before| {
@@ -216,7 +312,7 @@ impl App {
                     self.sessions.push(s.clone());
                 }
                 if !had_prompt {
-                    return Action::Attach(s.id);
+                    return self.open(s.id);
                 }
                 self.show_message(format!("started {}", s.name));
                 Action::None
@@ -358,6 +454,31 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        // Right after `Ctrl-]` left the pane: ↑/↓ type into the previous / next session,
+        // f zooms the one you were typing into.
+        if self.quick_switch.is_some() && self.dialog.is_none() {
+            let active = self.quick_switch_active();
+            self.quick_switch = None;
+            if active {
+                let delta = match key.code {
+                    KeyCode::Up => Some(-1),
+                    KeyCode::Down => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    self.move_selection(delta);
+                    return match self.selected_visible() {
+                        Some(s) => Action::Focus(s.id.clone()),
+                        None => Action::None,
+                    };
+                }
+                if key.code == KeyCode::Char('f') {
+                    if let Some(s) = self.selected_visible() {
+                        return Action::Zoom(s.id.clone());
+                    }
+                }
+            }
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Action::Quit;
@@ -424,7 +545,9 @@ impl App {
                 Action::None
             }
             KeyCode::Char('?') => {
-                self.dialog = Some(Dialog::Help);
+                self.dialog = Some(Dialog::Help {
+                    enter_full_screen: self.enter_opens == EnterOpens::FullScreen,
+                });
                 Action::None
             }
             KeyCode::Char('n') => Action::OpenNew(false),
@@ -470,12 +593,34 @@ impl App {
                 self.switch_tab(-1);
                 Action::None
             }
-            // Attaching to a session that isn't running resumes it.
+            // Opening a session that isn't running resumes it.
             KeyCode::Enter => match self.selected_visible() {
+                Some(s) => self.open(s.id.clone()),
+                None => Action::None,
+            },
+            KeyCode::Char('i') => match self.selected_visible() {
+                Some(s) => Action::Focus(s.id.clone()),
+                None => Action::None,
+            },
+            KeyCode::Char('f') => match self.selected_visible() {
                 Some(s) => Action::Attach(s.id.clone()),
                 None => Action::None,
             },
             _ => Action::None,
+        }
+    }
+
+    /// A mouse event while the list has the keys: the wheel over the pane scrolls the
+    /// preview through the session's scrollback. `pane`: where the pane's terminal is.
+    pub fn on_mouse(&mut self, m: Mouse, pane: Option<Rect>) {
+        let over = pane.is_some_and(|r| r.contains(Position::new(m.col, m.row)));
+        if !over || self.dialog.is_some() || self.view != View::Sessions {
+            return;
+        }
+        if m.wheel_up() {
+            self.preview_scroll += WHEEL_LINES as usize;
+        } else if m.wheel_down() {
+            self.preview_scroll = self.preview_scroll.saturating_sub(WHEEL_LINES as usize);
         }
     }
 
@@ -585,7 +730,41 @@ impl App {
                 return;
             }
         }
-        self.preview = self.selected.as_ref().and_then(|id| api.screen(id).ok());
+        self.refresh_preview(api);
+    }
+
+    /// Fetch the selected session's screen for the preview (not needed while typing: the
+    /// pane has the live screen), and size the session to the pane.
+    pub fn refresh_preview(&mut self, api: &dyn DaemonApi) {
+        if self.typing() {
+            self.preview = None;
+            return;
+        }
+        let Some(s) = self.selected_session().cloned() else {
+            self.preview = None;
+            return;
+        };
+        if self.preview_scroll_of.as_deref() != Some(s.id.as_str()) {
+            self.preview_scroll = 0;
+            self.preview_scroll_of = Some(s.id.clone());
+        }
+        self.preview = api.screen(&s.id, self.preview_scroll).ok();
+        let Some(p) = &self.preview else { return };
+        self.preview_scroll = p.scrolled;
+        // The agent lives in the pane, so it's sized to it when selected — unless a client
+        // is attached to it somewhere (it would shrink under them), or Enter attaches full
+        // screen anyway.
+        let Some(size) = self.pane_size else { return };
+        let target = Some((s.id.clone(), size));
+        if self.enter_opens == EnterOpens::Pane
+            && s.is_running()
+            && s.attached == 0
+            && (p.cols, p.rows) != size
+            && self.sized_for != target
+        {
+            let _ = api.resize(&s.id, size.0, size.1);
+            self.sized_for = target;
+        }
     }
 }
 
@@ -653,15 +832,92 @@ pub(crate) fn hline(buf: &mut Buffer, y: u16, x0: u16, x1: u16, left: &str, righ
     }
 }
 
+/// Where everything goes on a `area`-sized screen.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    x0: u16,
+    y0: u16,
+    x1: u16,
+    /// Bottom border row.
+    ybot: u16,
+    /// Rows of the separators, MCP bar and key bar.
+    sep1_y: u16,
+    mcp_y: u16,
+    sep2_y: u16,
+    keys_y: u16,
+    legend_y: u16,
+    body_top: u16,
+    inner_w: u16,
+    /// Column of the list | pane divider.
+    div_x: u16,
+    list: Rect,
+    /// The pane, header row included.
+    pane: Rect,
+    /// The pane's terminal: where the agent's screen is drawn.
+    term: Rect,
+}
+
+fn geometry(area: Rect) -> Option<Geometry> {
+    if area.width < 40 || area.height < 10 {
+        return None;
+    }
+    // Outer box leaves the last row for the legend.
+    let (x0, y0) = (area.x, area.y);
+    let x1 = area.x + area.width - 1;
+    let ybot = area.y + area.height - 2;
+    let sep1_y = ybot - 4;
+    let body_top = y0 + 1;
+    let body_h = sep1_y - body_top;
+    let inner_w = area.width - 2;
+    let left_w = (inner_w * 2 / 5).clamp(30.min(inner_w / 2), 44);
+    let div_x = x0 + 1 + left_w;
+    let pane = Rect::new(div_x + 1, body_top, x1 - div_x - 1, body_h);
+    // One column of margin next to the divider, one row for the header.
+    let term = Rect::new(pane.x + 1, pane.y + 1, pane.width - 1, pane.height - 1);
+    Some(Geometry {
+        x0,
+        y0,
+        x1,
+        ybot,
+        sep1_y,
+        mcp_y: ybot - 3,
+        sep2_y: ybot - 2,
+        keys_y: ybot - 1,
+        legend_y: ybot + 1,
+        body_top,
+        inner_w,
+        div_x,
+        list: Rect::new(x0 + 1, body_top, left_w, body_h),
+        pane,
+        term,
+    })
+}
+
+/// Where the pane's terminal is on a screen of `area` (`None`: window too small).
+pub fn pane_area(area: Rect) -> Option<Rect> {
+    geometry(area).map(|g| g.term)
+}
+
+/// The size (cols, rows) sessions get in the pane, on a `cols` x `rows` terminal.
+pub fn pane_size(cols: u16, rows: u16) -> Option<(u16, u16)> {
+    pane_area(Rect::new(0, 0, cols, rows)).map(|r| (r.width, r.height))
+}
+
+/// Where the pane's terminal is on a `cols` x `rows` terminal: (x, y, width, height),
+/// 0-based.
+pub fn pane_bounds(cols: u16, rows: u16) -> Option<(u16, u16, u16, u16)> {
+    pane_area(Rect::new(0, 0, cols, rows)).map(|r| (r.x, r.y, r.width, r.height))
+}
+
 /// Draw the whole dashboard. `now` is the current Unix time (seconds), passed in so
 /// snapshots are deterministic.
 pub fn render(frame: &mut Frame, app: &App, now: u64) {
     let area = frame.area();
     let buf = frame.buffer_mut();
-    if area.width < 40 || area.height < 10 {
+    let Some(g) = geometry(area) else {
         Line::from("harness: window too small").render(area, buf);
         return;
-    }
+    };
     if let View::Mcp(view) = &app.view {
         let data = mcp::ScreenData {
             report: app.mcp.as_ref(),
@@ -675,21 +931,21 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     }
     let dim = Style::new().fg(Color::DarkGray);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-
-    // Outer box leaves the last row for the legend.
-    let (x0, y0) = (area.x, area.y);
-    let x1 = area.x + area.width - 1;
-    let ybot = area.y + area.height - 2; // bottom border
-    let legend_y = ybot + 1;
-    let keys_y = ybot - 1;
-    let sep2_y = ybot - 2;
-    let mcp_y = ybot - 3;
-    let sep1_y = ybot - 4;
-    let body_top = y0 + 1;
-    let body_h = sep1_y - body_top;
-    let inner_w = area.width - 2;
-    let left_w = (inner_w * 2 / 5).clamp(30.min(inner_w / 2), 44);
-    let div_x = x0 + 1 + left_w;
+    let Geometry {
+        x0,
+        y0,
+        x1,
+        ybot,
+        sep1_y,
+        mcp_y,
+        sep2_y,
+        keys_y,
+        legend_y,
+        body_top,
+        inner_w,
+        div_x,
+        ..
+    } = g;
 
     // Borders.
     hline(buf, y0, x0, x1, "┌", "┐");
@@ -707,6 +963,23 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         buf[(div_x, y)].set_symbol("│");
     }
     buf[(div_x, y0)].set_symbol("┬");
+    if app.typing() {
+        // Heavy, coloured lines around the pane: keys go to the agent.
+        let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        for x in div_x..=x1 {
+            let (top, bottom) = match x {
+                x if x == div_x => ("┲", "┺"),
+                x if x == x1 => ("┓", "┩"),
+                _ => ("━", "━"),
+            };
+            buf[(x, y0)].set_symbol(top).set_style(accent);
+            buf[(x, sep1_y)].set_symbol(bottom).set_style(accent);
+        }
+        for y in body_top..sep1_y {
+            buf[(div_x, y)].set_symbol("┃").set_style(accent);
+            buf[(x1, y)].set_symbol("┃").set_style(accent);
+        }
+    }
 
     // Title + project tabs.
     let projects = app.projects();
@@ -730,15 +1003,19 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         title.push(Span::styled(label, style));
         title.push(Span::raw(" "));
     }
-    Line::from(title).render(Rect::new(x0 + 1, y0, inner_w.saturating_sub(1), 1), buf);
+    // The tabs stop at the pane while typing (its top border is highlighted).
+    let title_w = if app.typing() {
+        div_x - x0 - 1
+    } else {
+        inner_w.saturating_sub(1)
+    };
+    Line::from(title).render(Rect::new(x0 + 1, y0, title_w, 1), buf);
 
     // Session list.
-    let list = Rect::new(x0 + 1, body_top, left_w, body_h);
-    render_sessions(buf, list, app, now, bold, dim);
+    render_sessions(buf, g.list, app, now, bold, dim);
 
-    // Preview.
-    let preview = Rect::new(div_x + 1, body_top, x1 - div_x - 1, body_h);
-    render_preview(buf, preview, app, bold, dim);
+    // The pane: preview, or the session being typed into.
+    let cursor = render_pane(buf, &g, app, bold, dim);
 
     // MCP bar: servers the selected session's tool loads in its folder.
     let mut bar = vec![Span::styled(" MCP  ", bold)];
@@ -752,6 +1029,33 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     Line::from(bar).render(Rect::new(x0 + 1, mcp_y, inner_w, 1), buf);
     let keys_area = Rect::new(x0 + 1, keys_y, inner_w, 1);
     match app.current_message() {
+        _ if app.typing() => {
+            let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+            let name = app
+                .selected_session()
+                .map(|s| s.name.as_str())
+                .unwrap_or("");
+            Line::from(vec![
+                Span::styled(" ✎ typing into ", accent),
+                Span::styled(name.to_string(), accent),
+                Span::raw(" · "),
+                Span::styled("Ctrl-]", bold),
+                Span::raw(" back to list · "),
+                Span::styled("Ctrl-] f", bold),
+                Span::raw(" full screen"),
+            ])
+            .render(keys_area, buf);
+        }
+        _ if app.quick_switch_active() && app.dialog.is_none() => {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("↑/↓", bold),
+                Span::raw(" type into previous / next · "),
+                Span::styled("f", bold),
+                Span::raw(" full screen · other keys: list"),
+            ])
+            .render(keys_area, buf);
+        }
         _ if app.filter_editing => {
             let label = " / filter: ";
             let hint = "  ⏎ done  esc clear ";
@@ -775,12 +1079,14 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
             // As many as fit, most important first.
             let enter = match app.selected_session() {
                 Some(s) if !s.is_running() => "resume",
-                _ => "attach",
+                _ if app.enter_opens == EnterOpens::FullScreen => "attach",
+                _ => "type",
             };
             let mut spans = Vec::new();
             let mut used = 0usize;
             for (k, what) in [
                 ("⏎", enter),
+                ("f", "full"),
                 ("n", "new"),
                 ("w", "worktree"),
                 ("r", "rename"),
@@ -834,6 +1140,9 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| tilde(&project, &app.home));
         d.render(buf, area, &name);
+    }
+    if let Some(c) = cursor {
+        frame.set_cursor_position(c);
     }
 }
 
@@ -928,28 +1237,83 @@ fn render_wrapped(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
     }
 }
 
-fn render_preview(buf: &mut Buffer, area: Rect, app: &App, bold: Style, dim: Style) {
+/// The right pane: header, then the session's screen — the live terminal you're typing
+/// into, or a preview. Returns where the terminal cursor goes (only while typing).
+fn render_pane(
+    buf: &mut Buffer,
+    g: &Geometry,
+    app: &App,
+    bold: Style,
+    dim: Style,
+) -> Option<Position> {
+    let area = g.pane;
     if area.height == 0 || area.width < 2 {
-        return;
+        return None;
     }
-    let Some(s) = app.selected_session() else {
-        return;
-    };
+    let s = app.selected_session()?;
     let mut what = vec![s.tool.clone()];
     what.extend(s.model.clone());
     if let Some(w) = &s.worktree {
         what.push(format!("⎇ {}", w.branch));
     }
     what.push(s.status_label());
-    Line::from(vec![
-        Span::styled(" PREVIEW: ", bold),
-        Span::styled(s.name.clone(), bold),
-        Span::styled(format!(" ({})", what.join(" · ")), dim),
-    ])
-    .render(Rect::new(area.x, area.y, area.width, 1), buf);
-    let Some(snap) = &app.preview else { return };
-    let body = Rect::new(area.x + 1, area.y + 1, area.width - 1, area.height - 1);
-    draw_screen(buf, body, snap);
+    let header = Rect::new(area.x, area.y, area.width, 1);
+    let scrolled = match (&app.pane, &app.preview) {
+        (Some(p), _) => p.scroll(),
+        (None, Some(snap)) => snap.scrolled,
+        _ => 0,
+    };
+    // Right side: what the keys do / where in the scrollback we are.
+    let mut right: Vec<Span> = Vec::new();
+    if scrolled > 0 {
+        right.push(Span::styled(
+            format!(" ↑ {scrolled} lines up "),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    if app.typing() {
+        right.push(Span::styled(
+            " ✎ TYPING ",
+            Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let right_w: u16 = right.iter().map(|s| s.width() as u16).sum();
+    let right_w = right_w.min(header.width);
+    let left = if app.typing() {
+        vec![
+            Span::styled(format!(" {}", s.name), bold),
+            Span::styled(format!(" ({})", what.join(" · ")), dim),
+        ]
+    } else {
+        vec![
+            Span::styled(" PREVIEW: ", bold),
+            Span::styled(s.name.clone(), bold),
+            Span::styled(format!(" ({})", what.join(" · ")), dim),
+        ]
+    };
+    Line::from(left).render(
+        Rect::new(header.x, header.y, header.width - right_w, 1),
+        buf,
+    );
+    Line::from(right).render(
+        Rect::new(header.x + header.width - right_w, header.y, right_w, 1),
+        buf,
+    );
+
+    let term = g.term;
+    if let Some(p) = &app.pane {
+        draw_vt(buf, term, p.screen());
+        let (row, col) = p.cursor()?;
+        return (row < term.height && col < term.width)
+            .then(|| Position::new(term.x + col, term.y + row));
+    }
+    if let Some(snap) = &app.preview {
+        draw_screen(buf, term, snap);
+    }
+    None
 }
 
 fn vt_color(c: vt100::Color) -> Color {
@@ -960,8 +1324,7 @@ fn vt_color(c: vt100::Color) -> Color {
     }
 }
 
-/// Draw the bottom of a session's screen (the part with the latest output and the cursor)
-/// into `area`, clipped on the right.
+/// Draw a session's screen from a snapshot (see [`draw_vt`]).
 pub fn draw_screen(buf: &mut Buffer, area: Rect, snap: &ScreenSnapshot) {
     let (rows, cols) = (snap.rows.max(1), snap.cols.max(1));
     let mut parser = vt100::Parser::new(
@@ -970,16 +1333,28 @@ pub fn draw_screen(buf: &mut Buffer, area: Rect, snap: &ScreenSnapshot) {
         0,
     );
     parser.process(snap.formatted.as_bytes());
-    let screen = parser.screen();
-    let last_text = screen
-        .rows(0, cols)
-        .enumerate()
-        .filter(|(_, r)| !r.trim().is_empty())
-        .map(|(i, _)| i as u16)
-        .last()
-        .unwrap_or(0);
-    let end = last_text.max(snap.cursor.0.min(rows - 1)) + 1;
-    let start = end.saturating_sub(area.height);
+    draw_vt(buf, area, parser.screen());
+}
+
+/// Draw a terminal screen into `area`, cell for cell: colours, attributes, wide
+/// characters. A screen taller than `area` (sized for a bigger window) shows its bottom
+/// part (the latest output and the cursor); a wider one is clipped on the right.
+pub fn draw_vt(buf: &mut Buffer, area: Rect, screen: &vt100::Screen) {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let (start, end) = if rows <= area.height {
+        (0, rows)
+    } else {
+        let last_text = screen
+            .rows(0, cols)
+            .enumerate()
+            .filter(|(_, r)| !r.trim().is_empty())
+            .map(|(i, _)| i as u16)
+            .last()
+            .unwrap_or(0);
+        let end = last_text.max(screen.cursor_position().0.min(rows - 1)) + 1;
+        (end.saturating_sub(area.height), end)
+    };
     for (dy, r) in (start..end).enumerate() {
         let y = area.y + dy as u16;
         let mut x = 0u16;
@@ -1012,6 +1387,10 @@ pub fn draw_screen(buf: &mut Buffer, area: Rect, snap: &ScreenSnapshot) {
             let text = cell.contents();
             let sym = if text.is_empty() { " " } else { text };
             buf[(area.x + x, y)].set_symbol(sym).set_style(style);
+            if width == 2 {
+                // Hidden under the wide character.
+                buf[(area.x + x + 1, y)].reset();
+            }
             x += width;
         }
     }
@@ -1030,14 +1409,16 @@ fn enter_tui() -> anyhow::Result<()> {
     crossterm::terminal::enable_raw_mode()
         .map_err(|e| anyhow::anyhow!("the dashboard needs an interactive terminal ({e})"))?;
     let mut out = std::io::stdout();
-    // Alternate screen, cleared, cursor hidden.
+    // Alternate screen, cleared, cursor hidden, the dashboard's input modes (mouse on).
     out.write_all(b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?25l")?;
+    out.write_all(DASHBOARD_MODES.as_bytes())?;
     out.flush()?;
     Ok(())
 }
 
 fn leave_tui() {
     let mut out = std::io::stdout();
+    let _ = out.write_all(terminal::RESET_MODES.as_bytes());
     let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
     let _ = out.flush();
     let _ = crossterm::terminal::disable_raw_mode();
@@ -1086,103 +1467,494 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn ring_bell() {
+fn write_out(bytes: &[u8]) {
     let mut out = std::io::stdout();
-    let _ = out.write_all(b"\x07");
+    let _ = out.write_all(bytes);
     let _ = out.flush();
 }
 
-/// Run the dashboard until the user quits. Agents keep running afterwards. `bell`: ring
-/// the terminal bell when a session starts waiting for you or finishes.
-pub fn run(api: &dyn DaemonApi, start_dir: &Path, bell: bool) -> anyhow::Result<()> {
-    let mut app = App::new(start_dir);
-    let mut screen = Screen::enter()?;
-    let mut last_refresh: Option<Instant> = None;
-    loop {
-        if last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
-            app.refresh(api);
-            if app.take_bell() && bell {
-                ring_bell();
-            }
-            last_refresh = Some(Instant::now());
-        }
-        screen.term.draw(|f| render(f, &app, now_secs()))?;
-
-        let wait = REFRESH.saturating_sub(last_refresh.map(|t| t.elapsed()).unwrap_or_default());
-        if !event::poll(wait)? {
-            continue;
-        }
-        // Handle everything queued before drawing again.
-        loop {
-            let mut action = match event::read()? {
-                Event::Key(k) => app.on_key(k),
-                _ => Action::None,
-            };
-            // Some actions lead to another (creating a session attaches to it).
-            let action = loop {
-                action = match action {
-                    Action::OpenNew(worktree) => match api.tools() {
-                        Ok(tools) => {
-                            app.open_new_dialog(worktree, tools);
-                            Action::None
-                        }
-                        Err(e) => {
-                            app.show_message(format!("{e:#}"));
-                            Action::None
-                        }
-                    },
-                    Action::Create(spec) => {
-                        // Show "starting…" while the daemon works (a worktree takes a moment).
-                        screen.term.draw(|f| render(f, &app, now_secs()))?;
-                        let had_prompt = spec.prompt.is_some();
-                        let res = api.new_session(&spec);
-                        last_refresh = None;
-                        app.created(res, had_prompt)
-                    }
-                    Action::Rename(id, name) => {
-                        if let Err(e) = api.rename(&id, &name) {
-                            app.show_message(format!("{e:#}"));
-                        }
-                        last_refresh = None;
-                        Action::None
-                    }
-                    Action::Kill {
-                        id,
-                        delete_worktree,
-                    } => {
-                        if let Err(e) = api.kill(&id, delete_worktree) {
-                            app.show_message(format!("{e:#}"));
-                        }
-                        last_refresh = None;
-                        Action::None
-                    }
-                    other => break other,
+/// Write all of `bytes` to a non-blocking socket.
+fn write_all_nb(stream: &mut UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
                 };
+                unsafe { libc::poll(&mut pfd, 1, 100) };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The live connection behind the pane while you type into a session.
+struct Link {
+    stream: UnixStream,
+    /// Size the session was given (cols, rows).
+    size: (u16, u16),
+    /// The agent's input modes currently applied to the real terminal.
+    modes: String,
+    /// Nothing received yet: the first output is the screen replay, after which the agent
+    /// is told it has focus (if it asked for focus events).
+    fresh: bool,
+}
+
+/// Dashboard settings from `config.json`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Ring the terminal bell when a session starts waiting for you or finishes.
+    pub bell: bool,
+    pub enter: EnterOpens,
+}
+
+struct Ui<'a> {
+    api: &'a dyn DaemonApi,
+    opts: Options,
+    app: App,
+    screen: Screen,
+    keys: KeyParser,
+    pane_in: PaneInput,
+    link: Option<Link>,
+    dirty: bool,
+    last_refresh: Option<Instant>,
+}
+
+/// Run the dashboard until the user quits. Agents keep running afterwards.
+pub fn run(api: &dyn DaemonApi, start_dir: &Path, opts: Options) -> anyhow::Result<()> {
+    let mut app = App::new(start_dir);
+    app.enter_opens = opts.enter;
+    let screen = Screen::enter()?;
+    crate::attach::install_winch_handler();
+    let mut ui = Ui {
+        api,
+        opts,
+        app,
+        screen,
+        keys: KeyParser::default(),
+        pane_in: PaneInput::default(),
+        link: None,
+        dirty: true,
+        last_refresh: None,
+    };
+    let res = ui.run();
+    ui.close_pane();
+    res
+}
+
+impl Ui<'_> {
+    fn term_size(&self) -> (u16, u16) {
+        terminal::size()
+    }
+
+    fn pane_rect(&self) -> Option<Rect> {
+        let (cols, rows) = self.term_size();
+        pane_area(Rect::new(0, 0, cols, rows))
+    }
+
+    fn run(&mut self) -> anyhow::Result<()> {
+        let mut last_draw: Option<Instant> = None;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
+                let (cols, rows) = self.term_size();
+                self.app.pane_size = pane_size(cols, rows);
+                self.app.refresh(self.api);
+                if self.app.take_bell() && self.opts.bell {
+                    write_out(b"\x07");
+                }
+                self.last_refresh = Some(Instant::now());
+                self.dirty = true;
+            }
+            if crate::attach::WINCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.dirty = true;
+            }
+            if self.dirty && last_draw.is_none_or(|t| t.elapsed() >= FRAME) {
+                self.draw()?;
+                last_draw = Some(Instant::now());
+            }
+
+            let until_refresh =
+                REFRESH.saturating_sub(self.last_refresh.map(|t| t.elapsed()).unwrap_or_default());
+            let wait = if self.dirty {
+                until_refresh
+                    .min(FRAME.saturating_sub(last_draw.map(|t| t.elapsed()).unwrap_or_default()))
+            } else {
+                until_refresh
             };
-            match action {
-                Action::Quit => return Ok(()),
-                Action::Attach(id) => {
-                    let res = screen.suspended(|| api.attach(&id))?;
-                    if let Err(e) = res {
-                        app.show_message(format!("{e:#}"));
+            let mut fds = vec![libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            if let Some(l) = &self.link {
+                fds.push(libc::pollfd {
+                    fd: l.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let rc = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as libc::nfds_t,
+                    wait.as_millis().max(1) as libc::c_int,
+                )
+            };
+            if rc < 0 {
+                continue; // EINTR (e.g. a window resize)
+            }
+            if rc == 0 {
+                // A sequence that never completed isn't coming.
+                self.keys.clear();
+                continue;
+            }
+            if fds.len() > 1 && fds[1].revents != 0 {
+                self.read_pane();
+            }
+            let stdin = fds[0].revents;
+            if stdin & libc::POLLIN != 0 {
+                let n =
+                    unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                if n == 0 {
+                    return Ok(()); // the terminal went away; agents keep running
+                }
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
                     }
-                    // Bells for what happened meanwhile rang in the attached session.
-                    app.reset_bell();
-                    last_refresh = None;
+                    return Ok(());
+                }
+                let data = buf[..n as usize].to_vec();
+                if self.on_input(&data)? {
+                    return Ok(());
+                }
+                self.dirty = true;
+                // `m` / `R` ask for MCP status right away; the selection may have changed.
+                self.app.refresh_mcp(self.api);
+                self.app.refresh_preview(self.api);
+            } else if stdin & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn draw(&mut self) -> anyhow::Result<()> {
+        let app = &self.app;
+        self.screen.term.draw(|f| render(f, app, now_secs()))?;
+        self.dirty = false;
+        // The pane may have changed size (window resized): the agent follows it.
+        let (cols, rows) = self.term_size();
+        self.app.pane_size = pane_size(cols, rows);
+        if let (Some(link), Some(pane), Some(size)) =
+            (&mut self.link, &mut self.app.pane, self.app.pane_size)
+        {
+            if link.size != size {
+                link.size = size;
+                pane.resize(size.1, size.0);
+                let _ = self.api.resize(&pane.id, size.0, size.1);
+                self.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes from the terminal. Returns true to quit.
+    fn on_input(&mut self, data: &[u8]) -> anyhow::Result<bool> {
+        let mut pending = data.to_vec();
+        loop {
+            if self.link.is_some() {
+                for chunk in self.pane_in.feed(&pending) {
+                    match chunk {
+                        PaneChunk::Bytes(b) => {
+                            if let Some(p) = &mut self.app.pane {
+                                p.scroll_to_bottom(); // typing jumps back to the bottom
+                            }
+                            self.send_to_agent(&b);
+                        }
+                        PaneChunk::Mouse(m) => self.pane_mouse(m),
+                        PaneChunk::Detach(rest) => {
+                            self.close_pane();
+                            self.app.leave_pane();
+                            self.keys.push(&rest);
+                        }
+                    }
+                }
+                pending.clear();
+                if self.link.is_some() {
+                    return Ok(false);
+                }
+            } else {
+                self.keys.push(&pending);
+                pending.clear();
+            }
+            // The list has the keys.
+            while let Some(ev) = self.keys.next_event() {
+                let action = match ev {
+                    Input::Key(k) => self.app.on_key(k),
+                    Input::Mouse(m) => {
+                        let pane = self.pane_rect();
+                        self.app.on_mouse(m, pane);
+                        Action::None
+                    }
+                };
+                if self.perform(action)? {
+                    return Ok(true);
+                }
+                if self.link.is_some() {
+                    // Typed ahead after the key that focused the pane: for the agent.
+                    pending = self.keys.take_raw();
                     break;
                 }
-                _ => {}
             }
-            if !event::poll(Duration::ZERO)? {
-                break;
+            if pending.is_empty() {
+                return Ok(false);
             }
         }
-        // `m` / `R` ask for MCP status right away (otherwise it's fetched once a second).
-        app.refresh_mcp(api);
-        // Selection may have changed: refresh the preview right away.
-        if last_refresh.is_some() {
-            app.preview = app.selected.as_ref().and_then(|id| api.screen(id).ok());
+    }
+
+    /// Carry out an action (and those it leads to). Returns true to quit.
+    fn perform(&mut self, mut action: Action) -> anyhow::Result<bool> {
+        loop {
+            action = match action {
+                Action::None => return Ok(false),
+                Action::Quit => return Ok(true),
+                Action::OpenNew(worktree) => match self.api.tools() {
+                    Ok(tools) => {
+                        self.app.open_new_dialog(worktree, tools);
+                        Action::None
+                    }
+                    Err(e) => {
+                        self.app.show_message(format!("{e:#}"));
+                        Action::None
+                    }
+                },
+                Action::Create(spec) => {
+                    // Show "starting…" while the daemon works (a worktree takes a moment).
+                    self.draw()?;
+                    let had_prompt = spec.prompt.is_some();
+                    // Started at the size it'll be shown at.
+                    let (cols, rows) = match (self.opts.enter, self.app.pane_size) {
+                        (EnterOpens::Pane, Some(size)) => size,
+                        _ => self.term_size(),
+                    };
+                    let res = self.api.new_session(&spec, cols, rows);
+                    self.last_refresh = None;
+                    self.app.created(res, had_prompt)
+                }
+                Action::Rename(id, name) => {
+                    if let Err(e) = self.api.rename(&id, &name) {
+                        self.app.show_message(format!("{e:#}"));
+                    }
+                    self.last_refresh = None;
+                    Action::None
+                }
+                Action::Kill {
+                    id,
+                    delete_worktree,
+                } => {
+                    if let Err(e) = self.api.kill(&id, delete_worktree) {
+                        self.app.show_message(format!("{e:#}"));
+                    }
+                    self.last_refresh = None;
+                    Action::None
+                }
+                Action::Focus(id) => {
+                    self.open_pane(&id);
+                    Action::None
+                }
+                Action::Attach(id) => {
+                    self.full_screen(&id, false)?;
+                    Action::None
+                }
+                Action::Zoom(id) => {
+                    self.full_screen(&id, true)?;
+                    Action::None
+                }
+            };
         }
+    }
+
+    /// Start typing into session `id` in the pane.
+    fn open_pane(&mut self, id: &str) {
+        self.close_pane();
+        let Some((cols, rows)) = self.app.pane_size else {
+            self.app
+                .show_message("the window is too small to type into the pane");
+            return;
+        };
+        let stream = self
+            .api
+            .open_pane(id, cols, rows)
+            .and_then(|s| s.set_nonblocking(true).map(|_| s).map_err(Into::into));
+        match stream {
+            Ok(stream) => {
+                self.app.selected = Some(id.to_string());
+                self.app.preview = None;
+                self.app.quick_switch = None;
+                self.app.pane = Some(PaneTerm::new(id, rows, cols));
+                self.pane_in = PaneInput::default();
+                self.link = Some(Link {
+                    stream,
+                    size: (cols, rows),
+                    modes: String::new(),
+                    fresh: true,
+                });
+                self.last_refresh = None;
+            }
+            Err(e) => self.app.show_message(format!("{e:#}")),
+        }
+        self.dirty = true;
+    }
+
+    /// Stop typing into the pane (detach its stream) and give the terminal back the
+    /// dashboard's own input modes.
+    fn close_pane(&mut self) {
+        let Some(mut link) = self.link.take() else {
+            return;
+        };
+        if self.app.pane.as_ref().is_some_and(|p| p.focus_reporting()) {
+            let _ = write_all_nb(&mut link.stream, b"\x1b[O"); // focus out
+        }
+        let _ = link.stream.shutdown(std::net::Shutdown::Both);
+        write_out(DASHBOARD_MODES.as_bytes());
+        self.dirty = true;
+    }
+
+    fn send_to_agent(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(link) = &mut self.link {
+            if write_all_nb(&mut link.stream, bytes).is_err() {
+                self.close_pane();
+                self.app.pane_ended();
+            }
+        }
+    }
+
+    /// The agent printed something (or its stream ended).
+    fn read_pane(&mut self) {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut budget: usize = 1024 * 1024; // then draw, and come back for the rest
+        let mut ended = false;
+        while budget > 0 {
+            let Some(link) = &mut self.link else { return };
+            match link.stream.read(&mut buf) {
+                Ok(0) => {
+                    ended = true;
+                    break;
+                }
+                Ok(n) => {
+                    budget = budget.saturating_sub(n);
+                    let Some(pane) = &mut self.app.pane else {
+                        return;
+                    };
+                    let fx = pane.process(&buf[..n]);
+                    if !fx.to_agent.is_empty()
+                        && write_all_nb(&mut link.stream, &fx.to_agent).is_err()
+                    {
+                        ended = true;
+                        break;
+                    }
+                    if !fx.to_terminal.is_empty() {
+                        write_out(&fx.to_terminal);
+                    }
+                    if fx.bell {
+                        write_out(b"\x07");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        self.dirty = true;
+        if ended {
+            if let Some(link) = self.link.take() {
+                let _ = link.stream.shutdown(std::net::Shutdown::Both);
+            }
+            write_out(DASHBOARD_MODES.as_bytes());
+            self.app.pane_ended();
+            self.last_refresh = None;
+            return;
+        }
+        self.sync_modes();
+    }
+
+    /// Mirror the agent's input modes onto the real terminal when they change; on the
+    /// first output, tell the agent it has focus if it asked for focus events.
+    fn sync_modes(&mut self) {
+        let (Some(link), Some(pane)) = (&mut self.link, &self.app.pane) else {
+            return;
+        };
+        let want = pane.terminal_modes();
+        if want != link.modes {
+            let mut out = DASHBOARD_MODES.to_string();
+            out.push_str(&want);
+            write_out(out.as_bytes());
+            link.modes = want;
+        }
+        if std::mem::take(&mut link.fresh) && pane.focus_reporting() {
+            let _ = write_all_nb(&mut link.stream, b"\x1b[I"); // focus in
+        }
+    }
+
+    /// A mouse event while typing: inside the pane it goes to the agent if it asked for the
+    /// mouse; otherwise the wheel scrolls the pane's scrollback.
+    fn pane_mouse(&mut self, m: Mouse) {
+        let Some(area) = self.pane_rect() else { return };
+        if !area.contains(Position::new(m.col, m.row)) {
+            return;
+        }
+        let (col, row) = (m.col - area.x, m.row - area.y);
+        let Some(pane) = &mut self.app.pane else {
+            return;
+        };
+        if pane.wants_mouse() {
+            if let Some(bytes) = pane.encode_mouse(&m, col, row) {
+                self.send_to_agent(&bytes);
+            }
+        } else if m.wheel_up() {
+            pane.scroll_by(WHEEL_LINES);
+        } else if m.wheel_down() {
+            pane.scroll_by(-WHEEL_LINES);
+        }
+        self.dirty = true;
+    }
+
+    /// Attach full screen; afterwards come back to the list, or (`back_to_pane`) to typing
+    /// into it in the pane.
+    fn full_screen(&mut self, id: &str, back_to_pane: bool) -> anyhow::Result<()> {
+        self.close_pane();
+        self.app.quick_switch = None;
+        let api = self.api;
+        let res = self.screen.suspended(|| api.attach(id))?;
+        self.keys.clear();
+        self.app.sized_for = None; // it's full size now: back to the pane's size
+                                   // Bells for what happened meanwhile rang in the attached session.
+        self.app.reset_bell();
+        self.last_refresh = None;
+        self.dirty = true;
+        match res {
+            Err(e) => self.app.show_message(format!("{e:#}")),
+            Ok(()) if back_to_pane => {
+                let (cols, rows) = self.term_size();
+                self.app.pane_size = pane_size(cols, rows);
+                self.open_pane(id);
+            }
+            Ok(()) => {}
+        }
+        Ok(())
     }
 }
 
@@ -1228,6 +2000,7 @@ mod tests {
             cols,
             formatted: p.screen().contents_formatted(),
             cursor: p.screen().cursor_position(),
+            scrolled: 0,
         }
     }
 
@@ -1433,16 +2206,26 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Down));
         app.on_key(KeyEvent::from(KeyCode::Char('j')));
         assert_eq!(app.selected.as_deref(), Some("a1"));
+        // Enter (or i) types into it in the pane; f attaches full screen.
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Focus(id) if id == "a1")
+        );
+        assert!(matches!(app.on_key(key('i')), Action::Focus(id) if id == "a1"));
+        assert!(matches!(app.on_key(key('f')), Action::Attach(id) if id == "a1"));
+        // `"enter": "full-screen"` in config.json.
+        app.enter_opens = EnterOpens::FullScreen;
         assert!(
             matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Attach(id) if id == "a1")
         );
+        assert!(matches!(app.on_key(key('i')), Action::Focus(id) if id == "a1"));
+        app.enter_opens = EnterOpens::Pane;
         for _ in 0..10 {
             app.on_key(KeyEvent::from(KeyCode::Down));
         }
         assert_eq!(app.selected.as_deref(), Some("e1"));
-        // An ended session is resumed by attaching to it.
+        // An ended session is resumed by opening it.
         assert!(
-            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Attach(id) if id == "e1")
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Focus(id) if id == "e1")
         );
         app.on_key(KeyEvent::from(KeyCode::Char('k')));
         assert_eq!(app.selected.as_deref(), Some("c333"));
@@ -1632,11 +2415,11 @@ mod tests {
         assert!(matches!(app.created(Ok(s.clone()), true), Action::None));
         assert!(app.dialog.is_none());
         assert_eq!(app.selected.as_deref(), Some("n1"));
-        // Without a prompt it attaches right away.
+        // Without a prompt you type into it right away.
         app.open_new_dialog(false, vec!["claude".into()]);
         app.on_key(KeyEvent::from(KeyCode::Enter));
         s.id = "n2".into();
-        assert!(matches!(app.created(Ok(s), false), Action::Attach(id) if id == "n2"));
+        assert!(matches!(app.created(Ok(s), false), Action::Focus(id) if id == "n2"));
         // Esc cancels.
         app.open_new_dialog(false, vec!["claude".into()]);
         app.on_key(KeyEvent::from(KeyCode::Esc));
@@ -1726,7 +2509,7 @@ mod tests {
         assert!(!app.filter_editing);
         assert!(draw(&app, 80, 16).contains("SESSIONS  /LOG"));
         assert!(
-            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Attach(id) if id == "a1")
+            matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Focus(id) if id == "a1")
         );
         // Esc clears it.
         app.on_key(KeyEvent::from(KeyCode::Esc));
@@ -1825,5 +2608,294 @@ mod tests {
             lines,
             ["row 28    ", "row 29    ", "row 30    ", ">         "]
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // M5: the interactive pane
+
+    /// What Claude Code's screen looks like mid-prompt: a coloured banner, wide
+    /// characters, and the input box with the cursor in it.
+    const CLAUDE_SCREEN: &str = "\x1b[38;5;174m✻\x1b[0m Welcome to \x1b[1mClaude Code\x1b[0m\r\n\
+        \r\n\
+        \x1b[32m⏺\x1b[0m Read 3 files — 認証 ok\r\n\
+        \r\n\
+        \x1b[2m╭──────────────────────────────────────╮\x1b[0m\r\n\
+        \x1b[2m│\x1b[0m > add a test for the expired-token   \x1b[2m│\x1b[0m\r\n\
+        \x1b[2m│\x1b[0m   case                               \x1b[2m│\x1b[0m\r\n\
+        \x1b[2m╰──────────────────────────────────────╯\x1b[0m\r\n\
+        \x1b[2m  ? for shortcuts\x1b[0m\x1b[7;9H";
+
+    const W: u16 = 90;
+    const H: u16 = 20;
+
+    /// The sample app with fix-login selected, sized for a `W` x `H` window.
+    fn pane_app() -> App {
+        let mut app = sample_app();
+        app.selected = Some("a1".into());
+        let mut sessions = app.sessions.clone();
+        sessions[0].model = Some("opus".into());
+        app.set_sessions(sessions);
+        app.pane_size = pane_size(W, H);
+        app
+    }
+
+    fn typing_app() -> App {
+        let mut app = pane_app();
+        let (cols, rows) = app.pane_size.unwrap();
+        let mut pane = PaneTerm::new("a1", rows, cols);
+        pane.process(CLAUDE_SCREEN.as_bytes());
+        app.pane = Some(pane);
+        app
+    }
+
+    fn draw_with_cursor(app: &App, w: u16, h: u16) -> (String, Buffer, Option<Position>) {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = t.draw(|f| render(f, app, NOW)).unwrap();
+        let buf = frame.buffer.clone();
+        let cursor = t.get_cursor_position().ok();
+        let visible = t.backend().cursor_visible();
+        (t.backend().to_string(), buf, cursor.filter(|_| visible))
+    }
+
+    #[test]
+    fn pane_size_follows_the_window() {
+        // 90 x 20: the list takes 2/5 of the inner width, the pane the rest minus a
+        // margin column; rows minus borders, MCP bar, key bar, legend and the header.
+        assert_eq!(pane_size(90, 20), Some((51, 12)));
+        assert_eq!(pane_size(200, 50), Some((152, 42)));
+        assert_eq!(pane_size(80, 24), Some((45, 16)));
+        assert_eq!(pane_size(39, 24), None);
+    }
+
+    #[test]
+    fn pane_focused() {
+        let app = typing_app();
+        let (text, buf, cursor) = draw_with_cursor(&app, W, H);
+        insta::assert_snapshot!(text);
+        // The cursor is where the agent left it, inside its input box: row 6, col 8 of
+        // the pane's terminal, which starts below the header, one column right of the
+        // divider.
+        let term = pane_area(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(cursor, Some(Position::new(term.x + 8, term.y + 6)));
+        // Colours and attributes are the agent's.
+        let at = |x: u16, y: u16| &buf[(term.x + x, term.y + y)];
+        assert_eq!(at(0, 0).symbol(), "✻");
+        assert_eq!(at(0, 0).fg, Color::Indexed(174));
+        assert_eq!(at(13, 0).symbol(), "C");
+        assert!(at(13, 0).modifier.contains(Modifier::BOLD));
+        assert_eq!(at(0, 2).fg, Color::Indexed(2));
+        assert!(at(0, 4).modifier.contains(Modifier::DIM));
+        // Wide characters take two cells.
+        let row: Vec<&str> = (0..30).map(|x| at(x, 2).symbol()).collect();
+        let i = row.iter().position(|s| *s == "認").unwrap();
+        assert_eq!(row[i + 2], "証");
+        // The pane is clearly marked: heavy coloured border, label, footer.
+        let g = geometry(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(buf[(g.div_x, g.body_top)].symbol(), "┃");
+        assert_eq!(buf[(g.div_x, g.body_top)].fg, ACCENT);
+        assert!(text.contains("✎ TYPING"));
+        assert!(text.contains("typing into fix-login"));
+    }
+
+    #[test]
+    fn pane_unfocused() {
+        let mut app = pane_app();
+        let (cols, rows) = app.pane_size.unwrap();
+        app.preview = Some(snapshot_of(rows, cols, CLAUDE_SCREEN));
+        let (text, buf, cursor) = draw_with_cursor(&app, W, H);
+        insta::assert_snapshot!(text);
+        assert_eq!(cursor, None, "no cursor: keys go to the list");
+        let g = geometry(Rect::new(0, 0, W, H)).unwrap();
+        assert_eq!(buf[(g.div_x, g.body_top)].symbol(), "│");
+        assert!(!text.contains("TYPING"));
+        // Same screen, same place as when typing.
+        let typing = draw_with_cursor(&typing_app(), W, H).1;
+        for y in g.term.y..g.term.bottom() {
+            for x in g.term.x..g.term.right() {
+                assert_eq!(buf[(x, y)].symbol(), typing[(x, y)].symbol(), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn pane_after_leaving_it() {
+        let mut app = typing_app();
+        app.leave_pane();
+        assert!(!app.typing());
+        let (cols, rows) = app.pane_size.unwrap();
+        app.preview = Some(snapshot_of(rows, cols, CLAUDE_SCREEN));
+        insta::assert_snapshot!(draw(&app, W, H));
+    }
+
+    #[test]
+    fn pane_scrolled_up() {
+        let mut app = pane_app();
+        let (cols, rows) = app.pane_size.unwrap();
+        let mut pane = PaneTerm::new("a1", rows, cols);
+        for i in 1..=40 {
+            pane.process(format!("output line {i}\r\n").as_bytes());
+        }
+        pane.process(b"> ");
+        pane.scroll_by(5);
+        app.pane = Some(pane);
+        let (text, _, cursor) = draw_with_cursor(&app, W, H);
+        insta::assert_snapshot!(text);
+        assert_eq!(cursor, None, "no cursor while looking at the scrollback");
+    }
+
+    #[test]
+    fn quick_switch_after_ctrl_bracket() {
+        let mut app = typing_app();
+        let order: Vec<_> = app.visible().iter().map(|s| s.id.clone()).collect();
+        assert_eq!(order, ["d4444", "b22", "a1", "c333", "e1"]);
+        // Ctrl-] then ↓: straight into the next session.
+        app.leave_pane();
+        assert!(
+            matches!(app.on_key(KeyEvent::from(KeyCode::Down)), Action::Focus(id) if id == "c333")
+        );
+        assert_eq!(app.selected.as_deref(), Some("c333"));
+        // Ctrl-] then ↑.
+        app.leave_pane();
+        assert!(matches!(app.on_key(KeyEvent::from(KeyCode::Up)), Action::Focus(id) if id == "a1"));
+        // Ctrl-] then f: full screen, coming back to typing afterwards.
+        app.leave_pane();
+        assert!(matches!(app.on_key(key('f')), Action::Zoom(id) if id == "a1"));
+        // Only the first key after Ctrl-]: then arrows just move the selection.
+        app.leave_pane();
+        assert!(matches!(app.on_key(key('j')), Action::None));
+        assert_eq!(app.selected.as_deref(), Some("c333"));
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Up)),
+            Action::None
+        ));
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        // ... and only shortly after Ctrl-].
+        app.leave_pane();
+        app.quick_switch = Some(Instant::now() - QUICK_SWITCH);
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Down)),
+            Action::None
+        ));
+        // Other dashboard keys work as usual right after Ctrl-].
+        app.leave_pane();
+        app.on_key(key('r'));
+        assert!(matches!(app.dialog, Some(Dialog::Rename { .. })));
+    }
+
+    #[test]
+    fn no_bell_for_the_session_being_typed_into() {
+        let mut app = typing_app();
+        assert!(!app.take_bell());
+        let mut sessions = app.sessions.clone();
+        sessions[0].status = Status::Waiting; // a1, being typed into
+        app.set_sessions(sessions.clone());
+        assert!(!app.take_bell());
+        sessions[2].status = Status::Done; // c333
+        app.set_sessions(sessions);
+        assert!(app.take_bell());
+    }
+
+    #[test]
+    fn wheel_over_the_preview_scrolls_it() {
+        let mut app = pane_app();
+        let term = pane_area(Rect::new(0, 0, W, H));
+        let wheel = |code, col, row| Mouse {
+            code,
+            col,
+            row,
+            press: true,
+        };
+        let t = term.unwrap();
+        app.on_mouse(wheel(64, t.x + 3, t.y + 2), term);
+        app.on_mouse(wheel(64, t.x + 3, t.y + 2), term);
+        assert_eq!(app.preview_scroll, 6);
+        app.on_mouse(wheel(65, t.x, t.y), term);
+        assert_eq!(app.preview_scroll, 3);
+        // Not over the pane: nothing.
+        app.on_mouse(wheel(64, 2, 3), term);
+        assert_eq!(app.preview_scroll, 3);
+    }
+
+    /// Records what the dashboard asks the daemon for.
+    struct FakeApi {
+        sessions: Vec<SessionInfo>,
+        /// Size of every session's screen.
+        size: std::cell::Cell<(u16, u16)>,
+        resized: std::cell::RefCell<Vec<(String, u16, u16)>>,
+    }
+
+    impl DaemonApi for FakeApi {
+        fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+            Ok(self.sessions.clone())
+        }
+        fn screen(&self, _: &str, _: usize) -> anyhow::Result<ScreenSnapshot> {
+            let (cols, rows) = self.size.get();
+            Ok(snapshot_of(rows, cols, "> "))
+        }
+        fn attach(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn open_pane(&self, _: &str, _: u16, _: u16) -> anyhow::Result<UnixStream> {
+            anyhow::bail!("not in unit tests")
+        }
+        fn resize(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+            self.resized.borrow_mut().push((id.into(), cols, rows));
+            Ok(())
+        }
+        fn mcp(&self, _: &[PathBuf], _: bool) -> anyhow::Result<McpReport> {
+            Ok(McpReport::default())
+        }
+        fn tools(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn new_session(&self, _: &NewSessionSpec, _: u16, _: u16) -> anyhow::Result<SessionInfo> {
+            anyhow::bail!("not in unit tests")
+        }
+        fn rename(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn kill(&self, _: &str, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn selected_session_is_sized_to_the_pane_once() {
+        let mut app = pane_app();
+        let api = FakeApi {
+            sessions: app.sessions.clone(),
+            size: std::cell::Cell::new((150, 40)),
+            resized: Default::default(),
+        };
+        let (cols, rows) = app.pane_size.unwrap();
+        app.refresh(&api);
+        assert_eq!(*api.resized.borrow(), [("a1".to_string(), cols, rows)]);
+        // Something else (another dashboard, a bigger window) resizes it back: we don't
+        // fight over it.
+        app.refresh(&api);
+        app.refresh(&api);
+        assert_eq!(api.resized.borrow().len(), 1);
+        // Another session selected, or a different pane size: sized again.
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.refresh(&api);
+        assert_eq!(api.resized.borrow()[1], ("c333".to_string(), cols, rows));
+        app.pane_size = Some((60, 20));
+        app.refresh(&api);
+        assert_eq!(api.resized.borrow()[2], ("c333".to_string(), 60, 20));
+        // Already the right size: nothing to do.
+        api.size.set((60, 20));
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        app.refresh(&api);
+        assert_eq!(api.resized.borrow().len(), 3);
+        // Attached somewhere else, or Enter attaches full screen: left alone.
+        api.size.set((150, 40));
+        let mut sessions = api.sessions.clone();
+        sessions[0].attached = 1;
+        app.set_sessions(sessions);
+        app.refresh_preview(&api);
+        app.enter_opens = EnterOpens::FullScreen;
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.refresh_preview(&api);
+        assert_eq!(api.resized.borrow().len(), 3);
     }
 }

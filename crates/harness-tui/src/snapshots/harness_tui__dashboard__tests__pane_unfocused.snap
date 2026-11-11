@@ -1,0 +1,24 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: text
+---
+"┌ harness ─ [hevy !] [side-proj] ───┬────────────────────────────────────────────────────┐"
+"│ SESSIONS                          │ PREVIEW: fix-login (claude · opus · running)       │"
+"│ ! migrate-db          claude    ⚠ │ ✻ Welcome to Claude Code                           │"
+"│ ◐ refactor-api        claude  12m │                                                    │"
+"│ ● fix-login           claude   2m │ ⏺ Read 3 files — 認証 ok                           │" Hidden by multi-width symbols: [(56, " "), (58, " ")]
+"│ ○ docs-pass           claude   1h │                                                    │"
+"│ · old-run             claude  end │ ╭──────────────────────────────────────╮           │"
+"│                                   │ │ > add a test for the expired-token   │           │"
+"│                                   │ │   case                               │           │"
+"│                                   │ ╰──────────────────────────────────────╯           │"
+"│                                   │   ? for shortcuts                                  │"
+"│                                   │                                                    │"
+"│                                   │                                                    │"
+"│                                   │                                                    │"
+"├───────────────────────────────────┴────────────────────────────────────────────────────┤"
+"│ MCP  ⚠ exa (needs auth)  ✓ github (42)  … slow  ✓ trello (18)                          │"
+"├────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ type  f full  n new  w worktree  r rename  x kill  / filter  m mcp  q quit           │"
+"└────────────────────────────────────────────────────────────────────────────────────────┘"
+"● running  ◐ done, unread  ○ idle (seen)  ! waiting for me                     ? all keys "

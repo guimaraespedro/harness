@@ -3,11 +3,12 @@
 use std::io::Write;
 use std::sync::Once;
 
-/// Undo anything an agent may have switched on (mouse, bracketed paste, app cursor keys,
-/// focus events, kitty keyboard flags, xterm modifyOtherKeys) and reset colours / show the
-/// cursor. `CSI < 99 u` pops the whole kitty keyboard stack.
-const RESET_MODES: &str = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
-\x1b[?1015l\x1b[?2004l\x1b[?1004l\x1b[?1l\x1b>\x1b[<99u\x1b[>4;0m";
+/// Undo anything an agent (or the dashboard) may have switched on (mouse, bracketed paste,
+/// app cursor keys, focus events, kitty keyboard flags, xterm modifyOtherKeys, cursor
+/// shape) and reset colours / show the cursor. `CSI < 99 u` pops the whole kitty keyboard
+/// stack.
+pub const RESET_MODES: &str = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
+\x1b[?1015l\x1b[?2004l\x1b[?1004l\x1b[?1l\x1b>\x1b[<99u\x1b[=0;1u\x1b[>4;0m\x1b[0 q";
 
 /// Restore the terminal to normal. Safe to call more than once.
 pub fn restore(leave_alternate_screen: bool) {

@@ -482,6 +482,9 @@ impl Session {
         if !self.is_running() {
             return; // keep the final screen as it was drawn
         }
+        if term.vt.size() == (rows, cols) {
+            return; // nothing to tell the agent
+        }
         term.vt.resize(rows, cols);
         if let Some(pty) = &self.pty {
             let size = PtySize {
@@ -557,8 +560,8 @@ impl Session {
         lock(&self.term).vt.text()
     }
 
-    pub fn snapshot(&self) -> ScreenSnapshot {
-        lock(&self.term).vt.snapshot()
+    pub fn snapshot(&self, scroll: usize) -> ScreenSnapshot {
+        lock(&self.term).vt.snapshot(scroll)
     }
 
     pub fn kill(&self) {
