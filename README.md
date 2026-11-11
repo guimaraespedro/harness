@@ -1,352 +1,193 @@
 # harness
 
-Mission control for your AI coding agents, in the terminal. See [SPEC.md](SPEC.md) for what
-it will become; this README covers what works today.
+**Mission control for your AI coding agents, in the terminal.**
 
-## Build
+harness runs Claude Code, Codex, Gemini CLI, OpenCode, or any other agent CLI in the
+background and puts them all on one screen. You can see which agents are working, which
+are done and which are waiting for you, across all your projects. Closing the window
+doesn't stop them.
+
+```
+┌ harness ─ [hevy] [side-proj] ─────────────────────────────────────────┐
+│ SESSIONS                     │ PREVIEW: fix-login (claude · opus)     │
+│ ! migrate-db    claude  ⚠    │ > Reading src/auth/login.ts…           │
+│ ● fix-login     claude  2m   │ > Editing 3 files                      │
+│ ◐ refactor-api  codex   12m  │ …                                      │
+│ ○ docs-pass     gemini  1h   │                                        │
+├──────────────────────────────┴────────────────────────────────────────┤
+│ MCP  ✓ github (42)  ✓ trello (18)  ⚠ exa (needs auth)  ✗ local-db     │
+├───────────────────────────────────────────────────────────────────────┤
+│ ⏎ attach  n new  w worktree  m mcp  r rename  x kill  / filter  q quit│
+└───────────────────────────────────────────────────────────────────────┘
+  ! waiting for you   ● running   ◐ done, unread   ○ idle
+```
+
+## What it can do
+
+### Sessions that never get lost
+
+- **Agents run in the background.** A small background process owns every agent. You can
+  close the dashboard, close the terminal window or open a new one, and the agents keep
+  working.
+- **Attach and detach.** `Enter` on a session (or `harness attach <name>`) turns the whole
+  terminal into that agent, exactly as if you'd run it yourself. `Ctrl-]` takes you back.
+  When you reattach, your screen and scrollback are where you left them.
+- **Resume after a restart.** If the background process stops (or the machine reboots),
+  your sessions stay in the list with their last screen. Press `Enter` and harness runs
+  the tool's own resume command (e.g. `claude --resume <id>`) in the same folder, under
+  the same name. This also works for a session whose agent exited.
+
+### Know at a glance who needs you
+
+- **A status for every session:** `!` waiting for you (e.g. a permission prompt), `●`
+  running, `◐` finished while you weren't looking, `○` idle. Sessions waiting for you are
+  sorted to the top.
+- **Real status, not guesswork.** For Claude Code, Codex, Gemini CLI and OpenCode, the
+  status comes from each tool's own hooks. For other tools it comes from output activity.
+- **A live preview** of the selected session's screen, without attaching.
+- **Notifications.** When a session finishes or starts waiting for you, you get a macOS
+  (or Linux) notification and a terminal bell. Nothing fires for the session you're
+  looking at.
+
+### Works with any agent CLI
+
+- **Built in:** Claude Code, Codex, Gemini CLI and OpenCode.
+- **Model and first prompt** for any of them, in that tool's own syntax:
+  `harness new codex -m gpt-5.5 -p "explain this repo"`.
+- **Your own tools** (aider, a script, anything) are a few lines in
+  `~/.harness/config.json`: command, args, and optionally how to pass a model, a prompt and
+  a resume flag.
+
+### Parallel agents without collisions
+
+- **Worktree sessions.** `w` (or `harness new claude --worktree`) starts the agent in a
+  fresh git worktree on its own branch, so several agents can edit the same repo at once.
+  The session stays in its project's tab and shows `⎇ <branch>`.
+- **Safe cleanup.** When you kill a worktree session you choose whether to delete the
+  worktree. harness won't delete one with uncommitted changes and never deletes the branch.
+
+### See every MCP server
+
+- **One list for all your tools.** `m` in the dashboard (or `harness mcp` in the shell)
+  shows every MCP server configured in Claude Code (including plugins), Codex, Gemini CLI
+  and OpenCode. For each one you see its status, tool count, type (stdio / http / sse),
+  command or URL, and the config file it comes from.
+- **Health checks.** Each server is started (or called) and asked for its tools:
+  `✓ ok`, `⚠ needs auth`, `✗ failing` with the error, or `– off`. Checks run at startup,
+  every 10 minutes, and when you press `R`.
+- **Details.** `Enter` on a server shows its tools (with descriptions), which sessions
+  use it, and the full error if it's failing.
+- **MCP bar.** The dashboard shows the servers that the selected session loads.
+
+### Organised the way you work
+
+- **Project tabs.** Sessions are grouped by repository. A tab shows `!` when something in
+  it needs you.
+- **Automatic names.** A session is named after its first prompt. Rename it with `r`.
+- **Filter** with `/` (by name, tool or branch), **kill** with `x`, **help** with `?`.
+
+### Safe with your files
+
+- **Your config is never damaged.** Claude's status hooks go into
+  `.claude/settings.local.json` in the session's folder. The original is backed up first
+  and put back exactly as it was when the last session there ends. Codex, Gemini and
+  OpenCode get their hooks at launch, so none of their config files are touched.
+- **MCP config is read-only.** harness never edits it and never logs in to a server for
+  you.
+- **Local only.** Everything talks over a private Unix socket (`~/.harness/harness.sock`,
+  owner-only). Nothing listens on the network.
+
+## Getting started
 
 Requires Rust (stable). From this folder:
 
 ```sh
-cargo build --release
-```
-
-The binary is `target/release/harness`. To use it as plain `harness` from anywhere:
-
-```sh
 cargo install --path crates/harness
 ```
 
-## How to try it — M4: daily driver
-
-**Before you start (once):** stop the old background process and install the new build.
-This ends any sessions that are still running. (They'll be listed as stopped afterwards,
-and you can resume them with Enter. That's step 6.)
+Then, in any project folder:
 
 ```sh
-harness daemon --stop
-cargo install --path crates/harness
+harness
 ```
 
-1. **Start sessions from the dashboard.** In a project folder run `harness`, then press `n`.
-   A dialog asks for the **tool** (`←`/`→`), a **model** (optional), a **first prompt**
-   (optional) and the **folder** (your current project; change it to start somewhere else).
-   `↑`/`↓` or Tab moves between fields, Enter starts it, Esc cancels.
-   - With a prompt, e.g. *"list the TODOs in this repo"*, you stay on the dashboard. The
-     session is **named after the prompt** and shows `●` while it works.
-   - Without a prompt you're attached straight away. The **first thing you ask** becomes its
-     name (check it after `Ctrl-]`).
+The dashboard opens and starts the background process if it isn't running. Press `n` to
+start a session, `Enter` to attach, `Ctrl-]` to come back, and `q` to close the dashboard
+(the agents keep running).
 
-2. **Parallel agents without collisions:** press `w`. This is the same dialog plus a branch
-   name (leave it empty for `harness/<id>`). harness creates a git worktree on a new branch
-   under `~/.harness/worktrees/` and starts the agent there. The session sits in the **same
-   project tab** as your repo, and its preview header shows `⎇ <branch>`. Check with:
+## Commands
 
-   ```sh
-   git worktree list
-   ```
+| Command | What it does |
+|---|---|
+| `harness` | Open the dashboard |
+| `harness new <tool>` | Start a session in this folder and attach. `--detach`, `--name`, `-m/--model`, `-p/--prompt`, `-w/--worktree [branch]`, and `-- <args>` for the tool |
+| `harness attach <id\|name>` | Attach to a session, resuming it first if it isn't running |
+| `harness ls` | List sessions and their status (`--json` too) |
+| `harness rename <id\|name> <new name>` | Rename a session |
+| `harness kill <id\|name>` | Stop a session and remove it (`--delete-worktree` to also delete its worktree) |
+| `harness mcp` | List MCP servers and their health (`--tools`, `--refresh`, `--json`) |
+| `harness daemon --stop` | Stop the background process **and every session it runs** |
 
-   From the shell: `harness new claude --worktree` (or `--worktree my-branch`).
+## Dashboard keys
 
-3. **Rename, filter, kill.**
-   - `r` renames the selected session.
-   - `/` filters the list as you type (name, tool or branch). Enter keeps the filter, Esc
-     clears it.
-   - `x` asks, then stops the session and removes it from the list. On a worktree session
-     it offers `y` (keep the worktree) or `d` (delete the worktree). harness won't delete a
-     worktree with uncommitted changes, and it never deletes the branch.
-   - `?` lists every key.
-   - From the shell: `harness rename <id|name> "new name"`, `harness kill <id|name>`.
+| Key | Action |
+|---|---|
+| `↑`/`↓` or `j`/`k` | Select a session |
+| `←`/`→` or `Tab` | Switch project tab |
+| `Enter` | Attach (or resume a stopped session). `Ctrl-]` detaches |
+| `n` | New session: tool, model, first prompt, folder |
+| `w` | New session in a fresh git worktree |
+| `m` | MCP screen (`R` re-checks, `Enter` shows details, `Esc` goes back) |
+| `r` | Rename |
+| `x` | Kill (asks first) |
+| `/` | Filter |
+| `?` | Help |
+| `q` | Quit the dashboard (agents keep running) |
 
-4. **Project tabs:** sessions are grouped by repository, and `←`/`→` (or Tab) switches.
-   Start a session with the folder set to another project and a tab appears for it. A tab
-   shows `!` when one of its sessions is waiting for you.
+## Settings
 
-5. **Notifications.** Start a session with a short prompt (`n`, prompt *"what is 2+2?"*,
-   Enter) and stay on the dashboard, or attach to a *different* session. When it finishes
-   you get a **macOS notification** ("harness · <project>: … is done") and a **terminal
-   bell**. You get the same when a session starts waiting for your permission. Nothing
-   fires for the session you're attached to.
-   - If no banner appears, allow notifications for your terminal app (iTerm2) in System
-     Settings → Notifications.
-   - To switch either one off, put this in `~/.harness/config.json`:
-     `{"notifications": {"bell": false, "os": false}}`.
+Everything lives in `~/.harness/`: the database, socket, logs, saved scrollback, and
+`config.json`. A full example:
 
-6. **Resume after a restart** (or reboot). Simulate one:
-
-   ```sh
-   harness daemon --stop
-   harness
-   ```
-
-   Your sessions are still listed, dimmed with `·`, with their last screen in the preview,
-   and the key bar says `⏎ resume`. Press Enter: harness runs the tool's own resume command
-   (e.g. `claude --resume <id>`) in the same folder and attaches. You're back in the same
-   conversation, under the same name. `harness attach <name>` does the same from the shell.
-   The same works for a session whose agent exited (e.g. you typed `/exit`).
-
-7. **Acceptance:** use `harness` instead of plain terminal tabs for a full workday.
-
-## How to try it — M3: MCP servers
-
-**Before you start (once):** stop the old background process and install the new build.
-This ends any sessions that are still running.
-
-```sh
-harness daemon --stop
-cargo install --path crates/harness
+```json
+{
+  "notifications": { "bell": true, "os": true },
+  "tools": {
+    "aider": {
+      "command": "aider",
+      "args": ["--no-auto-commits"],
+      "model_args": ["--model", "{model}"],
+      "prompt_args": ["--message", "{prompt}"],
+      "resume_args": ["--restore-chat-history"]
+    }
+  }
+}
 ```
 
-1. **See every MCP server you've configured**, across Claude Code, Codex, Gemini CLI and
-   OpenCode, from one of your project folders:
+Only `command` is required for a custom tool. Custom tools show `●` while they print
+output and `○` when quiet. They can't report "waiting" or "done".
 
-   ```sh
-   cd ~/some/project
-   harness mcp
-   ```
+## Coming next
 
-   It waits for the checks (a few seconds; up to 30 s for a server started through
-   `npx`/`uvx` that's being downloaded) and prints a table: name, status, tool count, type
-   (stdio / http / sse), command or URL, which tool + scope it comes from, and how long the
-   check took. Under it, the exact config file for each server. Status is
-   - `✓ ok` — it started (or answered) and listed its tools,
-   - `⚠ needs auth` — it wants a login (e.g. Sentry, Linear). harness never logs in for you
-     and doesn't use the login your tool saved, so these stay ⚠ even if they work in Claude,
-   - `✗ failing` — with the error underneath,
-   - `– off` — switched off in that tool's config (not checked).
+- **One screen (M5):** type into an agent right in the dashboard's right pane, so the
+  session list stays visible and you can switch, rename or kill without leaving.
+- **Later, maybe:** define MCP servers once and sync them into every tool; see each MCP tool
+  call live; an orchestrator session that can talk to the others; sessions on remote
+  machines over SSH.
 
-   Servers that come with Claude Code plugins show up as `plugin:<plugin>:<server>` (e.g.
-   `plugin:figma:figma`), as in Claude. Compare with `claude mcp list` / `codex mcp list`:
-   the same servers, except the connectors attached to your claude.ai account (`claude.ai
-   Gmail` etc.), which aren't stored in any file harness can read.
-   `harness mcp --tools` also lists each server's tools.
+See [SPEC.md](SPEC.md) for the full plan.
 
-2. **A deliberately broken server shows ✗ with its error.** In a throwaway folder (this
-   doesn't touch your real config):
+## More
 
-   ```sh
-   mkdir -p /tmp/mcp-test && cd /tmp/mcp-test
-   echo '{"mcpServers": {"broken-db": {"command": "sh", "args": ["-c", "echo cannot reach the database >&2; exit 1"]}}}' > .mcp.json
-   harness mcp
-   ```
+- [TRY-IT.md](TRY-IT.md): step-by-step checks for each milestone.
+- [DECISIONS.md](DECISIONS.md): choices made along the way.
+- [CLAUDE.md](CLAUDE.md): design notes for contributors.
 
-   `broken-db` shows `✗ failing`, and under it *"the server exited … before answering"* and
-   *"cannot reach the database"*. (Delete the folder afterwards: `rm -rf /tmp/mcp-test`.)
-
-3. **In the dashboard:** start a session and open the dashboard.
-
-   ```sh
-   cd ~/some/project
-   harness new claude --detach
-   harness
-   ```
-
-   The **MCP bar** (above the keys) shows the servers *that session* loads, e.g.
-   `✓ github (42)  ⚠ sentry (needs auth)  ✗ local-db`. Select a Codex session and it shows
-   Codex's servers instead.
-
-4. **The MCP screen:** press `m`. Every server from every tool, in a table, with a summary
-   line (`12 servers · 9 ok · 1 needs auth · 2 failing`). `↑`/`↓` to select, `Enter` shows a
-   server's details: where it's configured, which sessions use it, its tools (name +
-   description), or the full error if it's failing. `R` re-runs every check. `Esc` goes
-   back (twice to get back to the sessions).
-
-5. **Your MCP config is never edited.** harness only reads `~/.claude.json`, `.mcp.json`,
-   `~/.codex/config.toml`, `~/.gemini/settings.json`, OpenCode's `opencode.json` etc. Checks
-   run when the background process starts, every 10 minutes, and when you press `R` (or run
-   `harness mcp --refresh`).
-
-## How to try it — M2: any AI tool
-
-**Before you start (once):** stop the old background process and install the new build.
-This ends any sessions that are still running.
-
-```sh
-harness daemon --stop
-cargo install --path crates/harness
-```
-
-1. **Start one Claude and one Codex session** in the same project folder:
-
-   ```sh
-   cd ~/some/project
-   harness new claude --detach --name claude
-   harness new codex  --detach --name codex -- -a untrusted
-   harness
-   ```
-
-   (`-- -a untrusted` is passed to Codex and makes it ask before running commands, so you
-   can see "waiting".) Both show up in the dashboard, side by side. (If Codex has never been used in this
-   folder, its preview shows Codex asking whether to trust the folder: attach with `Enter`,
-   answer it, `Ctrl-]`.)
-
-2. **Give both work, then leave them.** Attach to `codex` (`Enter`), ask something that
-   needs approval, e.g. *"run the shell command `touch harness-test.txt`"*. Press `Ctrl-]`
-   right after sending it. Attach to `claude`, ask *"what is 2+2? answer in one
-   word"*, `Ctrl-]` straight away.
-
-3. **Check the acceptance:** without attaching, the dashboard shows
-   - `! codex` with `⚠` — waiting for your approval (sorted to the top),
-   - `◐ claude` — done, unread,
-   - `●` while either one is still thinking.
-
-   Approve Codex's request (`Enter`, approve, `Ctrl-]`): `codex` goes back to `●` while it
-   works and then `◐`/`○`. `harness ls` shows the same as text.
-
-4. **Your config files are untouched.** Codex's status hooks are passed on its command line
-   when harness starts it. Nothing is written to `~/.codex/` or to your project. You won't
-   see Codex's "Hooks need review" prompt either: harness tells Codex to trust exactly its own
-   hooks and nothing else.
-
-5. **Gemini CLI and OpenCode** (if you have them) work the same way:
-
-   ```sh
-   harness new gemini --detach
-   harness new opencode --detach
-   ```
-
-   Their status hooks go into a private file under `~/.harness/run/` that's deleted when the
-   session ends; your `.gemini/` and OpenCode config aren't touched. (Gemini skips hooks in
-   folders it doesn't trust; the dot then shows activity instead — `●` while output is
-   changing.)
-
-6. **Model and first prompt** work for every tool, in its own syntax:
-
-   ```sh
-   harness new codex --model gpt-5.5 --prompt "explain this repo in 3 bullets"
-   harness new claude -m opus -p "list the TODOs in this folder"
-   ```
-
-7. **Your own tools:** add them to `~/.harness/config.json`, e.g.
-
-   ```json
-   {
-     "tools": {
-       "aider": {
-         "command": "aider",
-         "args": ["--no-auto-commits"],
-         "model_args": ["--model", "{model}"],
-         "prompt_args": ["--message", "{prompt}"],
-         "resume_args": ["--restore-chat-history"]
-       }
-     }
-   }
-   ```
-
-   Then `harness new aider`. Only `command` is required. Custom tools show `●` while they
-   print output and `○` when quiet (they can't report waiting/done).
-
-## How to try it — M1: the dashboard
-
-**Before you start (once):** if you tried M0, stop the old background process and install
-the new build. Stopping it ends any M0 sessions that are still running.
-
-```sh
-harness daemon --stop
-cargo install --path crates/harness
-```
-
-1. **Start three Claude sessions** in a project folder (or three different ones). Each
-   starts in the background and prints its id:
-
-   ```sh
-   cd ~/some/project
-   harness new claude --detach --name one
-   harness new claude --detach --name two
-   harness new claude --detach --name three
-   ```
-
-2. **Open the dashboard:**
-
-   ```sh
-   harness
-   ```
-
-   You see the three sessions on the left, each with `○` (idle), and on the right a live
-   preview of the selected one: Claude's welcome screen. `↑`/`↓` (or `j`/`k`) changes which
-   one is previewed.
-
-3. **Give two of them work.** Select `one`, press `Enter` — the whole terminal becomes that
-   Claude. Ask it something that needs your permission, e.g.
-   *"create a file named harness-test.txt containing hello"*. (If Claude is in auto-accept /
-   auto mode it won't ask; press `Shift-Tab` until that's off first.) As soon as you've
-   pressed Enter on the prompt, press `Ctrl-]`: you're back on the dashboard.
-
-   Select `two`, `Enter`, ask *"what is 2+2? answer in one word"*, `Ctrl-]` straight away.
-
-4. **Check the acceptance:** without attaching, the dashboard shows
-   - `! one` with `⚠` — **waiting for you** (Claude is asking for permission). It's sorted
-     to the top, and the preview shows Claude's question.
-   - `◐ two` — **done, unread** (it answered while you weren't looking).
-   - `○ three` — idle.
-   - While a session is thinking it shows `●` (running).
-
-5. **Answer it:** select `one`, `Enter`, approve the prompt, then `Ctrl-]`. `one` is now
-   `○` (you saw it finish). Attaching to `two` and coming back turns it from `◐` to `○` too.
-
-6. **Close and reopen:** press `q`. The agents keep running — run `harness` again (or close
-   the terminal window and open a new one first) and everything is as you left it.
-   `harness ls` shows the same statuses as text.
-
-7. **Your Claude settings are untouched.** While a session runs, harness adds its status
-   hooks to `.claude/settings.local.json` in that folder. When the last session there ends
-   (type `/exit` in each), that file is back exactly as before (or gone, if it didn't exist).
-   A copy of your original is kept in `~/.harness/backups/`.
-
-8. **Restart survival:** `harness daemon --stop` stops the background process (and ends the
-   agents). Run `harness` again: the sessions are still listed as `stopped`, and the preview
-   shows their last screen. (Since M4, Enter resumes them.)
-
-## How to try it — M0: sessions that survive
-
-1. **Start Claude Code under harness** (in any project folder):
-
-   ```sh
-   cd ~/some/project
-   harness new claude
-   ```
-
-   Your terminal becomes Claude Code, exactly as if you'd run `claude`. Type something to it.
-
-2. **Detach:** press `Ctrl-]`. You're back at your shell and see a line like
-   `[harness: detached from project (a1b2c3). Reattach with: harness attach a1b2c3]`.
-
-3. **List sessions:**
-
-   ```sh
-   harness ls
-   ```
-
-   It shows your session as `running`.
-
-4. **Close the terminal window entirely** (Cmd-W / quit the terminal app). Open a new one.
-
-5. **Reattach:**
-
-   ```sh
-   harness ls                 # find the id
-   harness attach a1b2c3      # the id, a unique prefix of it, or the session name
-   ```
-
-   You see the same Claude screen you left, and you can scroll up in your terminal to see
-   earlier output. Claude is still running and responds when you type. `Ctrl-]` detaches
-   again.
-
-Extras:
-
-- `harness new claude -- --verbose` passes everything after `--` to the tool.
-- `harness new claude --detach` starts it in the background and just prints the id.
-- `harness new claude --name fix-login` gives the session a name you can attach by.
-- `harness daemon --stop` stops the background process **and ends all sessions**.
-- Files live in `~/.harness/` (socket, logs in `~/.harness/logs/`, saved output in
-  `~/.harness/scrollback/`).
-
-## For developers
+### For developers
 
 ```sh
 cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-Tests never call a real AI CLI or MCP server; they use `crates/fakeagent` (`fakeagent`, a
-fake agent CLI, and `fakemcp`, a tiny MCP server over stdio, HTTP and SSE). Design notes: `CLAUDE.md`,
-choices made along the way: `DECISIONS.md`.
+Tests never call a real AI CLI or MCP server. They use `crates/fakeagent`, which contains
+`fakeagent` (a fake agent CLI) and `fakemcp` (a tiny MCP server over stdio, HTTP and SSE).
