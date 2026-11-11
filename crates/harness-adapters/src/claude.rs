@@ -7,7 +7,9 @@
 //! MCP servers (read-only): user scope in `~/.claude.json` (`mcpServers`), project scope
 //! in `.mcp.json` in the session's folder and every folder above it, and local scope in
 //! `~/.claude.json` under `projects["<git root>"].mcpServers`. Precedence: local > project >
-//! user. Checked against Claude Code 2.1.322.
+//! user. Plus servers that come with enabled plugins (`enabledPlugins` in the user / project
+//! / local settings files; install folders from `~/.claude/plugins/installed_plugins.json`),
+//! named `plugin:<plugin>:<server>` like Claude does. Checked against Claude Code 2.1.322.
 
 use crate::mcp_util::{dirs_down_to, expand_vars, json_source, map_strings, read_json};
 use crate::mcp_util::{str_field, string_list, string_map};
@@ -15,8 +17,8 @@ use harness_core::{
     program_override, Adapter, HookGuard, HookTarget, LaunchOpts, McpConfigSource, McpContext,
     McpScope, McpServerConfig, McpTransport, SpawnSpec, Status, StatusEvent,
 };
-use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -171,12 +173,132 @@ fn mcp_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
             }
         }
     }
+    out.extend(plugin_sources(ctx));
     out.extend(local);
     for src in &mut out {
         for s in &mut src.servers {
             if disabled.contains(&s.name) {
                 s.enabled = false;
             }
+        }
+    }
+    out
+}
+
+/// `~/.claude`, or `$CLAUDE_CONFIG_DIR`.
+fn claude_dir(ctx: &McpContext) -> PathBuf {
+    match ctx.var("CLAUDE_CONFIG_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => ctx.home.join(".claude"),
+    }
+}
+
+/// Plugin id (`figma@claude-plugins-official`) -> on/off, from the user, project and local
+/// settings files (later ones win).
+fn enabled_plugins(ctx: &McpContext) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let files = [
+        claude_dir(ctx).join("settings.json"),
+        ctx.cwd.join(".claude").join("settings.json"),
+        ctx.cwd.join(".claude").join("settings.local.json"),
+    ];
+    for file in files {
+        if let Some(Ok(v)) = read_json(&file) {
+            if let Some(m) = v.get("enabledPlugins").and_then(Value::as_object) {
+                for (id, on) in m {
+                    out.insert(id.clone(), on.as_bool().unwrap_or(false));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn project_path<'a>(install: &&'a Value) -> Option<&'a str> {
+    install.get("projectPath").and_then(Value::as_str)
+}
+
+/// MCP servers of every enabled, installed plugin.
+fn plugin_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
+    let enabled = enabled_plugins(ctx);
+    if !enabled.values().any(|on| *on) {
+        return Vec::new();
+    }
+    let registry = claude_dir(ctx)
+        .join("plugins")
+        .join("installed_plugins.json");
+    let Some(Ok(installed)) = read_json(&registry) else {
+        return Vec::new();
+    };
+    let root = ctx.project_root();
+    let mut out = Vec::new();
+    for (id, _) in enabled.iter().filter(|(_, on)| **on) {
+        // An install for this project if there is one, else the user-wide one.
+        let installs = installed
+            .get("plugins")
+            .and_then(|p| p.get(id))
+            .and_then(Value::as_array);
+        let pick = installs.and_then(|list| {
+            list.iter()
+                .find(|e| {
+                    project_path(e).is_some_and(|p| Path::new(p) == root || Path::new(p) == ctx.cwd)
+                })
+                .or_else(|| list.iter().find(|e| project_path(e).is_none()))
+        });
+        let Some(dir) = pick
+            .and_then(|e| e.get("installPath"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let dir = PathBuf::from(dir);
+        let plugin = id.split('@').next().unwrap_or(id);
+        // Each file with its servers: `.mcp.json`, plus what `plugin.json` points to or
+        // contains.
+        let read = |file: PathBuf| read_json(&file).map(|r| (file, r));
+        let mut found: Vec<(PathBuf, Result<Value, String>)> =
+            read(dir.join(".mcp.json")).into_iter().collect();
+        let manifest = dir.join(".claude-plugin").join("plugin.json");
+        if let Some(Ok(m)) = read_json(&manifest) {
+            match m.get("mcpServers") {
+                Some(Value::String(rel)) => found.extend(read(dir.join(rel))),
+                Some(Value::Array(rels)) => found.extend(
+                    rels.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|r| read(dir.join(r))),
+                ),
+                Some(obj @ Value::Object(_)) => {
+                    found.push((manifest.clone(), Ok(json!({ "mcpServers": obj }))))
+                }
+                _ => {}
+            }
+        }
+        for (file, parsed) in found {
+            let v = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut src = McpConfigSource::new("claude", &file, McpScope::Plugin);
+                    src.error = Some(e);
+                    out.push(src);
+                    continue;
+                }
+            };
+            // Either `{"mcpServers": {...}}` or the servers directly.
+            let servers = v.get("mcpServers").unwrap_or(&v);
+            out.push(json_source(
+                "claude",
+                &file,
+                McpScope::Plugin,
+                Some(servers),
+                |n, e| {
+                    let mut server = mcp_server(n, e, ctx);
+                    server.name = format!("plugin:{plugin}:{n}");
+                    server.transport = map_strings(server.transport, |s| {
+                        s.replace("${CLAUDE_PLUGIN_ROOT}", &dir.to_string_lossy())
+                    });
+                    Some(server)
+                },
+            ));
         }
     }
     out

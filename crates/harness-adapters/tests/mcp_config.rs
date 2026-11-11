@@ -372,3 +372,83 @@ fn opencode_global_and_project_files() {
     );
     assert!(get("proj").2);
 }
+
+#[test]
+fn claude_plugins_that_are_turned_on() {
+    let f = Fixture::new();
+    let cache = f.home.join(".claude/plugins/cache/mkt");
+    let plugin = |name: &str| cache.join(name).join("1.0");
+    // Wrapped in "mcpServers" (Figma's format) …
+    f.write(
+        &plugin("figma").join(".mcp.json"),
+        r#"{"mcpServers": {"figma": {"type": "http", "url": "https://mcp.figma.com/mcp",
+             "headers": {"X-Bundle": "b"}, "_meta": {"ideToolTitles": {"a": "A"}}}}}"#,
+    );
+    // … or the servers directly (GitHub's format), with ${CLAUDE_PLUGIN_ROOT}.
+    f.write(
+        &plugin("tools").join(".mcp.json"),
+        r#"{"runner": {"command": "${CLAUDE_PLUGIN_ROOT}/bin/run", "args": ["--x"]}}"#,
+    );
+    // … or inline in plugin.json.
+    f.write(
+        &plugin("inline").join(".claude-plugin/plugin.json"),
+        r#"{"name": "inline", "mcpServers": {"srv": {"type": "sse", "url": "https://i/sse"}}}"#,
+    );
+    f.write(
+        &plugin("off").join(".mcp.json"),
+        r#"{"mcpServers": {"nope": {"command": "x"}}}"#,
+    );
+    f.write(
+        &plugin("projoff").join(".mcp.json"),
+        r#"{"mcpServers": {"nope2": {"command": "x"}}}"#,
+    );
+    let installs: serde_json::Map<String, serde_json::Value> =
+        ["figma", "tools", "inline", "off", "projoff"]
+            .iter()
+            .map(|n| {
+                (
+                    format!("{n}@mkt"),
+                    serde_json::json!([{"scope": "user", "installPath": plugin(n)}]),
+                )
+            })
+            .collect();
+    f.write(
+        &f.home.join(".claude/plugins/installed_plugins.json"),
+        &serde_json::json!({"version": 2, "plugins": installs}).to_string(),
+    );
+    f.write(
+        &f.home.join(".claude/settings.json"),
+        r#"{"enabledPlugins": {"figma@mkt": true, "tools@mkt": true, "inline@mkt": true,
+             "off@mkt": false, "projoff@mkt": true, "missing@mkt": true}}"#,
+    );
+    // The project's settings turn one off again.
+    f.write(
+        &f.cwd.join(".claude/settings.json"),
+        r#"{"enabledPlugins": {"projoff@mkt": false}}"#,
+    );
+
+    let src = f.sources(&Claude, &[]);
+    assert!(src.iter().all(|s| s.scope == McpScope::Plugin));
+    let servers = flat(&src);
+    let names: Vec<&str> = servers.iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "plugin:figma:figma",
+            "plugin:inline:srv",
+            "plugin:tools:runner"
+        ]
+    );
+    assert_eq!(
+        servers[0].3,
+        http("https://mcp.figma.com/mcp", &[("X-Bundle", "b")])
+    );
+    assert_eq!(
+        servers[2].3,
+        stdio(&format!("{}/bin/run", plugin("tools").display()), &["--x"])
+    );
+    assert_eq!(
+        src[1].file,
+        plugin("inline").join(".claude-plugin/plugin.json")
+    );
+}

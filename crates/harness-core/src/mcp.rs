@@ -15,6 +15,8 @@ pub enum McpScope {
     Project,
     /// Private to the user, but only for one project (Claude Code's "local" scope).
     Local,
+    /// Comes with a plugin the user turned on (Claude Code plugins).
+    Plugin,
 }
 
 impl McpScope {
@@ -23,6 +25,7 @@ impl McpScope {
             McpScope::User => "user",
             McpScope::Project => "project",
             McpScope::Local => "local",
+            McpScope::Plugin => "plugin",
         }
     }
 }

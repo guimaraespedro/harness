@@ -246,6 +246,18 @@ increasing precedence. Nothing outside the adapters knows these paths.
   git root, not the subfolder). `$CLAUDE_CONFIG_DIR` moves `.claude.json`. `${VAR}` and
   `${VAR:-default}` are expanded. Servers in that project's `disabledMcpjsonServers` are left
   out (Claude hides them); `disabledMcpServers` shows them as off.
+  **Plugins:** servers that come with Claude Code plugins are listed as
+  `plugin:<plugin>:<server>` (Claude's own naming) with scope `plugin`. A plugin counts if
+  `enabledPlugins` says so (user `~/.claude/settings.json`, then the folder's
+  `.claude/settings.json` and `.claude/settings.local.json`; later wins) and
+  `~/.claude/plugins/installed_plugins.json` has an install for it (one for this project if
+  present, else the user-wide one). Servers come from the plugin's `.mcp.json` (either
+  `{"mcpServers": {…}}` or the servers directly; both formats ship in the official
+  marketplace) and from `mcpServers` in its `.claude-plugin/plugin.json` (inline, a path or
+  a list of paths). `${CLAUDE_PLUGIN_ROOT}` is replaced by the install folder. Confirmed
+  with `claude mcp list` on a throwaway `CLAUDE_CONFIG_DIR`: the Figma plugin shows up as
+  `plugin:figma:figma`, and `enabledPlugins: false` in a project's settings hides it. (Claude
+  ignores plugins its marketplace doesn't list; harness doesn't check that.)
 - **Codex** (checked with `codex mcp list`, 0.167.1, throwaway `CODEX_HOME`):
   `$CODEX_HOME/config.toml` (default `~/.codex`), plus `.codex/config.toml` in every folder
   from the git root down to the session's folder, **only if the project is trusted**
@@ -261,8 +273,9 @@ increasing precedence. Nothing outside the adapters knows these paths.
   root down to the folder. `{env:VAR}` expanded. An entry that is only `{"enabled": false}`
   switches off a server defined in an earlier file.
 - **Custom tools** have no MCP config.
-- **Not read (on purpose, for now):** Claude's enterprise `managed-mcp.json` and
-  plugin-provided servers, Claude Desktop, Gemini extensions and system settings,
+- **Not read (on purpose, for now):** Claude's enterprise `managed-mcp.json`, the
+  connectors attached to your claude.ai account (Claude fetches those from the account, they
+  aren't in any file), Claude Desktop, Gemini extensions and system settings,
   `OPENCODE_CONFIG_CONTENT`, OpenCode `{file:…}` substitution, Codex `http_headers_helper`.
   Claude project servers waiting for approval are listed like approved ones (approval lives
   in several settings files; only explicit rejections are honoured).

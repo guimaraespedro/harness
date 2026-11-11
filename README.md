@@ -45,7 +45,10 @@ cargo install --path crates/harness
    - `✗ failing` — with the error underneath,
    - `– off` — switched off in that tool's config (not checked).
 
-   Compare with `claude mcp list` / `codex mcp list`: the same servers, the same tool counts.
+   Servers that come with Claude Code plugins show up as `plugin:<plugin>:<server>` (e.g.
+   `plugin:figma:figma`), as in Claude. Compare with `claude mcp list` / `codex mcp list`:
+   the same servers, except the connectors attached to your claude.ai account (`claude.ai
+   Gmail` etc.), which aren't stored in any file harness can read.
    `harness mcp --tools` also lists each server's tools.
 
 2. **A deliberately broken server shows ✗ with its error.** In a throwaway folder (this
