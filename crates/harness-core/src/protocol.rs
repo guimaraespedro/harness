@@ -6,6 +6,7 @@
 //! the agent's terminal output. Resizes for an attached session are sent on a separate
 //! connection as a `Resize` request.
 
+use crate::mcp::McpReport;
 use crate::session::{ScreenSnapshot, SessionInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,12 +60,24 @@ pub enum Request {
         /// The hook's stdin, as the CLI wrote it.
         payload: String,
     },
+    /// MCP servers configured for sessions' folders plus `folders`, with their health.
+    /// Servers not checked yet get checked in the background.
+    Mcp {
+        #[serde(default)]
+        folders: Vec<PathBuf>,
+        /// Re-run every health check now.
+        #[serde(default)]
+        refresh: bool,
+    },
     Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    Mcp {
+        report: McpReport,
+    },
     Pong {
         version: String,
         pid: u32,

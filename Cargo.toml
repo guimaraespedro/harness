@@ -13,6 +13,7 @@ harness-core = { path = "crates/harness-core" }
 harness-daemon = { path = "crates/harness-daemon" }
 harness-adapters = { path = "crates/harness-adapters" }
 harness-tui = { path = "crates/harness-tui" }
+harness-mcp = { path = "crates/harness-mcp" }
 
 anyhow = "1"
 thiserror = "2"
@@ -35,3 +36,6 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 insta = "1"
 sha2 = "0.10"
 toml = "0.8"
+rmcp = { version = "3.9", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
+futures = "0.3"

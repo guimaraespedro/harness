@@ -11,11 +11,19 @@
 //! `question.asked` (waiting), `permission.replied` / `question.replied` /
 //! `question.rejected` (running again). Events from sub-agent sessions (sessions with a
 //! parent) are ignored, so a sub-agent finishing doesn't mark the session done.
+//!
+//! MCP servers (read-only): the `mcp` key of the global config
+//! (`~/.config/opencode/{config.json,opencode.json,opencode.jsonc}`, plus `$OPENCODE_CONFIG`)
+//! and of `opencode.json(c)` / `.opencode/opencode.json(c)` in each folder from the git root
+//! down to the session's folder. Later files win. `{env:VAR}` in values is expanded.
 
+use crate::mcp_util::dirs_down_to;
+use crate::mcp_util::{json_source, map_strings, read_json, str_field, string_list, string_map};
 use harness_core::{
     program_override, Adapter, LaunchOpts, SessionHook, SpawnSpec, Status, StatusEvent,
 };
-use serde_json::Value;
+use harness_core::{McpConfigSource, McpContext, McpScope, McpServerConfig, McpTransport};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
@@ -71,6 +79,130 @@ impl Adapter for OpenCode {
         };
         Ok(ev.with_native_id(field("sessionID")))
     }
+
+    fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
+        mcp_sources(ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// MCP config
+
+fn mcp_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
+    let global = ctx
+        .var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.home.join(".config"))
+        .join("opencode");
+    let mut files: Vec<(PathBuf, McpScope)> = ["config.json", "opencode.json", "opencode.jsonc"]
+        .iter()
+        .map(|f| (global.join(f), McpScope::User))
+        .collect();
+    if let Some(custom) = ctx.var("OPENCODE_CONFIG") {
+        files.push((PathBuf::from(custom), McpScope::User));
+    }
+    for dir in dirs_down_to(&ctx.cwd, Some(ctx.project_root())) {
+        for base in [dir.clone(), dir.join(".opencode")] {
+            if base == global {
+                continue;
+            }
+            for f in ["opencode.json", "opencode.jsonc"] {
+                files.push((base.join(f), McpScope::Project));
+            }
+        }
+    }
+
+    let mut out: Vec<McpConfigSource> = Vec::new();
+    for (file, scope) in files {
+        match read_json(&file) {
+            None => {}
+            Some(Err(e)) => {
+                let mut src = McpConfigSource::new("opencode", &file, scope);
+                src.error = Some(e);
+                out.push(src);
+            }
+            Some(Ok(v)) => {
+                // `{"enabled": false}` without a type switches off a server defined in an
+                // earlier file.
+                let mut toggles = Vec::new();
+                let src = json_source("opencode", &file, scope, v.get("mcp"), |n, e| {
+                    if !e.contains_key("type") && e.contains_key("enabled") {
+                        toggles.push((n.to_string(), e["enabled"].as_bool().unwrap_or(true)));
+                        return None;
+                    }
+                    Some(mcp_server(n, e, ctx))
+                });
+                for (name, on) in toggles {
+                    for s in out.iter_mut().flat_map(|s| s.servers.iter_mut()) {
+                        if s.name == name {
+                            s.enabled = on;
+                        }
+                    }
+                }
+                out.push(src);
+            }
+        }
+    }
+    out
+}
+
+fn mcp_server(name: &str, e: &Map<String, Value>, ctx: &McpContext) -> McpServerConfig {
+    let transport = match str_field(e, "type") {
+        Some("local") => {
+            let mut cmd = string_list(e.get("command"));
+            if cmd.is_empty() {
+                McpTransport::Invalid {
+                    reason: "no command".into(),
+                }
+            } else {
+                McpTransport::Stdio {
+                    command: cmd.remove(0),
+                    args: cmd,
+                    env: string_map(e.get("environment")),
+                    cwd: None,
+                }
+            }
+        }
+        Some("remote") => match str_field(e, "url") {
+            Some(url) => McpTransport::Http {
+                url: url.into(),
+                headers: string_map(e.get("headers")),
+            },
+            None => McpTransport::Invalid {
+                reason: "no url".into(),
+            },
+        },
+        other => McpTransport::Invalid {
+            reason: format!("unknown type `{}`", other.unwrap_or("")),
+        },
+    };
+    McpServerConfig {
+        name: name.into(),
+        transport: map_strings(transport, |s| expand_env_refs(s, ctx)),
+        enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+    }
+}
+
+/// OpenCode's `{env:VAR}` substitution (unset = empty).
+fn expand_env_refs(s: &str, ctx: &McpContext) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find("{env:") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        match after.find('}') {
+            Some(end) => {
+                out.push_str(ctx.var(&after[..end]).unwrap_or(""));
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[pos..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn with_plugin(args: Vec<String>, opts: &LaunchOpts) -> SpawnSpec {

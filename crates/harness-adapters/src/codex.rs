@@ -16,12 +16,20 @@
 //! Hooks used: `SessionStart` (idle; captures the session UUID for `codex resume`),
 //! `UserPromptSubmit` (running), `PermissionRequest` (waiting), `PostToolUse` (running
 //! again after an approval), `Stop` (done), `Interrupt` (idle: Esc pressed).
+//!
+//! MCP servers (read-only): `[mcp_servers.*]` in `$CODEX_HOME/config.toml` (user scope)
+//! and in `.codex/config.toml` in every folder from the git root down to the session's
+//! folder, which Codex only reads when the project is trusted (`projects."<path>"
+//! .trust_level = "trusted"`). Deeper files win. Checked with `codex mcp list` (0.167.1).
 
+use crate::mcp_util::{dirs_down_to, json_source, str_field, string_list, string_map};
 use harness_core::{
-    program_override, Adapter, LaunchOpts, SessionHook, SpawnSpec, Status, StatusEvent,
+    program_override, Adapter, LaunchOpts, McpConfigSource, McpContext, McpScope, McpServerConfig,
+    McpTransport, SessionHook, SpawnSpec, Status, StatusEvent,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 /// Hook events we register, with Codex's key label for each (used in trust-state keys).
 const EVENTS: &[(&str, &str)] = &[
@@ -74,6 +82,109 @@ impl Adapter for Codex {
             _ => StatusEvent::default(),
         };
         Ok(ev.with_native_id(field("session_id")))
+    }
+
+    fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
+        mcp_sources(ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// MCP config
+
+fn read_toml(path: &Path) -> Option<Result<Value, String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("can't read it: {e}"))),
+    };
+    Some(
+        toml::from_str::<toml::Value>(&text)
+            .map_err(|e| format!("not valid TOML: {}", e.message()))
+            .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string())),
+    )
+}
+
+fn toml_source(path: &Path, scope: McpScope, ctx: &McpContext) -> Option<(McpConfigSource, Value)> {
+    match read_toml(path)? {
+        Err(e) => {
+            let mut src = McpConfigSource::new("codex", path, scope);
+            src.error = Some(e);
+            Some((src, Value::Null))
+        }
+        Ok(cfg) => {
+            let src = json_source("codex", path, scope, cfg.get("mcp_servers"), |n, e| {
+                Some(mcp_server(n, e, ctx))
+            });
+            Some((src, cfg))
+        }
+    }
+}
+
+fn mcp_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
+    let codex_home = ctx
+        .var("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.home.join(".codex"));
+    let user_file = codex_home.join("config.toml");
+    let mut out = Vec::new();
+    let mut trusted = false;
+    let root = ctx.project_root().to_path_buf();
+    if let Some((src, cfg)) = toml_source(&user_file, McpScope::User, ctx) {
+        let projects = cfg.get("projects");
+        trusted = dirs_down_to(&ctx.cwd, Some(&root)).iter().any(|d| {
+            projects
+                .and_then(|p| p.get(d.to_string_lossy().as_ref()))
+                .and_then(|p| p.get("trust_level"))
+                .and_then(Value::as_str)
+                == Some("trusted")
+        });
+        out.push(src);
+    }
+    if trusted {
+        for dir in dirs_down_to(&ctx.cwd, Some(&root)) {
+            let file = dir.join(".codex").join("config.toml");
+            if file == user_file {
+                continue;
+            }
+            out.extend(toml_source(&file, McpScope::Project, ctx).map(|(s, _)| s));
+        }
+    }
+    out
+}
+
+fn mcp_server(name: &str, e: &Map<String, Value>, ctx: &McpContext) -> McpServerConfig {
+    let transport = if let Some(url) = str_field(e, "url") {
+        let mut headers = string_map(e.get("http_headers"));
+        // Header name -> environment variable holding its value.
+        for (header, var) in string_map(e.get("env_http_headers")) {
+            if let Some(v) = ctx.var(&var) {
+                headers.insert(header, v.into());
+            }
+        }
+        if let Some(v) = str_field(e, "bearer_token_env_var").and_then(|var| ctx.var(var)) {
+            headers.insert("Authorization".into(), format!("Bearer {v}"));
+        }
+        McpTransport::Http {
+            url: url.into(),
+            headers,
+        }
+    } else if let Some(cmd) = str_field(e, "command") {
+        McpTransport::Stdio {
+            command: cmd.into(),
+            args: string_list(e.get("args")),
+            env: string_map(e.get("env")),
+            cwd: str_field(e, "cwd").map(PathBuf::from),
+        }
+    } else {
+        McpTransport::Invalid {
+            reason: "neither `command` nor `url`".into(),
+        }
+    };
+    McpServerConfig {
+        name: name.into(),
+        transport,
+        enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
     }
 }
 

@@ -1,6 +1,7 @@
 //! The adapter interface: everything CLI-specific lives behind this trait (implemented in
-//! `harness-adapters`). MCP methods arrive in M3.
+//! `harness-adapters`).
 
+use crate::mcp::{McpConfigSource, McpContext};
 use crate::session::Status;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -185,6 +186,14 @@ pub trait Adapter: Send + Sync {
     /// Turn a hook payload (what the CLI wrote to the hook's stdin) into a status event.
     fn parse_hook(&self, _payload: &[u8]) -> anyhow::Result<StatusEvent> {
         anyhow::bail!("{} does not send hook events", self.id())
+    }
+
+    /// The MCP servers this CLI would load for a session in `ctx.cwd`: every config file
+    /// it reads (user and project scopes), in increasing precedence (a later source's
+    /// server replaces an earlier one with the same name). Files that don't exist are left
+    /// out. Read-only: never edits anything.
+    fn mcp_sources(&self, _ctx: &McpContext) -> Vec<McpConfigSource> {
+        Vec::new()
     }
 }
 

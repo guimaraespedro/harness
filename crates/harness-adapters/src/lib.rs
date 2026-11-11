@@ -5,6 +5,7 @@ pub mod claude;
 pub mod codex;
 pub mod custom;
 pub mod gemini;
+pub mod mcp_util;
 pub mod opencode;
 
 use harness_core::Adapter;
@@ -40,6 +41,10 @@ impl Registry {
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Adapter>> {
         self.adapters.iter().find(|a| a.id() == id).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<dyn Adapter>> {
+        self.adapters.clone()
     }
 
     pub fn ids(&self) -> Vec<String> {

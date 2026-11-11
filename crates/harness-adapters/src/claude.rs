@@ -3,11 +3,20 @@
 //! Status comes from Claude Code hooks, written to `.claude/settings.local.json` in the
 //! session's folder (Claude's own per-user, git-ignored settings file). Every other key in
 //! that file is left untouched, and our entries are removed again when the session ends.
+//!
+//! MCP servers (read-only): user scope in `~/.claude.json` (`mcpServers`), project scope
+//! in `.mcp.json` in the session's folder and every folder above it, and local scope in
+//! `~/.claude.json` under `projects["<git root>"].mcpServers`. Precedence: local > project >
+//! user. Checked against Claude Code 2.1.322.
 
+use crate::mcp_util::{dirs_down_to, expand_vars, json_source, map_strings, read_json};
+use crate::mcp_util::{str_field, string_list, string_map};
 use harness_core::{
-    program_override, Adapter, HookGuard, HookTarget, LaunchOpts, SpawnSpec, Status, StatusEvent,
+    program_override, Adapter, HookGuard, HookTarget, LaunchOpts, McpConfigSource, McpContext,
+    McpScope, McpServerConfig, McpTransport, SpawnSpec, Status, StatusEvent,
 };
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -79,6 +88,139 @@ impl Adapter for Claude {
 
     fn parse_hook(&self, payload: &[u8]) -> anyhow::Result<StatusEvent> {
         parse(payload)
+    }
+
+    fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
+        mcp_sources(ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// MCP config
+
+/// `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`.
+fn user_config_file(ctx: &McpContext) -> PathBuf {
+    match ctx.var("CLAUDE_CONFIG_DIR") {
+        Some(dir) => Path::new(dir).join(".claude.json"),
+        None => ctx.home.join(".claude.json"),
+    }
+}
+
+fn mcp_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
+    let user_file = user_config_file(ctx);
+    let mut user = None;
+    let mut local = None;
+    // Servers turned off with `/mcp` (any scope) / project servers the user rejected.
+    let mut disabled: BTreeSet<String> = BTreeSet::new();
+    let mut rejected: BTreeSet<String> = BTreeSet::new();
+    match read_json(&user_file) {
+        None => {}
+        Some(Err(e)) => {
+            let mut src = McpConfigSource::new("claude", &user_file, McpScope::User);
+            src.error = Some(e);
+            user = Some(src);
+        }
+        Some(Ok(cfg)) => {
+            user = Some(json_source(
+                "claude",
+                &user_file,
+                McpScope::User,
+                cfg.get("mcpServers"),
+                |n, e| Some(mcp_server(n, e, ctx)),
+            ));
+            // Claude keys per-project state by the git root.
+            let root = ctx.project_root().to_string_lossy().into_owned();
+            if let Some(proj) = cfg.get("projects").and_then(|p| p.get(&root)) {
+                disabled.extend(string_list(proj.get("disabledMcpServers")));
+                rejected.extend(string_list(proj.get("disabledMcpjsonServers")));
+                let src = json_source(
+                    "claude",
+                    &user_file,
+                    McpScope::Local,
+                    proj.get("mcpServers"),
+                    |n, e| Some(mcp_server(n, e, ctx)),
+                );
+                if !src.servers.is_empty() || src.error.is_some() {
+                    local = Some(src);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<McpConfigSource> = user.into_iter().collect();
+    for dir in dirs_down_to(&ctx.cwd, None) {
+        let file = dir.join(".mcp.json");
+        match read_json(&file) {
+            None => {}
+            Some(Err(e)) => {
+                let mut src = McpConfigSource::new("claude", &file, McpScope::Project);
+                src.error = Some(e);
+                out.push(src);
+            }
+            Some(Ok(v)) => {
+                let mut src = json_source(
+                    "claude",
+                    &file,
+                    McpScope::Project,
+                    v.get("mcpServers"),
+                    |n, e| Some(mcp_server(n, e, ctx)),
+                );
+                // Rejected project servers aren't loaded at all.
+                src.servers.retain(|s| !rejected.contains(&s.name));
+                out.push(src);
+            }
+        }
+    }
+    out.extend(local);
+    for src in &mut out {
+        for s in &mut src.servers {
+            if disabled.contains(&s.name) {
+                s.enabled = false;
+            }
+        }
+    }
+    out
+}
+
+fn mcp_server(name: &str, e: &Map<String, Value>, ctx: &McpContext) -> McpServerConfig {
+    let kind = str_field(e, "type").unwrap_or(if e.contains_key("url") {
+        "http"
+    } else {
+        "stdio"
+    });
+    let url = || str_field(e, "url").map(String::from);
+    let headers = || string_map(e.get("headers"));
+    let transport = match (kind, url()) {
+        ("stdio", _) => match str_field(e, "command") {
+            Some(cmd) => McpTransport::Stdio {
+                command: cmd.into(),
+                args: string_list(e.get("args")),
+                env: string_map(e.get("env")),
+                cwd: None,
+            },
+            None => McpTransport::Invalid {
+                reason: "no command".into(),
+            },
+        },
+        ("http", Some(url)) => McpTransport::Http {
+            url,
+            headers: headers(),
+        },
+        ("sse", Some(url)) => McpTransport::Sse {
+            url,
+            headers: headers(),
+        },
+        ("http" | "sse", None) => McpTransport::Invalid {
+            reason: "no url".into(),
+        },
+        (other, _) => McpTransport::Invalid {
+            reason: format!("server type `{other}` isn't supported by harness"),
+        },
+    };
+    McpServerConfig {
+        name: name.into(),
+        transport: map_strings(transport, |s| expand_vars(s, ctx, false)),
+        enabled: true,
     }
 }
 

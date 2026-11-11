@@ -15,9 +15,16 @@
 //! environment, so the session id and token are passed as arguments in the generated file
 //! (which lives in harness's private folder). In folders Gemini doesn't trust, it skips all
 //! hooks; harness then falls back to output activity.
+//!
+//! MCP servers (read-only): `mcpServers` in `~/.gemini/settings.json` (user) and
+//! `<folder>/.gemini/settings.json` (project; wins over user). `mcp.excluded` /
+//! `mcp.allowed` turn servers off. `$VAR` / `${VAR}` in values are expanded, as Gemini does.
 
+use crate::mcp_util::{expand_vars, json_source, map_strings, read_json};
+use crate::mcp_util::{str_field, string_list, string_map};
 use harness_core::{
-    program_override, Adapter, LaunchOpts, SessionHook, SpawnSpec, Status, StatusEvent,
+    program_override, Adapter, LaunchOpts, McpConfigSource, McpContext, McpScope, McpServerConfig,
+    McpTransport, SessionHook, SpawnSpec, Status, StatusEvent,
 };
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -88,6 +95,94 @@ impl Adapter for Gemini {
             _ => StatusEvent::default(),
         };
         Ok(ev.with_native_id(field("session_id")))
+    }
+
+    fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
+        mcp_sources(ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// MCP config
+
+fn mcp_sources(ctx: &McpContext) -> Vec<McpConfigSource> {
+    let user_file = ctx.home.join(".gemini").join("settings.json");
+    let project_file = ctx.cwd.join(".gemini").join("settings.json");
+    let mut files = vec![(user_file.clone(), McpScope::User)];
+    if project_file != user_file {
+        files.push((project_file, McpScope::Project));
+    }
+    let mut out = Vec::new();
+    let mut excluded = Vec::new();
+    let mut allowed: Option<Vec<String>> = None;
+    for (file, scope) in files {
+        match read_json(&file) {
+            None => {}
+            Some(Err(e)) => {
+                let mut src = McpConfigSource::new("gemini", &file, scope);
+                src.error = Some(e);
+                out.push(src);
+            }
+            Some(Ok(v)) => {
+                let mcp = v.get("mcp");
+                excluded.extend(string_list(mcp.and_then(|m| m.get("excluded"))));
+                if let Some(a) = mcp.and_then(|m| m.get("allowed")).filter(|a| a.is_array()) {
+                    allowed = Some(string_list(Some(a)));
+                }
+                out.push(json_source(
+                    "gemini",
+                    &file,
+                    scope,
+                    v.get("mcpServers"),
+                    |n, e| Some(mcp_server(n, e, ctx)),
+                ));
+            }
+        }
+    }
+    for s in out.iter_mut().flat_map(|src| src.servers.iter_mut()) {
+        let not_allowed = allowed.as_ref().is_some_and(|a| !a.contains(&s.name));
+        if excluded.contains(&s.name) || not_allowed {
+            s.enabled = false;
+        }
+    }
+    out
+}
+
+fn mcp_server(name: &str, e: &Map<String, Value>, ctx: &McpContext) -> McpServerConfig {
+    let headers = || string_map(e.get("headers"));
+    let transport = if let Some(url) = str_field(e, "httpUrl") {
+        McpTransport::Http {
+            url: url.into(),
+            headers: headers(),
+        }
+    } else if let Some(url) = str_field(e, "url") {
+        // `url` is SSE unless `type` says otherwise.
+        match str_field(e, "type") {
+            Some("http") => McpTransport::Http {
+                url: url.into(),
+                headers: headers(),
+            },
+            _ => McpTransport::Sse {
+                url: url.into(),
+                headers: headers(),
+            },
+        }
+    } else if let Some(cmd) = str_field(e, "command") {
+        McpTransport::Stdio {
+            command: cmd.into(),
+            args: string_list(e.get("args")),
+            env: string_map(e.get("env")),
+            cwd: str_field(e, "cwd").map(PathBuf::from),
+        }
+    } else {
+        McpTransport::Invalid {
+            reason: "neither `command`, `url` nor `httpUrl`".into(),
+        }
+    };
+    McpServerConfig {
+        name: name.into(),
+        transport: map_strings(transport, |s| expand_vars(s, ctx, true)),
+        enabled: true,
     }
 }
 

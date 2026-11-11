@@ -1,6 +1,7 @@
 //! Shared types for harness: sessions, the daemon protocol, the adapter trait and paths.
 
 pub mod adapter;
+pub mod mcp;
 pub mod paths;
 pub mod protocol;
 pub mod session;
@@ -8,6 +9,10 @@ pub mod session;
 pub use adapter::{
     program_override, shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, SessionHook,
     SpawnSpec, StatusEvent,
+};
+pub use mcp::{
+    McpConfigSource, McpContext, McpHealth, McpReport, McpScope, McpServerConfig, McpServerInfo,
+    McpTransport,
 };
 pub use protocol::{Request, Response};
 pub use session::{format_age, ScreenSnapshot, SessionInfo, SessionState, Status};
