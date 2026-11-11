@@ -17,6 +17,86 @@ The binary is `target/release/harness`. To use it as plain `harness` from anywhe
 cargo install --path crates/harness
 ```
 
+## How to try it — M2: any AI tool
+
+**Before you start (once):** stop the old background process and install the new build.
+This ends any sessions that are still running.
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+```
+
+1. **Start one Claude and one Codex session** in the same project folder:
+
+   ```sh
+   cd ~/some/project
+   harness new claude --detach --name claude
+   harness new codex  --detach --name codex -- -a untrusted
+   harness
+   ```
+
+   (`-- -a untrusted` is passed to Codex and makes it ask before running commands, so you
+   can see "waiting".) Both show up in the dashboard, side by side. (If Codex has never been used in this
+   folder, its preview shows Codex asking whether to trust the folder: attach with `Enter`,
+   answer it, `Ctrl-]`.)
+
+2. **Give both work, then leave them.** Attach to `codex` (`Enter`), ask something that
+   needs approval, e.g. *"run the shell command `touch harness-test.txt`"*. Press `Ctrl-]`
+   right after sending it. Attach to `claude`, ask *"what is 2+2? answer in one
+   word"*, `Ctrl-]` straight away.
+
+3. **Check the acceptance:** without attaching, the dashboard shows
+   - `! codex` with `⚠` — waiting for your approval (sorted to the top),
+   - `◐ claude` — done, unread,
+   - `●` while either one is still thinking.
+
+   Approve Codex's request (`Enter`, approve, `Ctrl-]`): `codex` goes back to `●` while it
+   works and then `◐`/`○`. `harness ls` shows the same as text.
+
+4. **Your config files are untouched.** Codex's status hooks are passed on its command line
+   when harness starts it. Nothing is written to `~/.codex/` or to your project. You won't
+   see Codex's "Hooks need review" prompt either: harness tells Codex to trust exactly its own
+   hooks and nothing else.
+
+5. **Gemini CLI and OpenCode** (if you have them) work the same way:
+
+   ```sh
+   harness new gemini --detach
+   harness new opencode --detach
+   ```
+
+   Their status hooks go into a private file under `~/.harness/run/` that's deleted when the
+   session ends; your `.gemini/` and OpenCode config aren't touched. (Gemini skips hooks in
+   folders it doesn't trust; the dot then shows activity instead — `●` while output is
+   changing.)
+
+6. **Model and first prompt** work for every tool, in its own syntax:
+
+   ```sh
+   harness new codex --model gpt-5.5 --prompt "explain this repo in 3 bullets"
+   harness new claude -m opus -p "list the TODOs in this folder"
+   ```
+
+7. **Your own tools:** add them to `~/.harness/config.json`, e.g.
+
+   ```json
+   {
+     "tools": {
+       "aider": {
+         "command": "aider",
+         "args": ["--no-auto-commits"],
+         "model_args": ["--model", "{model}"],
+         "prompt_args": ["--message", "{prompt}"],
+         "resume_args": ["--restore-chat-history"]
+       }
+     }
+   }
+   ```
+
+   Then `harness new aider`. Only `command` is required. Custom tools show `●` while they
+   print output and `○` when quiet (they can't report waiting/done).
+
 ## How to try it — M1: the dashboard
 
 **Before you start (once):** if you tried M0, stop the old background process and install
@@ -115,7 +195,7 @@ cargo install --path crates/harness
 
 Extras:
 
-- `harness new claude -- --model opus` passes everything after `--` to the tool.
+- `harness new claude -- --verbose` passes everything after `--` to the tool.
 - `harness new claude --detach` starts it in the background and just prints the id.
 - `harness new claude --name fix-login` gives the session a name you can attach by.
 - `harness daemon --stop` stops the background process **and ends all sessions**.
