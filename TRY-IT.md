@@ -3,6 +3,58 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M6: plain terminals
+
+**Before you start (once):** stop the old background process and install the new build.
+This ends any sessions that are still running. (They stay listed; Enter resumes them.)
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+```
+
+1. **Open a terminal.** In a project folder run `harness` and press **`t`**. The right pane
+   becomes your usual shell (your zsh prompt, in the project's folder) and you're typing
+   into it straight away (thick cyan border, `✎ TYPING`). On the left, below the agents,
+   there's a **`─ terminals ─`** heading with `❯ <folder name>   zsh`.
+
+2. **Use it.** Run `git status`, then `sleep 30; echo done`.
+
+3. **Switch to an agent and back.** `Ctrl-]`, `↑` to an agent, Enter, type something to
+   it. Then `Ctrl-]`, `↓` to the terminal, Enter: your `git status` is still there, and
+   `done` appears once the 30 seconds are up. You get no notification or bell when a
+   terminal's command finishes, and terminals never move up the list.
+
+4. **Full-screen programs and colours.** In the terminal run `vim README.md`: it fills the
+   pane, the cursor moves with the arrow keys, `:q` brings your prompt back. `ls -G` shows
+   folders in colour, and `git log` shows coloured commits (`q` leaves it). Press
+   `Ctrl-]` then `f` for full screen, `Ctrl-]` to come back.
+
+5. **It survives closing the dashboard.** Press `Ctrl-]`, then `q`. Run `harness` again:
+   the terminal is still listed; Enter and its history is all there.
+
+6. **From the command line.** `harness new shell` opens a terminal in the current folder
+   and attaches to it. `Ctrl-]` detaches; `harness ls` lists it with the status `alive`;
+   `harness attach <id>` (the id from `harness ls`) goes back in.
+
+7. **Rename, filter, kill.** `r` renames it (the default name is the folder's name).
+   `/zsh` or `/terminal` filters the list down to terminals. The MCP bar under a terminal
+   says *"a terminal has no MCP servers"*.
+
+8. **When the shell ends.** Type `exit` in a terminal. The dashboard says
+   *"<name>: the shell exited (x removes it)"* and its `❯` turns grey. Now `x` removes it
+   at once, without asking (Enter would start a new shell in it instead).
+
+9. **After a restart.** Open a terminal and run `echo hello`. Quit the dashboard
+   (`Ctrl-]`, `q`), run `harness daemon --stop` (as after an update), then `harness`. The terminal is back by itself: a new shell in
+   the same folder, with the old output above a grey `── new shell ──` line. Anything
+   that was running in it (a dev server) was stopped and has to be started again.
+
+10. **Acceptance:** from the dashboard press `t`, run `git status` and
+    `sleep 30; echo done`, switch to an agent and type into it, switch back: the terminal
+    still has your history. Close the dashboard, reopen it: the terminal is still there.
+    `vim`, `ls -G` and `git log` look as they do in a normal iTerm2 tab.
+
 ## How to try it — M5: one screen
 
 **Before you start (once):** stop the old background process and install the new build.

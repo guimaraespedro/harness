@@ -521,3 +521,71 @@ increasing precedence. Nothing outside the adapters knows these paths.
 - The fake agent learned `keys` (prints the raw bytes it receives), `size`, `kitty N`,
   `mok N`, `plain`, `mouse`, `colors` and `cpr`, so tests check exact byte forwarding,
   sizes, keyboard modes, rendering and the cursor-position answer end to end.
+
+## M6
+
+### Which shell
+
+- **`$SHELL` of the terminal that asked for it** (the environment `harness` / the dashboard
+  was started from), else the daemon's own `$SHELL`, else `/bin/zsh`. An empty `$SHELL`
+  counts as unset. `HARNESS_SHELL_BIN` overrides it (tests use it to run a clean `/bin/sh`).
+- **Run as a login shell (`-l`)**, like a new tab in iTerm2 or Terminal.app, so your
+  `.zprofile` / `.zshrc`, `PATH` and prompt are what you're used to. It starts in the
+  project's folder (the selected tab, or the folder `harness new shell` was run in).
+- The tool's id is `shell` (`harness new shell`); in the `n` dialog it's called
+  "terminal" and listed after the agents, with no model or first-prompt rows (they're
+  shown as `—` so the dialog doesn't change size). Asking for a model or prompt on the
+  command line is an error.
+
+### What a terminal is (and isn't)
+
+- **A session like any other** (same daemon, PTY, scrollback, attach, pane, `f`, rename,
+  kill, filter), marked as kind `terminal` (stored in the database; older sessions are all
+  agents). `harness ls` and `ls --json` show it, with `alive` as its status.
+- **No status hooks, no "needs me", no bells, no notifications.** Nothing is installed in
+  the folder, hook events for a terminal are ignored, and the only state is alive or
+  ended. Terminals get no `HARNESS_SESSION_ID` / hook token in their environment, so an
+  agent you start by hand inside one can't report its status as the terminal's.
+- **No MCP servers:** left out of the MCP report; the MCP bar says "a terminal has no MCP
+  servers".
+- **Name:** the folder's name, and it stays that way (no auto-title from the first line
+  typed). Two terminals in the same folder get the same name; `r` renames.
+
+### The list
+
+- **Under their own "─ terminals ─" heading** below the agents of the same project, with a
+  `❯` marker instead of a status dot (bold while the shell runs, grey once it has ended),
+  **oldest first** so they don't jump around. The tool column shows the shell's name
+  (`zsh`), the age column how long it's been open. Arrows step over the heading.
+- The filter also matches the shell's name or the word "terminal".
+- The preview header shows the shell and folder (`zsh · ~/hevy · …`).
+
+### Keys
+
+- **`t`** opens a terminal in the selected project and focuses it in the pane straight
+  away (whatever `"enter"` says), at the pane's size. If it can't start, the reason shows
+  on the key bar.
+- **`x` on an ended terminal removes it without asking** (nothing to lose); on a live one it
+  asks first, as for agents.
+- **Enter on an ended terminal** (key bar: `⏎ new shell`) starts a new shell in it.
+
+### When the shell ends or the daemon restarts
+
+- **`exit`** (or the shell dying) marks the session ended (`exited (N)`); the dashboard
+  says "<name>: the shell exited (x removes it)". Ended terminals, like ended agents, are
+  not listed again after a daemon restart.
+- **A shell can't be resumed**, so a terminal that was open when the daemon stopped comes
+  back **on its own** when the daemon starts again (agents wait for you, since resuming one
+  costs money): a fresh shell in the same folder, with the daemon's environment.
+- **Old output stays above the new shell.** The new shell's screen starts with the old
+  scrollback and screen as plain coloured lines, then a dim `── new shell ──` line. Anything
+  full-screen that was open (vim) is shown as if it had quit, and no input modes, cursor
+  style or half-written escape sequence carry over into the new shell. The same happens when
+  an ended terminal is started again (Enter / `harness attach`).
+
+### Tests
+
+- End-to-end tests run `/bin/sh` (via `HARNESS_SHELL_BIN`) with `ENV` pointing at a file
+  that sets a `$ ` prompt, so they don't depend on anyone's shell setup. They type commands
+  whose output differs from what's typed (`echo hi-$((6*7))` → `hi-42`). zsh and vim were
+  checked by hand (not in the test suite: that would depend on the machine's `.zshrc`).
