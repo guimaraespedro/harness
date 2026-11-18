@@ -19,6 +19,10 @@ code; they judge the result by using it. So: working software, verified by you, 
   logs (to `~/.harness/logs/`, never to the terminal while the TUI is up).
 - Daemon ⇄ clients: Unix socket at `~/.harness/harness.sock`, newline-delimited JSON
   messages, plus a raw byte stream mode for attach.
+- **Mac app (M7): Tauri 2.** The Rust side talks to the daemon over the same socket (no
+  network listeners; no Tauri plugins that open ports). The UI is plain HTML/CSS/JS, no
+  frontend framework and no npm build step; **xterm.js** (+ its fit addon) vendored as files
+  for the terminal view. Keep logic in Rust and the JS thin so it can be tested.
 
 ## Workspace layout
 
@@ -31,7 +35,10 @@ crates/
   harness-mcp/      MCP config discovery per CLI, health checks (rmcp)
   harness-tui/      ratatui app: dashboard, MCP screen, dialogs; attach passthrough
   harness/          the binary: clap subcommands (dashboard, daemon, new, attach, ls,
-                    hook-event, mcp) wiring the crates together
+                    hook-event, mcp, app) wiring the crates together
+  harness-client/   (M7) socket client shared by the binary and the app (moved out of
+                    harness/src/client.rs)
+  harness-app/      (M7) the Tauri Mac app: Rust commands + ui/ (HTML/CSS/JS, xterm.js)
   fakeagent/        fake agent CLI used only by tests (see below)
 ```
 
@@ -83,6 +90,10 @@ crates/
   client → reattach → assert screen contents survived.
 - For TUI screens, render with ratatui's `TestBackend` and snapshot the buffer with
   `insta`.
+- For the Mac app: test the Rust side (session list model, attach bridge, notifications
+  logic) against the real daemon with the fake agent. Then launch the built app yourself
+  and check it with screenshots: the list, typing into a session, scrolling a long output,
+  the MCP page.
 - At the end of each milestone, write a short "How to try it" section in `README.md` with
   the exact commands the owner should run to check the acceptance criteria.
 

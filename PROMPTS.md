@@ -75,6 +75,31 @@ steps in the README yourself before moving on. If something's off, describe what
 > and daemon restart. Also do a smoke run with real zsh and vim in the pane. Update
 > TRY-IT.md "How to try it" for M6 and commit.
 
+## M6 (finish)
+
+> Read SPEC.md and CLAUDE.md. M6 part 1 is committed (see the last commit message for what's
+> left). Finish M6: the integration tests with a clean `/bin/sh`, the zsh + vim smoke run,
+> DECISIONS.md and TRY-IT.md "How to try it" for M6. Commit.
+
+## M7
+
+> Read SPEC.md and CLAUDE.md. M0–M6 are done. Build milestone M7: the Mac app, with Tauri 2
+> as described in CLAUDE.md. First move the socket client into a `harness-client` crate so
+> the binary and the app share it. The app is just another client of the daemon: it starts
+> the daemon if needed, lists sessions grouped by project with live status, and shows the
+> selected session in an xterm.js terminal fed by the normal attach stream (replayed
+> scrollback first, so the trackpad scrolls back through history). Typing goes to the agent,
+> including the keyboard modes Claude Code and Codex switch on, and the session follows the
+> view's size. Add new session (tool, model, prompt, folder, worktree), new terminal, rename,
+> kill, filter, the MCP page and bar, native notifications that open the session, a Dock
+> badge, and `harness app` to open it. The app and the terminal dashboard must work at the
+> same time on the same sessions, and quitting the app must never stop an agent. Test the
+> Rust side against the real daemon with the fake agent, never a real AI CLI. Then build the
+> app, launch it, and check it with screenshots: the list, typing into a session, scrolling a
+> long output (fake agent `lines 500`), the MCP page. Do a smoke run with real `claude`
+> (start it only, don't send a prompt). Update TRY-IT.md "How to try it" for M7, including how
+> to build and install the app, and commit.
+
 ---
 
 ## When things break

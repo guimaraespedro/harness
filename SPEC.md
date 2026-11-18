@@ -1,8 +1,8 @@
 # harness — product spec
 
-A terminal app that is mission control for my AI coding agents. One screen shows every
-agent session I have open, across projects and AI tools, and every MCP server those tools
-are connected to. Sessions keep running when I close the app.
+Mission control for my AI coding agents, as a terminal app and (from M7) a Mac app. One
+screen shows every agent session I have open, across projects and AI tools, and every MCP
+server those tools are connected to. Sessions keep running when I close the app.
 
 (“harness” is a working name; rename freely.)
 
@@ -21,7 +21,8 @@ are connected to. Sessions keep running when I close the app.
 ## Non-goals (for now)
 
 - Building my own agent or calling model APIs directly. We wrap the existing CLIs.
-- A web or desktop UI. Terminal only.
+- A web or phone UI. The terminal dashboard and the Mac app (M7) are the only UIs, and
+  nothing listens on the network.
 - Multi-user, cloud, accounts.
 
 ## How it works (user's view)
@@ -218,7 +219,64 @@ leaving harness or opening another terminal tab.
   full-screen editor (`vim`) and a colourful command (`ls --color`, `git log`) look correct
   in the pane.
 
-### M7 — later / maybe
+### M7 — Mac app
+The same mission control in a real Mac window, so scrolling, selecting and copying text,
+clicking and notifications all work the way they do in any Mac app. The terminal dashboard
+stays; both show the same live sessions at the same time.
+
+```
+┌─ harness ──────────────────────────────────────────────────────────────────┐
+│ hevy                    ▾ │ fix-login · claude · opus              ● running │
+│  ! migrate-db     claude  │ ┌──────────────────────────────────────────────┐ │
+│  ● fix-login      claude  │ │ ⏺ I added a test for the expired-token case… │ │
+│  ◐ refactor-api   codex   │ │   (the agent's real screen — scroll with the │ │
+│  ○ docs-pass      gemini  │ │    trackpad, select and copy as usual)       │ │
+│  TERMINALS                │ │                                              │ │
+│  ❯ dev-server     zsh     │ │ > _                                          │ │
+│ side-proj               ▸ │ └──────────────────────────────────────────────┘ │
+│                           │ MCP  ✓ github (42)  ✓ trello (18)  ⚠ exa         │
+│ [+ New session] [+ Term]  │                                                  │
+└───────────────────────────┴──────────────────────────────────────────────────┘
+```
+
+- **One window, two halves.** Left: every session, grouped by project (collapsible), "needs
+  me" first, terminals under their own heading, same status dots as the dashboard. Right:
+  the selected session's real screen in a live terminal view (colours, cursor, the agent's
+  own UI), with the MCP bar under it.
+- **Click a session to switch to it.** Typing goes straight to the session on the right; no
+  focus modes and no `Ctrl-]` needed. Agent key combos (Ctrl-C, Esc, Shift-Tab…) reach the
+  agent; ⌘ shortcuts belong to the app.
+- **Scrolling just works:** the trackpad scrolls the session's history (the same last
+  10,000 lines harness keeps today). If the agent uses the mouse itself (e.g. Codex, Claude Code's full-screen
+  views), the agent gets it, like in any terminal. Select text to copy; ⌘V pastes.
+- **Sizing:** the session is sized to the terminal view and follows the window as I resize
+  it. If the same session is also open in the terminal dashboard, the most recent one to
+  open it or resize wins (as today).
+- **Managing sessions** with buttons and right-click, plus shortcuts: ⌘N new session (tool,
+  model, first prompt, folder picker, "in a new worktree" checkbox), ⌘T new terminal in the
+  current project, rename (double-click the name), kill (with a confirm, as in the
+  dashboard; an ended terminal goes without a confirm), filter box at the top of the list
+  (⌘F), ⌘1–⌘9 jump to the nth session, ⌘↑/⌘↓ previous / next session.
+- **MCP page** (button or ⌘M): the same table as the dashboard's MCP screen; click a server
+  for its tools and full error; a "Re-check" button.
+- **Notifications:** native Mac notifications when a session starts waiting for me or
+  finishes (not for the session I'm looking at while the app is in front). Clicking one
+  opens the app on that session. The Dock icon shows how many sessions are waiting for me.
+- **Never lose a session:** the app is just another client. If the daemon isn't running the
+  app starts it; quitting the app, or the app crashing, never stops an agent. Sessions
+  ended or resumed elsewhere show up in the app within a second.
+- **Getting it:** `harness app` opens the app (building/installing it is covered in
+  TRY-IT.md). Mac only for now; nothing listens on the network (the app talks to the daemon
+  over the same local socket as the dashboard).
+- Out of scope for M7: phone/web access, session summaries, quick replies from the list,
+  costs, and anything the terminal dashboard can't do yet.
+- **Accept:** I use only the app for a workday. With 3 sessions open (Claude + Codex + a
+  terminal) I give each a prompt, answer a permission question, scroll back through a long
+  Claude answer with the trackpad and copy part of it, rename one and kill one. I quit the
+  app and reopen it: everything is still running, and the terminal dashboard shows the same
+  sessions with the same status. A notification for a waiting session takes me to it.
+
+### M8 — later / maybe
 - One place to define MCP servers that get synced into every tool.
 - MCP gateway: agents connect through harness so I can see each tool call live.
 - An "orchestrator" session that can list, read and message other sessions.
