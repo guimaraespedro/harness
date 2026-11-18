@@ -70,26 +70,8 @@ pub trait DaemonApi {
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()>;
 }
 
-/// A project = the git repository a session's folder is in, or else the folder itself.
-/// A git worktree counts as its main repository, so worktree sessions share its tab.
-pub fn project_root(cwd: &Path) -> PathBuf {
-    for dir in cwd.ancestors() {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            return dir.to_path_buf();
-        }
-        if git.is_file() {
-            // A worktree: `.git` says `gitdir: <repo>/.git/worktrees/<name>`.
-            let main = std::fs::read_to_string(&git).ok().and_then(|t| {
-                let gitdir = t.strip_prefix("gitdir:")?.trim().to_string();
-                let (repo, _) = gitdir.rsplit_once("/.git/worktrees/")?;
-                Some(PathBuf::from(repo))
-            });
-            return main.unwrap_or_else(|| dir.to_path_buf());
-        }
-    }
-    cwd.to_path_buf()
-}
+pub use harness_core::listing::project_root;
+use harness_core::listing::{display_order, matches_filter, project_name};
 
 pub struct Project {
     pub root: PathBuf,
@@ -167,16 +149,6 @@ pub enum Action {
         id: String,
         delete_worktree: bool,
     },
-}
-
-/// Sort order: needs me first (waiting, then done), then most recent activity.
-fn rank(s: &SessionInfo) -> u8 {
-    match (&s.state, s.status) {
-        (SessionState::Running, Status::Waiting) => 0,
-        (SessionState::Running, Status::Done) => 1,
-        (SessionState::Running, _) => 2,
-        _ => 3,
-    }
 }
 
 impl App {
@@ -384,10 +356,7 @@ impl App {
                 p.waiting |= waiting;
                 continue;
             }
-            let name = root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.display().to_string());
+            let name = project_name(&root);
             out.push(Project {
                 root,
                 name,
@@ -408,16 +377,7 @@ impl App {
             .filter(|s| self.project.as_ref() == Some(&self.root_of(s)))
             .filter(|s| needle.is_empty() || matches_filter(s, &needle))
             .collect();
-        v.sort_by(|a, b| match (a.is_terminal(), b.is_terminal()) {
-            (false, true) => std::cmp::Ordering::Less,
-            (true, false) => std::cmp::Ordering::Greater,
-            (true, true) => (a.created_at, &a.id).cmp(&(b.created_at, &b.id)),
-            (false, false) => (rank(a), std::cmp::Reverse(a.status_since), &a.id).cmp(&(
-                rank(b),
-                std::cmp::Reverse(b.status_since),
-                &b.id,
-            )),
-        });
+        v.sort_by(|a, b| display_order(a, b));
         v
     }
 
@@ -776,19 +736,6 @@ impl App {
             self.sized_for = target;
         }
     }
-}
-
-/// Case-insensitive match on name, tool, id or worktree branch (and, for terminals, the
-/// shell's name or the word "terminal"). `needle` is lowercase.
-fn matches_filter(s: &SessionInfo, needle: &str) -> bool {
-    s.name.to_lowercase().contains(needle)
-        || s.tool.to_lowercase().contains(needle)
-        || (s.is_terminal()
-            && (s.program().to_lowercase().contains(needle) || "terminal".contains(needle)))
-        || s.id.starts_with(needle)
-        || s.worktree
-            .as_ref()
-            .is_some_and(|w| w.branch.to_lowercase().contains(needle))
 }
 
 // ---------------------------------------------------------------------------------------

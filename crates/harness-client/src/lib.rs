@@ -1,0 +1,337 @@
+//! Talking to the harness daemon over its Unix socket: used by the `harness` command line,
+//! the terminal dashboard and the Mac app alike.
+
+use harness_core::paths::Paths;
+use harness_core::protocol::{encode_line, Event};
+use harness_core::{McpReport, Request, Response, ScreenSnapshot, SessionInfo};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub struct Client {
+    pub paths: Paths,
+    /// The `harness` program that runs the daemon (default: this program).
+    daemon_exe: Option<PathBuf>,
+    /// Extra environment for a daemon this client starts.
+    daemon_env: Vec<(String, String)>,
+    /// Start the daemon with only `daemon_env` (not this process's environment).
+    daemon_env_only: bool,
+}
+
+impl Client {
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            daemon_exe: None,
+            daemon_env: Vec::new(),
+            daemon_env_only: false,
+        }
+    }
+
+    /// Start the daemon with `exe daemon` instead of this program (the Mac app isn't the
+    /// `harness` program itself).
+    pub fn with_daemon_exe(mut self, exe: impl Into<PathBuf>) -> Self {
+        self.daemon_exe = Some(exe.into());
+        self
+    }
+
+    /// Extra environment for a daemon this client starts (it gets this process's own
+    /// environment plus these).
+    pub fn with_daemon_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.daemon_env = env;
+        self
+    }
+
+    /// Start the daemon with exactly this environment (the Mac app passes the login
+    /// shell's, not its own bare one).
+    pub fn with_daemon_env_only(mut self, env: Vec<(String, String)>) -> Self {
+        self.daemon_env = env;
+        self.daemon_env_only = true;
+        self
+    }
+
+    pub fn connect(&self) -> std::io::Result<UnixStream> {
+        UnixStream::connect(self.paths.socket())
+    }
+
+    /// The daemon is running (its socket answers).
+    pub fn is_running(&self) -> bool {
+        self.connect().is_ok()
+    }
+
+    /// Connect, starting the daemon in the background first if it isn't running.
+    pub fn connect_or_start(&self) -> anyhow::Result<UnixStream> {
+        if let Ok(s) = self.connect() {
+            return Ok(s);
+        }
+        self.paths.check_socket_path()?;
+        let mut daemon = self.start_daemon()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.connect() {
+                Ok(s) => {
+                    // Reap it in the background (it exits at once if another daemon won the
+                    // race; otherwise it runs until shut down).
+                    std::thread::spawn(move || {
+                        let _ = daemon.wait();
+                    });
+                    return Ok(s);
+                }
+                // Exit status 0 = another daemon won the race to start; keep connecting.
+                Err(e) if matches!(daemon.try_wait(), Ok(Some(st)) if !st.success()) => {
+                    anyhow::bail!(
+                        "the harness daemon failed to start ({e}); see logs in {}",
+                        self.paths.logs_dir().display()
+                    )
+                }
+                Err(e) if Instant::now() > deadline => {
+                    anyhow::bail!(
+                        "the harness daemon did not start ({e}); see logs in {}",
+                        self.paths.logs_dir().display()
+                    )
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+
+    /// Spawn `harness daemon` fully detached from this terminal (own session, no stdio), so
+    /// closing the terminal window (or quitting the app) doesn't take it down.
+    fn start_daemon(&self) -> anyhow::Result<std::process::Child> {
+        let exe = match &self.daemon_exe {
+            Some(exe) => exe.clone(),
+            None => std::env::current_exe()?,
+        };
+        let mut cmd = Command::new(&exe);
+        if self.daemon_env_only {
+            cmd.env_clear();
+        }
+        cmd.arg("daemon")
+            .env(harness_core::paths::HOME_ENV, &self.paths.home)
+            .envs(self.daemon_env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .current_dir("/");
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+            .map_err(|e| anyhow::anyhow!("could not start {} daemon: {e}", exe.display()))
+    }
+
+    /// One request, one response. Starts the daemon if needed when `start` is true.
+    pub fn request(&self, req: &Request, start: bool) -> anyhow::Result<Response> {
+        let mut stream = if start {
+            self.connect_or_start()?
+        } else {
+            self.connect()
+                .map_err(|_| anyhow::anyhow!("the harness daemon is not running"))?
+        };
+        send(&mut stream, req)?;
+        read_response(&mut stream)
+    }
+
+    pub fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+        match self.request(&Request::List, false)? {
+            Response::Sessions { sessions } => Ok(sessions),
+            other => unexpected(other),
+        }
+    }
+
+    pub fn screen(&self, id: &str, scroll: usize) -> anyhow::Result<ScreenSnapshot> {
+        let req = Request::Screen {
+            id: id.into(),
+            scroll,
+        };
+        match self.request(&req, false)? {
+            Response::Screen { screen } => Ok(screen),
+            other => unexpected(other),
+        }
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        let req = Request::Resize {
+            id: id.into(),
+            cols,
+            rows,
+        };
+        expect_ok(self.request(&req, false)?)
+    }
+
+    pub fn rename(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        let req = Request::Rename {
+            id: id.into(),
+            name: name.into(),
+        };
+        expect_ok(self.request(&req, false)?)
+    }
+
+    pub fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {
+        let req = Request::Kill {
+            id: id.into(),
+            delete_worktree,
+        };
+        expect_ok(self.request(&req, false)?)
+    }
+
+    pub fn tools(&self) -> anyhow::Result<Vec<String>> {
+        match self.request(&Request::Tools, false)? {
+            Response::Tools { tools } => Ok(tools),
+            other => unexpected(other),
+        }
+    }
+
+    pub fn mcp(&self, folders: Vec<PathBuf>, refresh: bool) -> anyhow::Result<McpReport> {
+        match self.request(&Request::Mcp { folders, refresh }, false)? {
+            Response::Mcp { report } => Ok(report),
+            other => unexpected(other),
+        }
+    }
+
+    /// Start a session (a `Request::New`).
+    pub fn create(&self, req: &Request) -> anyhow::Result<SessionInfo> {
+        match self.request(req, false)? {
+            Response::Created { session } => Ok(session),
+            other => unexpected(other),
+        }
+    }
+
+    /// Ask the daemon to attach to session `id` at `cols` x `rows` (resuming it, with
+    /// `env`, if it isn't running). On success the stream is in raw mode: first the
+    /// session's scrollback and screen, then its live output one way; keys the other.
+    pub fn open_attach(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        env: BTreeMap<String, String>,
+        quiet: bool,
+    ) -> anyhow::Result<(UnixStream, SessionInfo)> {
+        let mut stream = self
+            .connect()
+            .map_err(|_| anyhow::anyhow!("the harness daemon is not running (no sessions)"))?;
+        send(
+            &mut stream,
+            &Request::Attach {
+                id: id.to_string(),
+                cols,
+                rows,
+                env,
+                quiet,
+            },
+        )?;
+        match read_response(&mut stream)? {
+            Response::Attached { session } => Ok((stream, session)),
+            other => unexpected(other),
+        }
+    }
+
+    /// Follow the daemon's events. With `notifications`, this client shows "needs you"
+    /// notifications itself and the daemon doesn't, for as long as the watch lasts.
+    pub fn watch(&self, notifications: bool) -> anyhow::Result<Watch> {
+        let mut stream = self
+            .connect()
+            .map_err(|_| anyhow::anyhow!("the harness daemon is not running"))?;
+        send(&mut stream, &Request::Watch { notifications })?;
+        expect_ok(read_response(&mut stream)?)?;
+        Ok(Watch {
+            reader: BufReader::new(stream),
+        })
+    }
+}
+
+/// An open `Watch` connection. Dropping it ends the watch.
+pub struct Watch {
+    reader: BufReader<UnixStream>,
+}
+
+impl Watch {
+    /// The next event; an error when the daemon goes away.
+    pub fn next_event(&mut self) -> anyhow::Result<Event> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("the harness daemon closed the connection");
+            }
+            match serde_json::from_str(&line) {
+                Ok(ev) => return Ok(ev),
+                // An event this client doesn't know (newer daemon): skip it.
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// The connection, e.g. to set a read timeout or shut it down from another thread.
+    pub fn stream(&self) -> &UnixStream {
+        self.reader.get_ref()
+    }
+}
+
+fn unexpected<T>(resp: Response) -> anyhow::Result<T> {
+    match resp {
+        Response::Error { message } => anyhow::bail!(message),
+        other => anyhow::bail!("unexpected response: {other:?}"),
+    }
+}
+
+pub fn expect_ok(resp: Response) -> anyhow::Result<()> {
+    match resp {
+        Response::Ok => Ok(()),
+        other => unexpected(other),
+    }
+}
+
+/// This process's environment (agents are started with the environment of the client
+/// that asked for them).
+pub fn client_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+pub fn send(stream: &mut UnixStream, req: &Request) -> anyhow::Result<()> {
+    stream.write_all(&encode_line(req)?)?;
+    Ok(())
+}
+
+/// Read exactly one response line, byte by byte, so nothing after it (attach stream data)
+/// gets swallowed into a buffer.
+pub fn read_response(stream: &mut UnixStream) -> anyhow::Result<Response> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte)? {
+            0 => anyhow::bail!("the harness daemon closed the connection unexpectedly"),
+            _ if byte[0] == b'\n' => break,
+            _ => line.push(byte[0]),
+        }
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
+/// `harness` on `PATH` (as given), if it's there.
+pub fn find_on_path(program: &str, path: Option<&str>) -> Option<PathBuf> {
+    let path = path?;
+    path.split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| Path::new(d).join(program))
+        .find(|p| is_executable(p))
+}
+
+pub fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}

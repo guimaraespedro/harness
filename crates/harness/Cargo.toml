@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 harness-core.workspace = true
+harness-client.workspace = true
 harness-daemon.workspace = true
 harness-tui.workspace = true
 anyhow.workspace = true

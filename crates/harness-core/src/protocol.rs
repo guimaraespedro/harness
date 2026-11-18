@@ -97,7 +97,26 @@ pub enum Request {
         #[serde(default)]
         refresh: bool,
     },
+    /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
+    /// With `notifications`, this client shows "needs you" notifications itself (the Mac
+    /// app): the daemon doesn't show its own while such a watch is open.
+    Watch {
+        #[serde(default)]
+        notifications: bool,
+    },
     Shutdown,
+}
+
+/// Things the daemon tells watching clients as they happen (`Request::Watch`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// A session started waiting for the user, or finished a turn. Sent whether or not a
+    /// client is attached to it (`session.attached` says how many are).
+    NeedsYou {
+        session: SessionInfo,
+        status: crate::session::Status,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

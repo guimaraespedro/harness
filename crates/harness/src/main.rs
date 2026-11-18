@@ -1,15 +1,13 @@
-mod client;
 mod mcp_cmd;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use client::Client;
+use harness_client::{self as client, client_env, expect_ok, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
 use harness_core::{format_age, Request, Response, ScreenSnapshot, SessionInfo};
 use harness_tui::attach::AttachEnd;
 use harness_tui::dialog::NewSessionSpec;
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
@@ -96,6 +94,8 @@ enum Cmd {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Open the harness Mac app (it shows the same sessions as the dashboard).
+    App,
     /// Run the background daemon in the foreground (normally started automatically).
     Daemon {
         /// Stop the running daemon and every session it owns.
@@ -222,22 +222,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             json,
             tools,
         }) => mcp_cmd::run(&client, refresh, json, tools),
-    }
-}
-
-/// This process's environment (agents are started with the environment of the terminal
-/// that asked for them).
-fn client_env() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect()
-}
-
-fn expect_ok(resp: Response) -> anyhow::Result<()> {
-    match resp {
-        Response::Ok => Ok(()),
-        Response::Error { message } => anyhow::bail!(message),
-        other => anyhow::bail!("unexpected response: {other:?}"),
+        Some(Cmd::App) => open_app(),
     }
 }
 
@@ -262,24 +247,11 @@ struct DashboardApi<'a> {
 
 impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
     fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
-        match self.client.request(&Request::List, false)? {
-            Response::Sessions { sessions } => Ok(sessions),
-            other => anyhow::bail!("unexpected response: {other:?}"),
-        }
+        self.client.sessions()
     }
 
     fn screen(&self, id: &str, scroll: usize) -> anyhow::Result<ScreenSnapshot> {
-        match self.client.request(
-            &Request::Screen {
-                id: id.into(),
-                scroll,
-            },
-            false,
-        )? {
-            Response::Screen { screen } => Ok(screen),
-            Response::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected response: {other:?}"),
-        }
+        self.client.screen(id, scroll)
     }
 
     fn attach(&self, id: &str) -> anyhow::Result<()> {
@@ -287,19 +259,14 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
     }
 
     fn open_pane(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<UnixStream> {
-        let (stream, _) = open_attach(self.client, id, cols, rows, true)?;
+        let (stream, _) = self
+            .client
+            .open_attach(id, cols, rows, client_env(), true)?;
         Ok(stream)
     }
 
     fn resize(&self, id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
-        expect_ok(self.client.request(
-            &Request::Resize {
-                id: id.into(),
-                cols,
-                rows,
-            },
-            false,
-        )?)
+        self.client.resize(id, cols, rows)
     }
 
     fn mcp(
@@ -307,15 +274,11 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
         folders: &[std::path::PathBuf],
         recheck: bool,
     ) -> anyhow::Result<harness_core::McpReport> {
-        mcp_cmd::fetch(self.client, folders.to_vec(), recheck)
+        self.client.mcp(folders.to_vec(), recheck)
     }
 
     fn tools(&self) -> anyhow::Result<Vec<String>> {
-        match self.client.request(&Request::Tools, false)? {
-            Response::Tools { tools } => Ok(tools),
-            Response::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected response: {other:?}"),
-        }
+        self.client.tools()
     }
 
     fn new_session(
@@ -324,7 +287,7 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
         cols: u16,
         rows: u16,
     ) -> anyhow::Result<SessionInfo> {
-        let req = Request::New {
+        self.client.create(&Request::New {
             tool: spec.tool.clone(),
             args: Vec::new(),
             cwd: spec.cwd.clone(),
@@ -336,32 +299,15 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
             rows,
             worktree: spec.worktree,
             branch: spec.branch.clone(),
-        };
-        match self.client.request(&req, false)? {
-            Response::Created { session } => Ok(session),
-            Response::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected response: {other:?}"),
-        }
+        })
     }
 
     fn rename(&self, id: &str, name: &str) -> anyhow::Result<()> {
-        expect_ok(self.client.request(
-            &Request::Rename {
-                id: id.into(),
-                name: name.into(),
-            },
-            false,
-        )?)
+        self.client.rename(id, name)
     }
 
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {
-        expect_ok(self.client.request(
-            &Request::Kill {
-                id: id.into(),
-                delete_worktree,
-            },
-            false,
-        )?)
+        self.client.kill(id, delete_worktree)
     }
 }
 
@@ -392,38 +338,9 @@ fn hook_event(client: &Client, session: Option<String>, token: Option<String>) {
     }
 }
 
-/// Ask the daemon to attach to session `id` at `cols` x `rows` (resuming it if needed).
-/// On success the stream is in raw mode: the agent's output one way, keys the other.
-fn open_attach(
-    client: &Client,
-    id: &str,
-    cols: u16,
-    rows: u16,
-    quiet: bool,
-) -> anyhow::Result<(UnixStream, SessionInfo)> {
-    let mut stream = client
-        .connect()
-        .map_err(|_| anyhow::anyhow!("the harness daemon is not running (no sessions)"))?;
-    client::send(
-        &mut stream,
-        &Request::Attach {
-            id: id.to_string(),
-            cols,
-            rows,
-            env: client_env(),
-            quiet,
-        },
-    )?;
-    match client::read_response(&mut stream)? {
-        Response::Attached { session } => Ok((stream, session)),
-        Response::Error { message } => anyhow::bail!(message),
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
-}
-
 fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)> {
     let (cols, rows) = harness_tui::terminal::size();
-    let (stream, session) = open_attach(client, id, cols, rows, false)?;
+    let (stream, session) = client.open_attach(id, cols, rows, client_env(), false)?;
     let sid = session.id.clone();
     let end = harness_tui::attach::run(stream, |cols, rows| {
         let _ = client.request(
@@ -436,6 +353,58 @@ fn attach(client: &Client, id: &str) -> anyhow::Result<(SessionInfo, AttachEnd)>
         );
     })?;
     Ok((session, end))
+}
+
+/// Where the Mac app is installed: `$HARNESS_APP`, `/Applications`, `~/Applications`, or
+/// the build folder next to this program (`target/release/bundle`).
+fn find_app() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut places: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("HARNESS_APP").filter(|p| !p.is_empty()) {
+        places.push(PathBuf::from(p));
+    }
+    places.push(PathBuf::from("/Applications/harness.app"));
+    if let Some(home) = std::env::var_os("HOME") {
+        places.push(PathBuf::from(home).join("Applications/harness.app"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            places.push(dir.join("bundle/harness.app"));
+            places.push(dir.join("../release/bundle/harness.app"));
+        }
+    }
+    places
+        .into_iter()
+        .find(|p| p.join("Contents/MacOS/harness-app").exists())
+}
+
+/// `harness app`: open the Mac app (or bring it to the front).
+fn open_app() -> anyhow::Result<ExitCode> {
+    if !cfg!(target_os = "macos") {
+        anyhow::bail!("the harness app is for macOS only; use `harness` for the dashboard");
+    }
+    let Some(app) = find_app() else {
+        anyhow::bail!(
+            "the harness Mac app isn't installed. Build and install it from the harness \
+             source folder with: scripts/build-app.sh --install"
+        );
+    };
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    // harness's own settings (e.g. HARNESS_HOME) go to the app too.
+    let ours: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("HARNESS_") && k != "HARNESS_APP")
+        .collect();
+    if !ours.is_empty() {
+        cmd.arg("-n");
+    }
+    for (k, v) in ours {
+        cmd.arg("--env").arg(format!("{k}={v}"));
+    }
+    let status = cmd.arg(&app).status().context("running open")?;
+    if !status.success() {
+        anyhow::bail!("could not open {}", app.display());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_daemon(paths: Paths) -> anyhow::Result<ExitCode> {

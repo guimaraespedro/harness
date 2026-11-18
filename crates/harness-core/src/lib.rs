@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod config;
+pub mod listing;
 pub mod mcp;
 pub mod modes;
 pub mod paths;

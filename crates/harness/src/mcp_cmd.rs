@@ -1,7 +1,7 @@
 //! `harness mcp`: the MCP screen as text.
 
-use crate::client::Client;
-use harness_core::{McpHealth, McpReport, Request, Response};
+use harness_client::Client;
+use harness_core::{McpHealth, McpReport, Request};
 use harness_tui::mcp::{from_short, latency, origin_label, status, summary, tool_count};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,11 +11,7 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(120);
 
 pub fn fetch(client: &Client, folders: Vec<PathBuf>, refresh: bool) -> anyhow::Result<McpReport> {
-    match client.request(&Request::Mcp { folders, refresh }, false)? {
-        Response::Mcp { report } => Ok(report),
-        Response::Error { message } => anyhow::bail!(message),
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
+    client.mcp(folders, refresh)
 }
 
 pub fn run(client: &Client, refresh: bool, json: bool, tools: bool) -> anyhow::Result<ExitCode> {

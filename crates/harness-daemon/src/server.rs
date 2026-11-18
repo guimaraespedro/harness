@@ -7,7 +7,7 @@ use crate::worktree;
 use harness_adapters::Registry;
 use harness_core::config::Settings;
 use harness_core::paths::{Paths, HOME_ENV};
-use harness_core::protocol::encode_line;
+use harness_core::protocol::{encode_line, Event};
 use harness_core::title::title_from_prompt;
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -44,6 +44,11 @@ pub struct Daemon {
     /// clients attached to *other* sessions ring the bell.
     bells: broadcast::Sender<String>,
     notifier: Notifier,
+    /// Clients following events (`Request::Watch`).
+    events: broadcast::Sender<Event>,
+    /// Watching clients that show notifications themselves (the Mac app); while there are
+    /// any, the daemon shows none.
+    notifying_watchers: Arc<AtomicUsize>,
     /// One resume at a time, so two clients attaching at once don't start the tool twice.
     resume_lock: Mutex<()>,
 }
@@ -101,6 +106,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         ),
         bells: broadcast::channel(64).0,
         notifier: Notifier::from_env(),
+        events: broadcast::channel(64).0,
+        notifying_watchers: Arc::new(AtomicUsize::new(0)),
         resume_lock: Mutex::new(()),
     });
     daemon.cleanup_stale_hooks();
@@ -439,6 +446,10 @@ impl Daemon {
             };
         }
 
+        if let Request::Watch { notifications } = req {
+            return self.watch(notifications, reader, write).await;
+        }
+
         if let Request::Kill {
             id,
             delete_worktree,
@@ -544,11 +555,12 @@ impl Daemon {
                 self.shutdown.notify_one();
                 Response::Ok
             }
-            Request::Attach { .. } | Request::Mcp { .. } | Request::Kill { .. } => {
-                Response::Error {
-                    message: "handled separately".into(),
-                }
-            }
+            Request::Attach { .. }
+            | Request::Mcp { .. }
+            | Request::Kill { .. }
+            | Request::Watch { .. } => Response::Error {
+                message: "handled separately".into(),
+            },
         }
     }
 
@@ -603,6 +615,12 @@ impl Daemon {
                 if applied.changed {
                     self.save(&session);
                 }
+                if let Some(st) = applied.needs_you {
+                    let _ = self.events.send(Event::NeedsYou {
+                        session: session.info(),
+                        status: st,
+                    });
+                }
                 if let Some(st @ (Status::Waiting | Status::Done)) = applied.became {
                     if session.attached() == 0 {
                         self.needs_you(&session, st);
@@ -624,7 +642,9 @@ impl Daemon {
     fn needs_you(&self, s: &Session, status: Status) {
         let settings = Settings::load_or_default(&self.paths.config_file());
         let name = s.name();
-        if settings.notifications.os {
+        // A watching client (the Mac app) shows its own notifications.
+        let app_notifies = self.notifying_watchers.load(Ordering::SeqCst) > 0;
+        if settings.notifications.os && !app_notifies {
             let what = if status == Status::Waiting {
                 "is waiting for you"
             } else {
@@ -1020,6 +1040,55 @@ impl Daemon {
         write.flush().await?;
         tracing::info!(session = %session.id, "client detached");
         Ok(())
+    }
+}
+
+impl Daemon {
+    /// `Request::Watch`: send events as they happen until the client hangs up.
+    async fn watch<R, W>(
+        &self,
+        notifications: bool,
+        mut reader: BufReader<R>,
+        mut write: W,
+    ) -> anyhow::Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut events = self.events.subscribe();
+        write.write_all(&encode_line(&Response::Ok)?).await?;
+        let _counted = notifications.then(|| CountGuard::new(&self.notifying_watchers));
+        let mut buf = [0u8; 256];
+        loop {
+            tokio::select! {
+                n = reader.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {} // nothing to read from a watcher; ignore
+                },
+                ev = events.recv() => match ev {
+                    Ok(ev) => write.write_all(&encode_line(&ev)?).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Counts something for as long as it lives.
+struct CountGuard(Arc<AtomicUsize>);
+
+impl CountGuard {
+    fn new(n: &Arc<AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(n))
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

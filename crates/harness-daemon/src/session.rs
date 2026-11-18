@@ -101,6 +101,9 @@ pub struct Applied {
     pub changed: bool,
     /// The status changed to this.
     pub became: Option<Status>,
+    /// The agent started waiting for the user or finished a turn (even if, finishing
+    /// while someone watches, it's recorded as seen).
+    pub needs_you: Option<Status>,
 }
 
 /// Lock a mutex, recovering from poisoning: one panicking thread must not take the whole
@@ -477,9 +480,13 @@ impl Session {
             if ev.only_from.is_some_and(|from| from != a.status) {
                 return out;
             }
+            let asked = st;
             // Finishing while you watch: you've already seen it.
             if st == Status::Done && attached {
                 st = Status::Idle;
+            }
+            if asked != a.status && matches!(asked, Status::Waiting | Status::Done) {
+                out.needs_you = Some(asked);
             }
             if st != a.status {
                 a.status = st;
