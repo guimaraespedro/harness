@@ -161,12 +161,35 @@ fn keys_reach_the_agent_byte_for_byte() {
         ("q", "q"),                          // harness's own keys go to the agent
     ] {
         t.type_text(typed);
-        wait_pane(&t, COLS, ROWS, &format!("key: {seen}"));
+        // The newest `key:` line must be exactly this key (`key: \x1b` alone would also
+        // match earlier lines, and the next key would then arrive glued to the Esc).
+        let want = format!("key: {seen}");
+        wait_until(&format!("{want:?} in the pane:\n{}", t.visible()), || {
+            last_key_line(&t).as_deref() == Some(want.as_str())
+        });
     }
     t.type_text(".");
     wait_pane(&t, COLS, ROWS, "keys done");
     assert!(t.visible().contains("SESSIONS"));
     leave(&mut t);
+}
+
+/// The last `key: …` line the fake agent printed in the pane (without the pane's border).
+fn last_key_line(t: &Terminal) -> Option<String> {
+    t.visible()
+        .lines()
+        .filter_map(|l| {
+            let at = l.find("key: ")?;
+            Some(
+                l[at..]
+                    .split(['│', '┃'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_string(),
+            )
+        })
+        .next_back()
 }
 
 /// Real agents switch the terminal into extended keyboard modes (Claude Code: kitty
