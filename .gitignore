@@ -19,3 +19,9 @@
 # Local env / logs
 .env
 *.log
+
+# Tauri: generated permission schemas
+/crates/harness-app/gen/
+
+# Claude Code worktrees
+/.claude/worktrees/

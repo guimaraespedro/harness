@@ -1,0 +1,456 @@
+//! The Mac app's Rust side against the real daemon, with the fake agent standing in for a
+//! real AI CLI: starting the daemon, the session list model, the attach bridge (replayed
+//! scrollback, keys, keyboard modes, sizes), notifications, and living alongside the
+//! terminal dashboard.
+
+use harness_app::app::{new_request, CreateSpec};
+use harness_app::bridge::Bridge;
+use harness_app::model::ListState;
+use harness_app::notify;
+use harness_client::Client;
+use harness_core::paths::Paths;
+use harness_core::protocol::Event;
+use harness_core::{SessionInfo, SessionState, Status};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `target/<profile>/<name>` (built by `cargo test --workspace`; built here if missing).
+fn bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().parent().unwrap(); // deps/ → target/<profile>
+    let path = dir.join(name);
+    if !path.exists() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["build", "-q", "-p", "harness", "-p", "fakeagent"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "building harness and fakeagent failed");
+    }
+    path
+}
+
+struct Env {
+    home: tempfile::TempDir,
+    work: tempfile::TempDir,
+    client: Client,
+}
+
+impl Env {
+    fn new() -> Self {
+        let home = tempfile::Builder::new().prefix("ha").tempdir().unwrap();
+        let work = tempfile::Builder::new().prefix("proj").tempdir().unwrap();
+        let fake = bin("fakeagent");
+        let config = serde_json::json!({
+            "tools": { "fakeagent": { "command": fake, "resume_args": ["--resume", "{id}"] } }
+        });
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let daemon_env = vec![
+            (
+                "HARNESS_NOTIFY_LOG".to_string(),
+                home.path().join("daemon-notes.log").display().to_string(),
+            ),
+            ("HARNESS_CLAUDE_BIN".to_string(), fake.display().to_string()),
+            ("HARNESS_SHELL_BIN".to_string(), "/bin/sh".to_string()),
+        ];
+        let client = Client::new(Paths::at(home.path()))
+            .with_daemon_exe(bin("harness"))
+            .with_daemon_env(daemon_env);
+        Self { home, work, client }
+    }
+
+    fn create(&self, tool: &str, cols: u16, rows: u16) -> SessionInfo {
+        self.create_in(tool, self.work.path(), cols, rows)
+    }
+
+    fn create_in(&self, tool: &str, folder: &Path, cols: u16, rows: u16) -> SessionInfo {
+        let spec = CreateSpec {
+            tool: tool.into(),
+            model: None,
+            prompt: None,
+            folder: folder.display().to_string(),
+            worktree: false,
+            cols,
+            rows,
+        };
+        self.client
+            .create(&new_request(spec, harness_client::client_env()))
+            .unwrap()
+    }
+
+    fn session(&self, id: &str) -> SessionInfo {
+        self.client
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+    }
+
+    fn daemon_notes(&self) -> String {
+        std::fs::read_to_string(self.home.path().join("daemon-notes.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.client.request(&harness_core::Request::Shutdown, false);
+    }
+}
+
+/// A terminal view: what xterm.js would show, fed by a bridge.
+struct View {
+    screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
+    ended: Arc<Mutex<bool>>,
+    bridge: Option<Bridge>,
+}
+
+impl View {
+    fn open(env: &Env, id: &str, cols: u16, rows: u16) -> Self {
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            rows.try_into().unwrap(),
+            cols.try_into().unwrap(),
+            20_000,
+        )));
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(Mutex::new(false));
+        let (s, r, e) = (Arc::clone(&screen), Arc::clone(&raw), Arc::clone(&ended));
+        let (bridge, _) = Bridge::open(
+            &env.client,
+            id,
+            (cols, rows),
+            BTreeMap::new(),
+            move |bytes| {
+                s.lock().unwrap().process(&bytes);
+                r.lock().unwrap().extend_from_slice(&bytes);
+            },
+            move || *e.lock().unwrap() = true,
+        )
+        .unwrap();
+        Self {
+            screen,
+            raw,
+            ended,
+            bridge: Some(bridge),
+        }
+    }
+
+    fn type_text(&self, s: &str) {
+        self.bridge.as_ref().unwrap().write(s.as_bytes().to_vec());
+    }
+
+    fn visible(&self) -> String {
+        self.screen.lock().unwrap().screen().contents()
+    }
+
+    /// Screen plus the scrollback the view received (what the trackpad scrolls through).
+    fn everything(&self) -> String {
+        let p = self.screen.lock().unwrap();
+        let mut s = String::new();
+        let _ = p.screen().write_contents_formatted_basic(
+            &mut s,
+            vt100::capture::BasicFormattedCaptureRange::Full(&mut Default::default()),
+        );
+        vt100::capture::basic_formatted_to_plain(&s).collect()
+    }
+
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.raw.lock().unwrap()).into_owned()
+    }
+
+    fn wait_for(&self, needle: &str) {
+        wait_until(
+            &format!("{needle:?} on screen:\n{}", self.visible()),
+            || self.visible().contains(needle),
+        );
+    }
+
+    fn close(mut self) {
+        self.bridge.take();
+    }
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn starts_the_daemon_and_replays_scrollback_on_attach() {
+    let env = Env::new();
+    assert!(!env.client.is_running());
+    env.client.connect_or_start().unwrap();
+    assert!(env.client.is_running());
+
+    let s = env.create("fakeagent", 80, 24);
+    let v = View::open(&env, &s.id, 80, 24);
+    v.wait_for("fakeagent ready");
+    v.type_text("lines 500\r");
+    v.wait_for("line 0500");
+    // Switching away (the bridge closes) doesn't stop the agent.
+    v.close();
+    wait_until("detached", || env.session(&s.id).attached == 0);
+    assert_eq!(env.session(&s.id).state, SessionState::Running);
+
+    // Showing it again: the whole history arrives first, so it can be scrolled back.
+    let v = View::open(&env, &s.id, 80, 24);
+    v.wait_for("line 0500");
+    let all = v.everything();
+    for l in ["fakeagent ready", "line 0001", "line 0250", "line 0500"] {
+        assert!(all.contains(l), "{l} missing from the scrollback:\n{all}");
+    }
+    assert_eq!(env.session(&s.id).attached, 1);
+    v.type_text("still here\r");
+    v.wait_for("echo: still here");
+}
+
+#[test]
+fn keys_and_keyboard_modes_reach_the_agent() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let s = env.create("fakeagent", 80, 24);
+    let v = View::open(&env, &s.id, 80, 24);
+    v.wait_for("> ");
+    // The agent switches on the kitty keyboard protocol, as Claude Code does.
+    v.type_text("keyboard\r");
+    v.wait_for("keyboard modes on");
+    v.close();
+
+    // A fresh view (the app opened again) gets the modes switched back on, so xterm.js
+    // encodes keys the way the agent asked.
+    let v = View::open(&env, &s.id, 80, 24);
+    v.wait_for("keyboard modes on");
+    let raw = v.raw();
+    assert!(
+        raw.contains("\x1b[>5u"),
+        "kitty flags not replayed: {raw:?}"
+    );
+    // Keys as xterm.js sends them in kitty mode, Ctrl-C, Esc and Shift-Tab included.
+    v.type_text("keys\r");
+    v.wait_for("keys>");
+    for (key, shown) in [
+        ("\x1b[13;2u", "key: \\x1b[13;2u"), // Shift-Enter
+        ("\x1b[99;5u", "key: \\x1b[99;5u"), // Ctrl-C
+        ("\x1b[27u", "key: \\x1b[27u"),     // Esc
+        ("\x1b[Z", "key: \\x1b[Z"),         // Shift-Tab
+        ("é", "key: \\xc3\\xa9"),
+    ] {
+        v.type_text(key);
+        v.wait_for(shown);
+    }
+    v.type_text(".");
+    v.wait_for("keys done");
+}
+
+#[test]
+fn the_session_follows_the_views_size() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let s = env.create("fakeagent", 100, 30);
+    let v = View::open(&env, &s.id, 120, 40);
+    v.wait_for("> ");
+    v.type_text("size\r");
+    v.wait_for("size: 120x40");
+    // The window got smaller.
+    env.client.resize(&s.id, 90, 25).unwrap();
+    v.screen
+        .lock()
+        .unwrap()
+        .set_size(25.try_into().unwrap(), 90.try_into().unwrap());
+    v.type_text("size\r");
+    v.wait_for("size: 90x25");
+}
+
+#[test]
+fn list_model_from_the_daemon() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let a = env.create("fakeagent", 80, 24);
+    let t = env.create("shell", 80, 24);
+    let other = tempfile::Builder::new().prefix("side").tempdir().unwrap();
+    let b = env.create_in("fakeagent", other.path(), 80, 24);
+
+    let sessions = env.client.sessions().unwrap();
+    let mut st = ListState::new("");
+    let v = st.view(&sessions, 0);
+    assert_eq!(v.projects.len(), 2);
+    // (Projects are ordered by their oldest session; these started in the same second.)
+    let proj = |id: &str| {
+        v.projects
+            .iter()
+            .find(|p| p.agents.iter().chain(&p.terminals).any(|r| r.id == id))
+            .unwrap()
+    };
+    let p = proj(&a.id);
+    assert_eq!(p.agents.len(), 1);
+    assert_eq!(p.terminals.len(), 1);
+    assert_eq!(p.terminals[0].id, t.id);
+    assert_eq!(p.terminals[0].tool, "sh");
+    assert_eq!(proj(&b.id).agents.len(), 1);
+    assert_ne!(p.root, proj(&b.id).root);
+
+    st.selected = Some(a.id.clone());
+    // Killing a session elsewhere (e.g. `x` in the dashboard) moves the selection on.
+    env.client.kill(&a.id, false).unwrap();
+    let after = env.client.sessions().unwrap();
+    let v = st.view(&after, 0);
+    let first = st.order(&after).into_iter().next();
+    assert!(v.selected.is_some() && v.selected != Some(a.id.clone()));
+    assert_eq!(v.selected, first);
+    assert_eq!(v.total, 2);
+}
+
+/// The app watches for "needs you" events and shows the notifications itself; the daemon
+/// shows none while it does (no doubles), and takes over again when the app quits.
+#[test]
+fn notifications_go_through_the_app_while_it_runs() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let watch = env.client.watch(true).unwrap();
+    let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+    let (ev2, mut watch) = (Arc::clone(&events), watch);
+    std::thread::spawn(move || {
+        while let Ok(ev) = watch.next_event() {
+            ev2.lock().unwrap().push(ev);
+        }
+    });
+
+    // `harness new claude` runs the fake agent through the real Claude adapter (hooks).
+    let s = env.create("claude", 80, 24);
+    let v = View::open(&env, &s.id, 80, 24);
+    v.wait_for("> ");
+    v.type_text("ask\r");
+    v.wait_for("Allow?");
+    wait_until("a waiting event", || {
+        events.lock().unwrap().iter().any(|e| {
+            matches!(e, Event::NeedsYou { session, status: Status::Waiting } if session.id == s.id)
+        })
+    });
+    let ev = events.lock().unwrap().last().cloned().unwrap();
+    // Looking at it in the app (attached, window in front): no notification.
+    let looking = notify::Context {
+        viewed: Some(s.id.clone()),
+        focused: true,
+        enabled: true,
+    };
+    assert!(notify::decide(&ev, &looking).is_none());
+    // App in the background: notify.
+    let away = notify::Context {
+        focused: false,
+        ..looking.clone()
+    };
+    let note = notify::decide(&ev, &away).unwrap();
+    assert!(note.body.ends_with("is waiting for you"), "{note:?}");
+    assert_eq!(note.session, s.id);
+
+    // Finishing while the app shows it still produces an event (the app may be hidden).
+    v.type_text("y\r");
+    v.wait_for("done");
+    wait_until("a done event", || {
+        events.lock().unwrap().iter().any(|e| {
+            matches!(e, Event::NeedsYou { session, status: Status::Done } if session.id == s.id)
+        })
+    });
+    v.close();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        env.daemon_notes(),
+        "",
+        "the daemon notified while the app was watching"
+    );
+}
+
+#[test]
+fn daemon_takes_notifications_back_when_the_app_is_gone() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let s = env.create("claude", 80, 24);
+    {
+        let v = View::open(&env, &s.id, 80, 24);
+        v.wait_for("> ");
+        v.close();
+    }
+    wait_until("detached", || env.session(&s.id).attached == 0);
+    let watch = env.client.watch(true).unwrap();
+    // Type "ask" through a short-lived view, then leave so nobody is attached.
+    let v = View::open(&env, &s.id, 80, 24);
+    v.type_text("ask 1\r");
+    v.wait_for("ask 1");
+    v.close();
+    wait_until("detached", || env.session(&s.id).attached == 0);
+    wait_until("waiting", || env.session(&s.id).status == Status::Waiting);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        env.daemon_notes(),
+        "",
+        "app is watching: the daemon stays quiet"
+    );
+
+    drop(watch); // the app quits
+    std::thread::sleep(Duration::from_millis(200));
+    let v = View::open(&env, &s.id, 80, 24);
+    v.type_text("y\r");
+    v.wait_for("done");
+    v.type_text("ask 1\r");
+    v.wait_for("ask 1");
+    v.close();
+    wait_until("the daemon's own notification", || {
+        env.daemon_notes().contains("is waiting for you")
+    });
+}
+
+/// The app and the terminal dashboard on the same session at once; the app going away
+/// never stops the agent.
+#[test]
+fn app_and_dashboard_share_sessions() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let s = env.create("fakeagent", 80, 24);
+    let app = View::open(&env, &s.id, 80, 24);
+    let dashboard = View::open(&env, &s.id, 80, 24);
+    app.wait_for("> ");
+    app.type_text("from the app\r");
+    dashboard.wait_for("echo: from the app");
+    dashboard.type_text("from the dashboard\r");
+    app.wait_for("echo: from the dashboard");
+    assert_eq!(env.session(&s.id).attached, 2);
+
+    // The app quits (or crashes): its connection just goes away.
+    app.close();
+    wait_until("one client left", || env.session(&s.id).attached == 1);
+    dashboard.type_text("after\r");
+    dashboard.wait_for("echo: after");
+    assert_eq!(env.session(&s.id).state, SessionState::Running);
+    assert!(!*dashboard.ended.lock().unwrap());
+}
+
+#[test]
+fn ended_session_reports_the_end_and_can_be_restarted() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let t = env.create("shell", 80, 24);
+    let v = View::open(&env, &t.id, 80, 24);
+    v.type_text("echo hi-$((6*7))\r");
+    v.wait_for("hi-42");
+    v.type_text("exit\r");
+    wait_until("the view hears the end", || *v.ended.lock().unwrap());
+    wait_until("ended", || !env.session(&t.id).is_running());
+    let saved = env.client.screen(&t.id, 0).unwrap();
+    assert!(saved.formatted.contains("hi-42"));
+    // "Restart" = attach again: a fresh shell below the old output.
+    let v = View::open(&env, &t.id, 80, 24);
+    v.wait_for("new shell");
+    assert!(env.session(&t.id).is_running());
+}

@@ -589,3 +589,103 @@ increasing precedence. Nothing outside the adapters knows these paths.
   that sets a `$ ` prompt, so they don't depend on anyone's shell setup. They type commands
   whose output differs from what's typed (`echo hi-$((6*7))` → `hi-42`). zsh and vim were
   checked by hand (not in the test suite: that would depend on the machine's `.zshrc`).
+
+## M7
+
+### Shape
+- **The app is just another client.** `crates/harness-app` (Tauri 2) talks to the daemon over
+  the same socket as the dashboard, through the new `crates/harness-client` (moved out of the
+  binary). It never owns a session: quitting or crashing only closes its connections.
+- **Shared list rules.** Project grouping, "needs me" order, terminals last and the filter
+  moved from the dashboard into `harness_core::listing`, so both UIs agree.
+- **Logic in Rust, page thin.** Rust builds the whole list model (groups, rows, glyphs, the
+  header, the MCP bar, selection, ⌘1–9 / ⌘↑↓ order) and pushes it as one `model` event when
+  it changes; `ui/app.js` only draws it and forwards clicks and keys. No framework, no npm.
+- **Security.** No network listener and no plugin that opens one (only the dialog plugin,
+  for the folder picker, used from Rust). The page's capabilities are `core:default` plus
+  window dragging; a strict CSP; links open only if http(s) and ⌘-clicked.
+
+### The terminal view
+- **xterm.js 6.1.0-beta.338**, vendored with the fit, unicode11, web-links and webgl
+  addons (license in `ui/vendor`). 6.0 (the latest stable) has no kitty keyboard protocol;
+  6.1 does (`vtExtensions.kittyKeyboard`), and Claude Code and Codex switch it on when the
+  terminal answers its query. Checked: Claude Code sets flags 5 in the app, and keys arrive
+  as `ESC[13;2u` (Shift-Enter), `ESC[99;5u` (Ctrl-C), `ESC[27u` (Esc), `ESC[9;2u`
+  (Shift-Tab). xterm.js has no modifyOtherKeys; agents fall back to kitty or legacy keys.
+- **One attach at a time:** the selected session. Switching detaches and attaches the next
+  one; the daemon's replay (scrollback as plain lines, then the screen and modes) fills
+  xterm's own scrollback, so the trackpad scrolls through history right away. Output goes
+  to the page as raw bytes on a Tauri channel; keys come back as raw bytes in order (queued
+  in the page, one `input` call at a time, tagged with the session so keys in flight while
+  switching are dropped, not misdelivered). The attach is "quiet": no bells slipped in.
+- **Size:** the session gets the view's size when attached and on every resize (debounced),
+  and again when the window gets focus — "the most recent one to open it or resize wins",
+  and coming back to the app counts.
+- **A session that isn't running** shows its saved screen and a Resume / Restart button,
+  rather than being restarted just by clicking it.
+- **⌘ belongs to the app** (menus, copy, paste); everything else goes to xterm. Option is
+  not Meta (so Option-key characters type normally on non-US layouts); Option-drag selects
+  text when the agent uses the mouse.
+- **⌘M is the MCP page** (as in the spec), so Minimize moves to the Window menu without a
+  shortcut. ⌘0 returns to the sessions.
+- WebKit doesn't draw a window that's covered or on a sleeping screen; xterm catches up
+  when it's visible again (same as any web terminal). Scroll position isn't lost: the app
+  only lets go of the session when the window is closed (hidden), not when it's covered.
+
+### Environment and the daemon
+- **Login-shell environment.** An app from the Dock gets launchd's bare environment, and
+  `open` passes on the caller's (e.g. another agent's session markers). So at startup the
+  app asks the user's login shell (`$SHELL -l -i`, started from a clean environment with
+  just HOME/USER/SHELL/TMPDIR/SSH_AUTH_SOCK, 8 s limit) for its environment, like a new
+  terminal tab, and starts agents with that. Terminal-specific variables are dropped; TERM
+  is `xterm-256color`, COLORTERM `truecolor`, and LANG defaults to the Mac's region in UTF-8.
+  `HARNESS_*` settings from the app's own environment are kept.
+- **Which `harness` runs the daemon:** the copy inside the app bundle
+  (`harness.app/Contents/MacOS/harness`, always the app's version), else `harness` on the
+  login shell's PATH, else `~/.cargo/bin/harness` (`HARNESS_BIN` overrides). When the app
+  starts the daemon, it gives it the login-shell environment (so stdio MCP servers like
+  `npx` are found). Hooks point at whichever binary runs the daemon, as before.
+- **Building the app:** `scripts/build-app.sh` builds release binaries and assembles the
+  bundle itself (Info.plist, icon, ad-hoc signature) instead of using the Tauri CLI, so
+  nothing else needs installing; `--install` copies it to /Applications (or
+  ~/Applications). Bundle id `dev.harness.app`. The icon is drawn by
+  `scripts/make-icon.py`.
+- **`harness app`** opens the installed app with `open` (looking in /Applications,
+  ~/Applications and the build folder; `HARNESS_APP` overrides) and passes `HARNESS_*`
+  variables (e.g. `HARNESS_HOME`) to it.
+
+### Notifications and the Dock
+- **The app shows them, not the daemon.** New protocol request `Watch { notifications }`:
+  the connection stays open and receives `NeedsYou { session, status }` events whenever a
+  session starts waiting or finishes (even while someone is attached). While an app watch
+  with `notifications: true` is open, the daemon shows no OS notifications of its own (no
+  doubles); when the app quits, the daemon takes over again. Bells are unchanged.
+- **When:** not for terminals, not for the session shown in the app while the app's window
+  is focused, not for a session someone else is attached to (e.g. typing into it in the
+  dashboard), and not if `notifications.os` is off. A session that finishes while shown in
+  a background app window notifies, even though it's then marked seen.
+- Shown through UserNotifications (`UNUserNotificationCenter`) with the session id in the
+  notification's identifier; clicking one brings the window forward on that session. Only
+  in the app bundle (a bare binary would crash asking for Notification Center).
+- **Dock badge** = agents waiting for you, set on the Dock tile (none at 0).
+- **Closing the window** hides it; the app stays in the Dock (notifications keep coming)
+  and lets go of the session so it counts as unwatched. The Dock icon brings it back. ⌘Q
+  quits.
+
+### Other choices
+- The list is polled every 300 ms (sessions changed elsewhere appear within a second) and
+  the MCP report every 2 s; the MCP page covers the folders of all sessions (the app has no
+  "current folder" like the dashboard's start folder).
+- When the selected session disappears, the first one in the list is selected.
+- Default folder for ⌘N / ⌘T: the selected session's project (else the home folder).
+
+### Testing
+- `crates/harness-app/tests/daemon.rs` drives the real daemon with the fake agent: starting
+  it, replayed scrollback after a switch, keys and kitty modes, sizes, the list model,
+  notifications through the app vs. the daemon, app + dashboard on one session, and ended
+  sessions.
+- The built app was checked with screenshots taken through a test-only driver (cargo
+  feature `automation`: runs JS files in the page and saves snapshots of it), because this
+  environment has no screen-recording or accessibility permission. Not in normal builds.
+- Also fixed a flaky M5 test (`keys_reach_the_agent_byte_for_byte`): it typed the next key
+  before the fake agent had read a lone Esc, because `key: \x1b` also matched earlier lines.

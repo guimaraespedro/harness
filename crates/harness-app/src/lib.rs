@@ -1,0 +1,19 @@
+//! harness as a Mac app (M7): another client of the daemon, like the terminal dashboard.
+//! The window lists every session grouped by project and shows the selected one in a live
+//! terminal view (xterm.js) fed by the normal attach stream. Quitting the app never stops
+//! an agent: the daemon owns them.
+//!
+//! The logic lives in Rust ([`model`], [`bridge`], [`notify`], [`env`]); the page in
+//! `ui/` only draws what it's sent and forwards clicks and keys.
+
+pub mod app;
+#[cfg(all(feature = "automation", target_os = "macos"))]
+pub mod automation;
+pub mod bridge;
+pub mod env;
+pub mod locate;
+pub mod mcp_page;
+pub mod model;
+pub mod notify;
+
+pub use app::run;

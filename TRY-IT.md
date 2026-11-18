@@ -3,6 +3,90 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M7: the Mac app
+
+**Before you start (once):** stop the old background process, install the new command
+line, then build and install the app. Stopping the background process ends any sessions
+that are still running (they stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+The last command takes a minute or two the first time. It puts **harness.app** in
+/Applications (or ~/Applications) with the harness icon. Run it again whenever you update
+harness; it quits the running app first, which never stops a session.
+
+1. **Open it:** `harness app` (or harness from Spotlight / the Dock). The first time, macOS
+   asks whether harness may send notifications: click **Allow**. If the background process
+   wasn't running, the app starts it.
+
+2. **The list.** On the left, every session grouped by project (click a project's name to
+   fold it), "needs me" first, with the same dots as the dashboard (`!` waiting, `●`
+   running, `◐` done, `○` idle, `·` stopped) and terminals under their own **TERMINALS**
+   heading with `❯`. A project with a session waiting for you says **"1 waiting"** in red.
+
+3. **Click a session** and type: it's the agent's real screen on the right (colours,
+   cursor, its own input box). Ctrl-C, Esc, Shift-Tab, the arrows and Shift-Enter (new
+   line in Claude) all reach the agent. Only ⌘ shortcuts belong to the app. No focus mode,
+   no Ctrl-].
+
+4. **Scroll and copy.** Run something long, then scroll up with the trackpad: the whole
+   history is there (up to the last 10,000 lines), also for sessions you just switched to.
+   Drag to select text and ⌘C; ⌘V pastes into the agent. When an agent uses the mouse
+   itself (Codex, or Claude Code's full-screen views), the trackpad goes to the agent; hold
+   **Option** while dragging to select text there. ⌘-click opens a link.
+
+5. **Resize the window:** the agent redraws to fit (Claude's input box gets wider/narrower).
+
+6. **New session: ⌘N** (or **+ New session**). Pick the tool, optionally a model and a
+   first prompt (Enter starts it, Shift-Enter is a new line), a folder (**Choose…** opens
+   the Mac folder picker) and **In a new git worktree** if you want. It starts and shows
+   up selected. **⌘T** (or **+ Terminal**) opens a terminal in the current project.
+
+7. **Rename:** double-click a session's name, type, Enter (Esc cancels). Or right-click →
+   Rename…. **Kill:** right-click → Kill… asks first (with "Kill and delete worktree" for
+   worktree sessions). An ended terminal is removed without asking.
+
+8. **Find and jump:** ⌘F filters the list (Esc clears it). ⌘1–⌘9 jump to the session
+   with that number (shown at the right of each row), ⌘↑ / ⌘↓ go to the previous / next.
+
+9. **MCP: ⌘M** (or the **MCP** button). The same table as the dashboard's MCP screen.
+   Click a server for its tools, where it's configured and the full error; **Re-check**
+   runs the checks again. **Done**, Esc or ⌘0 goes back. Under each agent, the MCP bar shows
+   that session's servers.
+
+10. **Notifications:** switch to another app and let an agent ask a permission question
+    or finish: a Mac notification appears. Click it: the app comes forward on that
+    session. No notification for the session you're looking at while the app is in front.
+    The **Dock icon** shows a red number: how many sessions are waiting for you.
+
+11. **App and dashboard together:** in iTerm2 run `harness`. Same sessions, same status.
+    Type into a session in one and watch it in the other. The session takes the size of
+    whichever opened or resized it last; clicking back into the app sizes it to the app
+    again.
+
+12. **Quitting never stops an agent:** ⌘Q, then `harness ls`: everything is still running.
+    Reopen with `harness app`: same sessions, same history. Closing the window with the red
+    button keeps the app in the Dock (notifications keep coming); click the Dock icon to
+    bring it back.
+
+13. **A stopped session** (after `harness daemon --stop` or a reboot) shows its last screen
+    with a **Resume** button (terminals: **Restart**); the agent picks up its conversation
+    where it left off.
+
+14. **Acceptance:** use only the app for a workday. With 3 sessions open (Claude + Codex +
+    a terminal), give each a prompt, answer a permission question, scroll back through a
+    long Claude answer with the trackpad and copy part of it, rename one and kill one. Quit
+    the app and reopen it: everything is still running, and `harness` in iTerm2 shows the
+    same sessions with the same status. A notification for a waiting session takes you to
+    it.
+
+**If something's off:** the app's log is `~/.harness/logs/app.log.<date>`. If the app says
+the background process isn't running, its **Start it** button starts it.
+
 ## How to try it — M6: plain terminals
 
 **Before you start (once):** stop the old background process and install the new build.

@@ -1,6 +1,6 @@
 # harness
 
-**Mission control for your AI coding agents, in the terminal.**
+**Mission control for your AI coding agents, in the terminal and as a Mac app.**
 
 harness runs Claude Code, Codex, Gemini CLI, OpenCode, or any other agent CLI in the
 background and puts them all on one screen. You can see which agents are working, which
@@ -21,6 +21,11 @@ doesn't stop them.
 └───────────────────────────────────────────────────────────────────────┘
   ! waiting for you   ● running   ◐ done, unread   ○ idle
 ```
+
+There's also a **Mac app** (`harness app`) showing the same sessions in a real Mac window:
+click a session to type into it, scroll its history with the trackpad, select and copy
+text, and get Mac notifications that take you to the session that needs you. The app and
+the terminal dashboard work side by side on the same sessions.
 
 ## What it can do
 
@@ -120,11 +125,39 @@ The dashboard opens and starts the background process if it isn't running. Press
 start a session, `Enter` to type into it, `Ctrl-]` to come back to the list, and `q` to
 close the dashboard (the agents keep running).
 
+### The Mac app
+
+Build and install it once (from this folder; needs Rust and Xcode's command-line tools):
+
+```sh
+scripts/build-app.sh --install
+```
+
+Then `harness app` opens it (or open **harness** from Spotlight or /Applications). It's
+just another window onto the same background process: quitting it never stops an agent.
+
+| In the app | |
+|---|---|
+| click a session | Show it on the right and type into it (every key but ⌘ goes to the agent) |
+| trackpad / ⌘C / ⌘V | Scroll back through its history, copy, paste. Hold Option to select text when the agent uses the mouse |
+| ⌘N / ⌘T | New session (tool, model, first prompt, folder, worktree) / new terminal |
+| double-click a name | Rename (also: right-click → Rename…) |
+| right-click → Kill… | Kill, after asking (an ended terminal is just removed) |
+| ⌘F | Filter the list (Esc clears it) |
+| ⌘1–⌘9, ⌘↑ / ⌘↓ | Jump to the nth session, previous / next session |
+| ⌘M | MCP servers (click one for its tools or error; Re-check). ⌘0 or Esc goes back |
+| click a project name | Fold / unfold it |
+
+Mac notifications tell you when a session is waiting for you or finished (not for the
+one you're looking at), and clicking one opens that session. The Dock icon shows how many
+sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits it.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `harness` | Open the dashboard |
+| `harness app` | Open the Mac app (build it first: `scripts/build-app.sh --install`) |
 | `harness new <tool>` | Start a session in this folder and attach. `--detach`, `--name`, `-m/--model`, `-p/--prompt`, `-w/--worktree [branch]`, and `-- <args>` for the tool |
 | `harness attach <id\|name>` | Attach to a session, resuming it first if it isn't running |
 | `harness ls` | List sessions and their status (`--json` too) |
@@ -199,5 +232,7 @@ See [SPEC.md](SPEC.md) for the full plan.
 cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-Tests never call a real AI CLI or MCP server. They use `crates/fakeagent`, which contains
+Tests never call a real AI CLI or MCP server. The Mac app (`crates/harness-app`, Tauri 2)
+is tested on its Rust side against the real daemon; for checking the built app by hand,
+`--features automation` adds a test-only driver (see `crates/harness-app/src/automation.rs`). They use `crates/fakeagent`, which contains
 `fakeagent` (a fake agent CLI) and `fakemcp` (a tiny MCP server over stdio, HTTP and SSE).
