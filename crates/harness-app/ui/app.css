@@ -58,7 +58,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 .row .tool { color: var(--dim); font-size: 12px; }
 .row .age { color: var(--faint); font-size: 11px; min-width: 34px; text-align: right; }
 .row .key { color: var(--faint); font-size: 10.5px; min-width: 16px; text-align: right; }
-.row input.rename { flex: 1; padding: 1px 4px; }
+.row input.rename { flex: 1; min-width: 0; width: 0; padding: 1px 4px; }
+#title input.rename { font-weight: 600; padding: 1px 4px; width: 16em; }
 .row.state-ended .name, .row.state-stopped .name { color: var(--dim); }
 .running { color: var(--running); } .done { color: var(--done); } .idle { color: var(--idle); }
 .waiting { color: var(--waiting); } .stopped, .ended { color: var(--stopped); } .terminal { color: var(--text); }

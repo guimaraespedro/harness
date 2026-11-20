@@ -10,7 +10,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 let model = null;
 let page = 'sessions'; // or 'mcp'
-let renaming = null; // session id being renamed in the list
+let renaming = null; // { id, where: 'list' | 'header' } while a name is being edited
 
 // ---------------------------------------------------------------------------------------
 // The terminal view
@@ -160,7 +160,7 @@ listen('window-shown', () => { windowShown = true; syncView(true); });
 function render(m) {
   const prev = model;
   model = m;
-  if (renaming === null) renderList();
+  renderList();
   renderHeader();
   renderMcpBar();
   syncView(false, prev);
@@ -180,6 +180,7 @@ function rowHtml(r, selected) {
 }
 
 function renderList() {
+  if (renaming?.where === 'list') return; // don't wipe the rename box
   const list = $('list');
   const m = model;
   if (m.daemon.state === 'starting') { list.innerHTML = '<div class="list-note">Starting…</div>'; return; }
@@ -206,6 +207,7 @@ function renderList() {
 }
 
 function renderHeader() {
+  if (renaming?.where === 'header') return;
   const c = model.list.current;
   $('empty').hidden = !(model.daemon.state === 'running' && model.list.total === 0) || page !== 'sessions';
   if (!c) { $('title').innerHTML = ''; $('status').innerHTML = ''; return; }
@@ -270,12 +272,18 @@ $('list').addEventListener('click', (e) => {
   if (row && !e.target.closest('input')) {
     invoke('select', { id: row.dataset.id });
     if (page === 'mcp') showPage('sessions');
-    setTimeout(() => term.focus(), 0);
+    // Not while a name is being edited: the click that starts a double-click would
+    // otherwise take the focus from the rename box and close it.
+    setTimeout(() => { if (!renaming) term.focus(); }, 0);
   }
 });
 $('list').addEventListener('dblclick', (e) => {
   const row = e.target.closest('.row');
   if (row && e.target.closest('.name')) startRename(row.dataset.id);
+});
+$('title').addEventListener('dblclick', (e) => {
+  const c = model?.list.current;
+  if (c && e.target.closest('.tname')) startRename(c.id, 'header');
 });
 $('list').addEventListener('contextmenu', (e) => {
   const row = e.target.closest('.row');
@@ -287,35 +295,45 @@ document.addEventListener('contextmenu', (e) => {
   if (!e.target.closest('input, textarea')) e.preventDefault();
 });
 
-function startRename(id) {
-  const row = document.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
-  if (!row) return;
-  renaming = id;
-  const nameEl = row.querySelector('.name');
+// Edit a session's name in place: in its list row, or in the header (double-clicked
+// there, or when the row isn't shown because its project is collapsed or filtered out).
+function startRename(id, prefer) {
+  if (renaming) return;
+  let where = 'list';
+  let nameEl = prefer === 'header' ? null : document.querySelector(`.row[data-id="${CSS.escape(id)}"] .name`);
+  if (!nameEl && model?.list.current?.id === id) {
+    where = 'header';
+    nameEl = $('title').querySelector('.tname');
+  }
+  if (!nameEl) return;
+  const before = nameEl.textContent;
+  const editing = { id, where };
+  renaming = editing;
   const input = document.createElement('input');
   input.className = 'rename';
-  input.value = nameEl.textContent;
+  input.value = before;
+  input.spellcheck = false;
+  input.autocomplete = 'off';
   nameEl.replaceWith(input);
   input.focus();
   input.select();
-  let done = false;
-  const finish = async (save) => {
-    if (done) return;
-    done = true;
-    const name = input.value.trim();
+  // Enter/Escape go back to the session; a click elsewhere leaves the focus where it went.
+  const finish = async (save, refocus) => {
+    if (renaming !== editing) return;
     renaming = null;
-    if (save && name) {
+    const name = input.value.trim();
+    if (save && name && name !== before) {
       try { await invoke('rename', { id, name }); } catch (e) { setBanner(`Rename failed: ${e}`, [], true); }
     }
-    renderList();
-    term.focus();
+    if (!renaming) { renderList(); renderHeader(); }
+    if (refocus && !renaming) term.focus();
   };
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
-    if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    if (e.key === 'Enter') { e.preventDefault(); finish(true, true); }
+    if (e.key === 'Escape') { e.preventDefault(); finish(false, true); }
     e.stopPropagation();
   });
-  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('blur', () => finish(true, false));
 }
 
 function findRow(id) {
@@ -428,7 +446,7 @@ function showPage(p) {
   $('mcp-page').hidden = p !== 'mcp';
   clearTimeout(mcpTimer);
   if (p === 'mcp') loadMcp(false);
-  else { renderHeader(); setTimeout(() => { fit.fit(); term.focus(); }, 0); }
+  else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming) term.focus(); }, 0); }
 }
 async function loadMcp(refresh) {
   clearTimeout(mcpTimer);
