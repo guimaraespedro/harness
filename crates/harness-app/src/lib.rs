@@ -3,7 +3,7 @@
 //! terminal view (xterm.js) fed by the normal attach stream. Quitting the app never stops
 //! an agent: the daemon owns them.
 //!
-//! The logic lives in Rust ([`model`], [`bridge`], [`notify`], [`env`]); the page in
+//! The logic lives in Rust ([`model`], [`bridge`], [`notify`], [`env`](mod@env)); the page in
 //! `ui/` only draws what it's sent and forwards clicks and keys.
 
 pub mod app;
