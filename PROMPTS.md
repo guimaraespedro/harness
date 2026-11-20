@@ -100,6 +100,59 @@ steps in the README yourself before moving on. If something's off, describe what
 > (start it only, don't send a prompt). Update TRY-IT.md "How to try it" for M7, including how
 > to build and install the app, and commit.
 
+## M8
+
+> Read SPEC.md and CLAUDE.md. M0–M7 are done. Build milestone M8: tidy up. Multi-select and
+> one-confirm bulk kill in the app (⌘-click, Shift-click, ⌘A, ⌫) and the dashboard (`Space`
+> marks, `x` kills marked, `Esc` clears), "Clean up" per project (app button, dashboard `C`)
+> with a tick-list confirm, optional worktree deletion reusing the existing kill-with-worktree
+> rule (refused when dirty, branch always kept), and `harness kill` with several ids. Put the
+> "which sessions does Clean up propose" rule in shared code so the app and the dashboard
+> can't disagree. Tests with the fake agent, insta snapshots for marks and the confirm, and
+> app screenshots of a multi-selection. Update TRY-IT.md for M8 and commit.
+
+## M9
+
+> Read SPEC.md and CLAUDE.md. M0–M8 are done. Build milestone M9: the per-project to-do
+> list, stored in the daemon's SQLite database and pushed to clients live like sessions.
+> Add/edit/reorder/delete/tick in the app and the dashboard (`T`), "Start" opening the
+> new-session dialog prefilled with the to-do and linking the session, the linked states
+> (open → in progress → to review → done, back to open if the session is killed), and
+> `harness todo add/ls/done`. Keep the state rules in shared, unit-tested code. Integration
+> tests drive a linked fake-agent session through every state. Screenshots of the app list.
+> Update TRY-IT.md for M9 and commit.
+
+## M10
+
+> Read SPEC.md and CLAUDE.md. M0–M9 are done. Build milestone M10: the one-line summary per
+> session and quick replies. Each adapter supplies the summary from what its CLI already
+> reports (look up the current Claude Code hook payloads and Codex notify payload; note what
+> you find in DECISIONS.md); never call a model. Reading the numbered choices of a waiting
+> agent lives in its adapter and must return nothing unless it's sure. Add the reply buttons
+> and "Reply…" box in the app, and the summary line, `1`–`9` and `R` in the dashboard. Teach
+> the fake agent to show a permission menu so tests cover it, plus a look-alike that must not
+> be detected. Update TRY-IT.md for M10 and commit.
+
+## M11
+
+> Read SPEC.md and CLAUDE.md. M0–M10 are done. Build milestone M11: reviewing worktree
+> sessions — the Changes view (app tab, dashboard `D`), merge into the base branch (refused
+> cleanly when the main folder is dirty or on conflicts, never left half-merged), open PR via
+> `gh` when available, and discard (session + worktree + branch, with a confirm counting what
+> is lost). Mark a linked to-do done on merge or PR. Tests use throwaway git repos in a temp
+> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M11 and commit.
+
+## M12
+
+> Read SPEC.md and CLAUDE.md. M0–M11 are done. Build milestone M12: the boss. Add a local
+> stdio MCP server (rmcp) run by the harness binary that talks to the daemon over the socket
+> and exposes the tools in SPEC.md, with the Watch / Ask / Act permission levels enforced by
+> the daemon (not by the boss). Ask-mode approvals show in the app and the dashboard and as a
+> notification. Launch the boss as Claude Code with that server added via a launch-time flag
+> in the Claude adapter (look up the current flag; never edit my config). Test the tools
+> and every permission level by calling the MCP server directly with the fake agent; do one
+> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M12 and commit.
+
 ---
 
 ## When things break

@@ -276,8 +276,134 @@ stays; both show the same live sessions at the same time.
   app and reopen it: everything is still running, and the terminal dashboard shows the same
   sessions with the same status. A notification for a waiting session takes me to it.
 
-### M8 — later / maybe
+### M8 — tidy up
+Get rid of many sessions at once instead of one by one.
+
+- **Select several, kill once.** In the app, ⌘-click / Shift-click selects several sessions
+  (⌘A selects every session in the focused project); right-click or ⌫ → "Kill N sessions".
+  In the dashboard, `Space` marks / unmarks the selected session (a `✓` in front of it), `x`
+  kills every marked one, `Esc` clears the marks. With nothing marked, `x` works as today.
+- **One confirm for the lot**, listing the names that will go. Ended sessions and exited
+  terminals in the selection need no confirm on their own, as today.
+- **Clean up** (app: a button in each project's header; dashboard: `C`): proposes every
+  session in the project that has ended, every exited terminal, and every agent that is idle
+  and already seen. The confirm lists them with a checkbox each (all ticked); I untick what
+  I want to keep. Running sessions and ones waiting for me are never proposed.
+- **Worktrees:** when a killed session has a worktree, the confirm has "also delete its
+  worktree folder" (ticked). It's only done when the worktree has no uncommitted changes;
+  otherwise that session's worktree is kept and the result says which ones and why. The
+  branch is always kept, so no commit is ever lost.
+- `harness kill` accepts several ids.
+- **Accept:** with 6 sessions in a project (2 running, 2 ended, 1 idle, 1 exited terminal),
+  Clean up proposes exactly the 4 that aren't running; I untick one and confirm, and the
+  other 3 are gone in both the app and the dashboard. I select 2 sessions with ⌘-click and
+  kill them with one confirm. A worktree with uncommitted changes survives a bulk kill and
+  I'm told why.
+
+### M9 — to-do list
+A to-do list per project, and starting an agent on a to-do with one click.
+
+```
+│ hevy                    ▾ │
+│  TO DO (3)                │
+│   ○ add expired-token test│
+│   ● fix login redirect  ▸ fix-login     (in progress)
+│   ◐ bump RN to 0.80     ▸ bump-rn       (to review)
+│  ! migrate-db     claude  │
+│  ● fix-login      claude  │
+```
+
+- Each project has its own list, stored in harness's database (nothing is written into the
+  repo). In the app it's a collapsible "To do" heading at the top of the project; clicking
+  it opens the list on the right. In the dashboard, `T` opens the current project's list.
+- Add (a text box / `a`), edit (double-click / `e`), reorder (drag / `K`/`J`), delete
+  (⌫ / `x`, no confirm), and tick done (checkbox / `Space`). Done items fold into a "Done"
+  section that can be cleared.
+- **Start:** a ▶ button (dashboard: `Enter`) opens the usual new-session dialog with the
+  to-do's text as the first prompt (tool, model, folder, "in a new worktree" all as usual).
+  The session is named after the to-do and linked to it.
+- **Linked state, shown on the to-do:** *open* → *in progress* (its session is running or
+  waiting for me) → *to review* (its session finished) → *done* (I ticked it). Clicking the
+  linked session's name jumps to it. If the session is killed before I tick the to-do, the
+  to-do goes back to *open* (and can be started again).
+- `harness todo add "<text>"`, `harness todo ls` and `harness todo done <n>` work on the
+  current folder's project, so scripts (and M12's boss) can use the list.
+- The dashboard and the app show the same list live, like sessions.
+- **Accept:** I add three to-dos in the app, start one in a worktree, and watch it go *in
+  progress* → *to review* when the agent finishes; I tick it off. I add one from the command
+  line and it appears in the app and the dashboard within a second. Killing a started to-do's
+  session puts it back to *open*.
+
+### M10 — the list as an inbox
+See what each agent did, and answer simple questions, without opening it.
+
+- **One-line summary** under each session's name (dim, cut to one line): the last thing the
+  agent said when it finished, or the question it's asking when it's waiting for me. It
+  comes from what the tool already reports (its hooks or its own saved conversation), never
+  from calling a model. Tools that don't report it show no line. Terminals show their last
+  command.
+- **Quick replies:** when a waiting agent shows a numbered choice (e.g. Claude's "1. Yes /
+  2. Yes, and don't ask again / 3. No"), the list shows those choices as small buttons under
+  it (dashboard: the choices with their numbers, and `1`–`9` on that row sends one). Only
+  shown when the adapter is sure it read the choices right; otherwise nothing is shown and I
+  open the session as today. A "Reply…" box (dashboard: `R`) sends a short line of text +
+  Enter to any waiting agent.
+- Replying marks the session seen; it goes back to running as usual.
+- **Accept:** with three Claude sessions working, I can tell from the list alone what each
+  one finished with. One asks to run a command; I press "Yes" in the list without opening it
+  and it carries on. A fake-agent test covers a choice that doesn't look like a menu
+  (nothing shown).
+
+### M11 — review a worktree
+Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.
+
+- Worktree sessions get a **Changes** view (app: a "Changes" tab next to the terminal;
+  dashboard: `D`): the files changed since the branch started, each with its diff, coloured;
+  uncommitted changes listed separately.
+- **Merge into <base branch>:** merges into the folder the worktree came from. Refused, with
+  the reason, if that folder has uncommitted changes or the merge has conflicts (nothing is
+  left half-merged). If the worktree has uncommitted changes, it first asks for a commit
+  message (prefilled with the session's name) and commits them.
+- **Open PR:** pushes the branch and opens a pull request with `gh`, then shows its link.
+  Hidden if `gh` isn't installed or the repo has no GitHub remote.
+- **Discard:** kills the session and deletes its worktree **and** branch, after a confirm
+  that says how many files and commits will be thrown away.
+- After a merge, the session is offered for Clean up (M8); a linked to-do (M9) is marked
+  done on merge or PR.
+- **Accept:** a fake agent edits two files in a worktree; I see both diffs, merge, and the
+  changes are in my main folder. Another one I discard, and its worktree and branch are gone.
+  Merging while my main folder has uncommitted changes is refused and nothing changes.
+
+### M12 — the boss
+An agent that runs the others. It's a normal Claude Code session that harness gives extra
+tools, so I can say "start these three to-dos in parallel and tell me when they're done".
+
+- **The tools** (a small local MCP server harness starts for it, over stdio, no network):
+  list sessions (with status and M10 summary), read a session's screen and recent history,
+  send a session a message, start a session (tool, folder, prompt, worktree), wait until
+  sessions are done or waiting, and read / add / update the project's to-dos.
+- **Starting one:** "New boss" (app) / `b` (dashboard) starts Claude Code in the project
+  with those tools added at launch (never by editing my config). It's listed at the top of
+  the project with a `★` instead of a status dot, and works like any session (type into it,
+  rename, kill, notifications). It can see every session in every project; it starts new
+  ones in its own project unless I name another folder.
+- **How much it may do**, chosen when starting it and shown in its header (changeable):
+  - *Watch* — only look (list, read, wait, read to-dos).
+  - *Ask* (default) — may also send messages, start sessions and change to-dos, but each
+    such action shows me "Boss wants to … — Allow / Deny" (in the app and the dashboard,
+    plus a notification), and waits for my answer.
+  - *Act* — does those without asking.
+  - It never kills sessions, deletes worktrees, merges or opens PRs.
+- Sessions it started are marked "by boss", and what it sends a session appears in that
+  session like a typed prompt, so I can always see what it told whom.
+- **Accept:** in a project with three to-dos I tell a boss in *Ask* mode "start the three
+  to-dos in parallel worktrees and tell me when they're all done". I'm asked three times,
+  three sessions start (linked to the to-dos), and when they finish the boss reports what
+  each did and the to-dos show *to review*. A boss in *Watch* mode asked the same explains it
+  isn't allowed. Tests drive the boss tools directly with the fake agent; no real AI CLI.
+
+### Later / maybe
 - One place to define MCP servers that get synced into every tool.
 - MCP gateway: agents connect through harness so I can see each tool call live.
-- An "orchestrator" session that can list, read and message other sessions.
 - Remote: `harness ssh <host>` to see sessions on another machine.
+- Saved prompts, search across sessions, history of ended sessions, cost per session.
