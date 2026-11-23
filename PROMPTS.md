@@ -102,7 +102,9 @@ steps in the README yourself before moving on. If something's off, describe what
 
 ## M8
 
-> Read SPEC.md and CLAUDE.md. M0–M7 are done. Build milestone M8: tidy up. Multi-select and
+> Read SPEC.md and CLAUDE.md. M0–M7 are done. Build milestone M8: tidy up. A "Name" field
+> and a "Project" choice (projects with sessions open; fills in the folder) in the
+> new-session dialog of the app and the dashboard. Multi-select and
 > one-confirm bulk kill in the app (⌘-click, Shift-click, ⌘A, ⌫) and the dashboard (`Space`
 > marks, `x` kills marked, `Esc` clears), "Clean up" per project (app button, dashboard `C`)
 > with a tick-list confirm, optional worktree deletion reusing the existing kill-with-worktree

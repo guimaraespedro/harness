@@ -277,7 +277,17 @@ stays; both show the same live sessions at the same time.
   sessions with the same status. A notification for a waiting session takes me to it.
 
 ### M8 — tidy up
-Get rid of many sessions at once instead of one by one.
+Get rid of many sessions at once instead of one by one, and start new ones where I want them
+with the name I want.
+
+- **Name in the new-session dialog** (app and dashboard, for agents and terminals): an
+  optional "Name" field. Left empty, naming works as today (folder name, then auto-title
+  from the first prompt). A name I type is kept: auto-title never replaces it.
+- **Pick the project from a list.** The new-session dialog has a "Project" choice listing
+  every project that has sessions open (app: a drop-down; dashboard: a row of names picked
+  with ←/→, like the tool), preset to the current project. Choosing one fills in the folder.
+  The folder can still be typed / chosen with "Choose…" for a new project; the list then
+  shows "Other folder".
 
 - **Select several, kill once.** In the app, ⌘-click / Shift-click selects several sessions
   (⌘A selects every session in the focused project); right-click or ⌫ → "Kill N sessions".
