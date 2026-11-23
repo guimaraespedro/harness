@@ -56,11 +56,13 @@ enum Cmd {
     Attach { id: String },
     /// Rename a session.
     Rename { id: String, name: String },
-    /// Stop a session (if it's running) and remove it from the list.
+    /// Stop sessions (if they're running) and remove them from the list.
     Kill {
-        id: String,
-        /// Also delete the git worktree harness created for it (refused if it has
-        /// uncommitted changes; the branch is kept).
+        /// Session ids, id prefixes or names.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Also delete the git worktrees harness created for them (one with uncommitted
+        /// changes is kept; branches are always kept).
         #[arg(long)]
         delete_worktree: bool,
     },
@@ -205,17 +207,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Kill {
-            id,
+            ids,
             delete_worktree,
         }) => {
-            expect_ok(client.request(
-                &Request::Kill {
-                    id,
-                    delete_worktree,
-                },
-                true,
-            )?)?;
-            Ok(ExitCode::SUCCESS)
+            client.connect_or_start()?;
+            let failed = client.kill_many(&ids, delete_worktree);
+            for (id, why) in &failed {
+                eprintln!("harness: {id}: {why}");
+            }
+            Ok(if failed.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Some(Cmd::Mcp {
             refresh,
@@ -291,7 +295,7 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
             tool: spec.tool.clone(),
             args: Vec::new(),
             cwd: spec.cwd.clone(),
-            name: None,
+            name: spec.name.clone(),
             model: spec.model.clone(),
             prompt: spec.prompt.clone(),
             env: client_env(),

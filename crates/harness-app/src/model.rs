@@ -3,11 +3,12 @@
 //! this; every rule (order, grouping, filter, selection) lives here so it can be tested.
 
 use harness_core::listing::{
-    display_order, is_waiting, matches_filter, project_name, project_root,
+    cleanup_candidate, display_order, is_waiting, kill_needs_confirm, matches_filter, project_name,
+    project_root,
 };
 use harness_core::{format_age, McpHealth, McpReport, SessionInfo, SessionState, Status};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// One session in the list.
@@ -30,6 +31,8 @@ pub struct Row {
     pub branch: Option<String>,
     /// ⌘1–⌘9 reaches it.
     pub shortcut: Option<usize>,
+    /// Part of a multi-selection (⌘-click / Shift-click / ⌘A).
+    pub marked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +44,8 @@ pub struct ProjectView {
     pub waiting: usize,
     /// Sessions in it (before the filter).
     pub count: usize,
+    /// Sessions "Clean up" would propose.
+    pub cleanable: usize,
     pub agents: Vec<Row>,
     pub terminals: Vec<Row>,
 }
@@ -90,6 +95,56 @@ pub struct ListView {
     pub total: usize,
     /// Where a new session starts by default: the selected session's project.
     pub folder: String,
+    /// Every project with sessions (whatever the filter), for the new-session dialog.
+    pub all_projects: Vec<ProjectRef>,
+    /// Sessions in the multi-selection.
+    pub marked: usize,
+    /// The user's home folder (`~` in a typed folder).
+    pub home: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectRef {
+    pub root: String,
+    pub name: String,
+}
+
+/// Sessions to kill together, for the confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KillList {
+    pub title: String,
+    pub items: Vec<KillItem>,
+    /// Ask first (false: only exited terminals, nothing to lose).
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KillItem {
+    pub id: String,
+    pub name: String,
+    /// `claude · idle`, `zsh · exited (0)`…
+    pub detail: String,
+    pub branch: Option<String>,
+    pub terminal: bool,
+    pub running: bool,
+}
+
+impl KillItem {
+    fn of(s: &SessionInfo) -> Self {
+        let tool = if s.is_terminal() {
+            s.program()
+        } else {
+            s.tool.clone()
+        };
+        Self {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            detail: format!("{tool} · {}", s.status_label()),
+            branch: s.worktree.as_ref().map(|w| w.branch.clone()),
+            terminal: s.is_terminal(),
+            running: s.is_running(),
+        }
+    }
 }
 
 /// The list's state: filter, folded projects, selection.
@@ -98,6 +153,8 @@ pub struct ListState {
     pub filter: String,
     pub collapsed: HashSet<PathBuf>,
     pub selected: Option<String>,
+    /// The multi-selection (empty: just the selected session).
+    pub marked: BTreeSet<String>,
     /// Project root per session folder (looking it up touches the disk).
     roots: HashMap<PathBuf, PathBuf>,
     /// The user's home folder, shown as `~`.
@@ -229,6 +286,103 @@ impl ListState {
         }
     }
 
+    /// A plain click: select one session, dropping the multi-selection.
+    pub fn select(&mut self, id: &str) {
+        self.selected = Some(id.to_string());
+        self.marked.clear();
+    }
+
+    /// ⌘-click: add or remove `id` (the session already selected joins in, as in Finder).
+    pub fn mark_toggle(&mut self, id: &str) {
+        if self.marked.is_empty() {
+            if let Some(sel) = self.selected.clone() {
+                self.marked.insert(sel);
+            }
+        }
+        if !self.marked.remove(id) {
+            self.marked.insert(id.to_string());
+        }
+    }
+
+    /// Shift-click: everything shown from the selected session to `id`.
+    pub fn mark_range(&mut self, sessions: &[SessionInfo], id: &str) {
+        let order = self.order(sessions);
+        let Some(to) = order.iter().position(|x| x == id) else {
+            return;
+        };
+        let from = self
+            .selected
+            .as_ref()
+            .and_then(|s| order.iter().position(|x| x == s))
+            .unwrap_or(to);
+        let (a, b) = (from.min(to), from.max(to));
+        self.marked = order[a..=b].iter().cloned().collect();
+    }
+
+    /// ⌘A: every session shown in the selected session's project.
+    pub fn mark_all(&mut self, sessions: &[SessionInfo]) {
+        let Some(root) = self
+            .selected
+            .as_ref()
+            .and_then(|id| sessions.iter().find(|s| &s.id == id))
+            .map(|s| s.cwd.clone())
+        else {
+            return;
+        };
+        let root = self.root_of(&root);
+        let shown: Vec<String> = self
+            .groups(sessions)
+            .into_iter()
+            .filter(|(r, _, _)| *r == root)
+            .flat_map(|(_, _, shown)| shown.into_iter().map(|s| s.id.clone()))
+            .collect();
+        self.marked = shown.into_iter().collect();
+    }
+
+    /// What "Kill" on session `id` kills: the whole multi-selection if `id` is in it, else
+    /// just `id`. In list order.
+    pub fn kill_list(&mut self, sessions: &[SessionInfo], id: &str) -> Option<KillList> {
+        let ids: Vec<String> = if self.marked.len() > 1 && self.marked.contains(id) {
+            self.order(sessions)
+                .into_iter()
+                .filter(|x| self.marked.contains(x))
+                .collect()
+        } else {
+            vec![id.to_string()]
+        };
+        let found: Vec<&SessionInfo> = ids
+            .iter()
+            .filter_map(|id| sessions.iter().find(|s| &s.id == id))
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let n = found.len();
+        Some(KillList {
+            title: if n == 1 {
+                format!("Kill {}?", found[0].name)
+            } else {
+                format!("Kill {n} sessions?")
+            },
+            confirm: found.iter().any(|s| kill_needs_confirm(s)),
+            items: found.into_iter().map(KillItem::of).collect(),
+        })
+    }
+
+    /// "Clean up" for the project at `root`: what it proposes, in list order.
+    pub fn cleanup_list(&mut self, sessions: &[SessionInfo], root: &Path) -> KillList {
+        let mut found: Vec<&SessionInfo> = sessions
+            .iter()
+            .filter(|s| cleanup_candidate(s) && self.root_of(&s.cwd) == root)
+            .collect();
+        found.sort_by(|a, b| display_order(a, b));
+        KillList {
+            title: format!("Clean up {}", project_name(root)),
+            confirm: true,
+            items: found.into_iter().map(KillItem::of).collect(),
+        }
+    }
+
     pub fn toggle_project(&mut self, root: &Path) {
         if !self.collapsed.remove(root) {
             self.collapsed.insert(root.to_path_buf());
@@ -241,11 +395,19 @@ impl ListState {
 
     pub fn view(&mut self, sessions: &[SessionInfo], now: u64) -> ListView {
         self.fix_selection(sessions);
+        self.marked
+            .retain(|id| sessions.iter().any(|s| &s.id == id));
+        let marked = self.marked.clone();
+        let mut all_projects = Vec::new();
         let collapsed = self.collapsed.clone();
         let mut shortcut = 0usize;
         let mut projects = Vec::new();
         let filtering = !self.filter.trim().is_empty();
         for (root, all, shown) in self.groups(sessions) {
+            all_projects.push(ProjectRef {
+                root: root.display().to_string(),
+                name: project_name(&root),
+            });
             if filtering && shown.is_empty() {
                 continue;
             }
@@ -274,6 +436,7 @@ impl ListState {
                     running: s.is_running(),
                     branch: s.worktree.as_ref().map(|w| w.branch.clone()),
                     shortcut: key,
+                    marked: marked.contains(&s.id),
                 }
             };
             let (terms, agents): (Vec<&SessionInfo>, Vec<&SessionInfo>) =
@@ -286,6 +449,7 @@ impl ListState {
                 collapsed: folded,
                 waiting: all.iter().filter(|s| is_waiting(s)).count(),
                 count: all.len(),
+                cleanable: all.iter().filter(|s| cleanup_candidate(s)).count(),
                 agents,
                 terminals,
             });
@@ -328,6 +492,9 @@ impl ListState {
             waiting: sessions.iter().filter(|s| is_waiting(s)).count(),
             total: sessions.len(),
             folder,
+            all_projects,
+            marked: self.marked.len(),
+            home: self.home.clone(),
         }
     }
 }
@@ -419,6 +586,103 @@ mod tests {
 
     fn ids(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn select_several_and_kill_them_together() {
+        let sessions = sample();
+        let mut l = ListState::new("/home/u");
+        // hevy shows: a2 (waiting), a3 (running), a1 (idle), t1; then side: b1.
+        l.select("a2");
+        // ⌘-click: the selected session joins in.
+        l.mark_toggle("a1");
+        assert_eq!(l.marked, ["a1", "a2"].map(String::from).into());
+        let v = l.view(&sessions, 100);
+        assert_eq!(v.marked, 2);
+        assert!(
+            v.projects[0]
+                .agents
+                .iter()
+                .find(|r| r.id == "a1")
+                .unwrap()
+                .marked
+        );
+        assert!(
+            !v.projects[0]
+                .agents
+                .iter()
+                .find(|r| r.id == "a3")
+                .unwrap()
+                .marked
+        );
+        // Killing one of the marked kills them all, in list order.
+        let k = l.kill_list(&sessions, "a1").unwrap();
+        assert_eq!(k.title, "Kill 2 sessions?");
+        assert!(k.confirm);
+        let ids: Vec<&str> = k.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "a1"]);
+        assert_eq!(k.items[1].detail, "claude · idle");
+        // Killing one that isn't marked kills just it.
+        let k = l.kill_list(&sessions, "b1").unwrap();
+        assert_eq!(k.items.len(), 1);
+        assert_eq!(k.title, "Kill name-b1?");
+        // ⌘-click again unmarks.
+        l.mark_toggle("a1");
+        assert_eq!(l.marked.len(), 1);
+        // Shift-click: a range across what's shown, from the selected session.
+        l.mark_range(&sessions, "t1");
+        assert_eq!(l.marked, ["a1", "a2", "a3", "t1"].map(String::from).into());
+        // ⌘A: the selected session's project only.
+        l.marked.clear();
+        l.select("b1");
+        l.mark_all(&sessions);
+        assert_eq!(l.marked, ["b1"].map(String::from).into());
+        // A plain click drops the selection.
+        l.select("a1");
+        assert!(l.marked.is_empty());
+        // Marks of sessions that are gone are dropped.
+        l.mark_toggle("a2");
+        let fewer: Vec<SessionInfo> = sessions.iter().filter(|s| s.id != "a2").cloned().collect();
+        assert_eq!(l.view(&fewer, 100).marked, 1);
+    }
+
+    #[test]
+    fn exited_terminals_go_without_a_confirm() {
+        let mut sessions = sample();
+        sessions[2].state = SessionState::Exited { code: Some(0) };
+        let mut l = ListState::new("/home/u");
+        assert!(!l.kill_list(&sessions, "t1").unwrap().confirm);
+        l.select("t1");
+        l.mark_toggle("a1");
+        assert!(l.kill_list(&sessions, "t1").unwrap().confirm);
+    }
+
+    #[test]
+    fn clean_up_lists_ended_and_idle_sessions_of_one_project() {
+        let mut sessions = sample();
+        sessions[2].state = SessionState::Exited { code: Some(0) };
+        let mut stopped = session("a4", "/nonexistent/hevy", Status::Waiting, 50);
+        stopped.state = SessionState::Stopped;
+        stopped.worktree = Some(harness_core::WorktreeInfo {
+            repo: "/nonexistent/hevy".into(),
+            branch: "harness/a4".into(),
+        });
+        sessions.push(stopped);
+        let mut l = ListState::new("/home/u");
+        let v = l.view(&sessions, 100);
+        assert_eq!(v.projects[0].cleanable, 3);
+        assert_eq!(v.projects[1].cleanable, 0);
+        let c = l.cleanup_list(&sessions, Path::new("/nonexistent/hevy"));
+        assert_eq!(c.title, "Clean up hevy");
+        let ids: Vec<&str> = c.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a4", "t1"]);
+        assert_eq!(c.items[1].branch.as_deref(), Some("harness/a4"));
+        // Every project is offered to the new-session dialog, whatever the filter.
+        l.filter = "name-b1".into();
+        let v = l.view(&sessions, 100);
+        assert_eq!(v.projects.len(), 1);
+        let names: Vec<&str> = v.all_projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["hevy", "side"]);
     }
 
     #[test]

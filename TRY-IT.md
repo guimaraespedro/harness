@@ -3,6 +3,62 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M8: tidy up
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+**In the app** (`harness app`):
+
+1. **Name and project in ⌘N.** The new-session window has a **Name** box (leave it empty
+   for the usual automatic name) and a **Project** list with every project that has
+   sessions. Pick one and the folder fills in; type or **Choose…** another folder and it
+   says **Other folder**. Give a session a name and a first prompt: it keeps your name.
+
+2. **Select several.** ⌘-click sessions to add or remove them (the selected one joins in),
+   Shift-click to select a range. Selected rows get a blue edge and a **"3 selected"** bar
+   appears under the list. After a ⌘-click the list has the keys: **⌘A** selects every
+   session in that project, **⌫** kills the selection, **Esc** clears it. A plain click
+   goes back to one session.
+
+3. **Kill them in one go:** **Kill 3…** in the bar, ⌫, or right-click → **Kill 3
+   Sessions…**. One window lists them, each with a tick: untick any you want to keep, then
+   **Kill**. If any has a worktree, **Also delete their worktree folders** is ticked; a
+   worktree with uncommitted changes is kept anyway and the window says which one and why.
+   Branches are always kept.
+
+4. **Clean up:** each project's header has a **Clean up** button (when there's something
+   to clean). It proposes every session that has ended, every closed terminal, and every
+   agent that is idle and already read. Never one that's working, waiting for you, or has
+   an unread result. Untick what you want to keep, then **Kill**.
+
+**In the dashboard** (`harness` in iTerm2):
+
+5. **n** has two new rows: **Name** (type one, or leave it) and **Project** (←/→ picks a
+   project and fills in the folder; "other folder" when you've typed another).
+
+6. **Space** marks the selected session (a `✓` in front of it); mark a few, then **x** kills
+   them all with one confirm (space unticks one there, **w** toggles deleting worktrees).
+   **Esc** clears the marks; switching project clears them too, so `x` never kills
+   something you can't see.
+
+7. **C** opens Clean up for the current project, same rules as the app.
+
+**From the command line:** `harness kill <id> <id> …` kills several at once
+(`--delete-worktree` too); it says which ones it couldn't do.
+
+8. **Acceptance:** with 6 sessions in a project (2 running, 2 ended, 1 idle, 1 closed
+   terminal), Clean up proposes exactly the 4 that aren't running; untick one and confirm:
+   the other 3 are gone in both the app and the dashboard. Select 2 sessions with ⌘-click
+   and kill them with one confirm. A worktree with uncommitted changes survives a bulk
+   kill and you're told why.
+
 ## How to try it — M7: the Mac app
 
 **Before you start (once):** stop the old background process, install the new command

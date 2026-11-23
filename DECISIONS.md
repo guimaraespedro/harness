@@ -689,3 +689,54 @@ increasing precedence. Nothing outside the adapters knows these paths.
   environment has no screen-recording or accessibility permission. Not in normal builds.
 - Also fixed a flaky M5 test (`keys_reach_the_agent_byte_for_byte`): it typed the next key
   before the fake agent had read a lone Esc, because `key: \x1b` also matched earlier lines.
+
+## M8
+
+### Killing several at once
+- **No new daemon request.** Clients kill one session after another (`Client::kill_many`)
+  and collect what failed; every other session still goes. `harness kill` takes several
+  ids and exits non-zero if any failed, printing which.
+- **Who is proposed by Clean up** (`listing::cleanup_candidate`, shared by the app and the
+  dashboard): sessions that aren't running (ended, stopped by a daemon restart, exited
+  terminals) and agents that are idle with nothing unread. A stopped session can still be
+  resumed, but it isn't in use; unticking keeps it. Live terminals are never proposed.
+- **Confirm rule** (`listing::kill_needs_confirm`): as before, only exited terminals go
+  without asking; a selection made only of those is removed at once.
+- **Worktrees in a bulk kill**: one "also delete their worktree folders" choice, ticked,
+  for the whole selection. A worktree with uncommitted changes is kept; the daemon now says
+  so plainly ("it has uncommitted changes") instead of passing on git's message, which
+  suggested `--force`.
+
+### The app
+- **Multi-selection lives in Rust** (`ListState.marked`): ⌘-click toggles (the selected
+  session joins the first time, as in Finder), Shift-click selects the range from the
+  selected session in list order, ⌘A selects the shown sessions of the selected session's
+  project. A plain click (or any other way of selecting one session) clears it. Sessions
+  that disappear drop out of it.
+- **⌘A is the app's own menu item** instead of the stock "Select All", so the page decides
+  what it means: text in a text box, the terminal's text when the terminal has focus, or
+  every session when the list has focus (after a ⌘-/Shift-click).
+- Killing a session that's part of a multi-selection (⌫, right-click, File → Kill, the
+  bar's button) kills the whole selection; one that isn't, just itself (old dialog).
+- When some of a bulk kill fails, the confirm stays open listing what went wrong, with a
+  Close button.
+
+### The dashboard
+- `Space` marks, `x` kills the marked ones, `Esc` clears marks (before clearing a filter).
+  **Switching project tab clears the marks**, so `x` only ever kills sessions on screen.
+  With marks, the key bar shows "N marked · x kill them · space · esc".
+- `C` (capital, so it can't be hit by accident) opens Clean up for the current project.
+- The kill-several dialog lists every session with a tick box (`space` unticks, `w`
+  toggles worktrees, Enter/`y` kills, Esc/`n` cancels); it scrolls when the list is longer
+  than the screen.
+
+### Name and project in the new-session dialog
+- **Name**: optional; sent as the session name (the daemon already keeps a given name and
+  turns off auto-titling for it). Shown for terminals too.
+- **Project**: every project with sessions open, whatever the filter, plus "Other folder".
+  It follows the Folder field: a folder equal to a project's root selects it, anything else
+  shows "Other folder". In the dashboard ←/→ (or a letter) picks a project; there's no
+  "other folder" to pick, it's what you get by typing a folder.
+- The dashboard dialog's title no longer names the project ("New session", "New session in
+  a git worktree"), since the Project row says it.
+

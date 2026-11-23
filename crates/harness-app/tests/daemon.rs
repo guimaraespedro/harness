@@ -71,6 +71,7 @@ impl Env {
     fn create_in(&self, tool: &str, folder: &Path, cols: u16, rows: u16) -> SessionInfo {
         let spec = CreateSpec {
             tool: tool.into(),
+            name: None,
             model: None,
             prompt: None,
             folder: folder.display().to_string(),
@@ -310,6 +311,54 @@ fn list_model_from_the_daemon() {
     assert!(v.selected.is_some() && v.selected != Some(a.id.clone()));
     assert_eq!(v.selected, first);
     assert_eq!(v.total, 2);
+}
+
+/// M8: a name typed in the new-session dialog; selecting several and killing them at once.
+#[test]
+fn named_sessions_and_killing_several() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let spec = CreateSpec {
+        tool: "fakeagent".into(),
+        name: Some("  my agent  ".into()),
+        model: None,
+        prompt: None,
+        folder: env.work.path().display().to_string(),
+        worktree: false,
+        cols: 80,
+        rows: 24,
+    };
+    let named = env
+        .client
+        .create(&new_request(spec, harness_client::client_env()))
+        .unwrap();
+    assert_eq!(named.name, "my agent");
+    assert!(
+        !named.auto_title,
+        "a typed name isn't replaced by the first prompt"
+    );
+    let b = env.create("fakeagent", 80, 24);
+    let c = env.create("shell", 80, 24);
+
+    let sessions = env.client.sessions().unwrap();
+    let mut st = ListState::new("");
+    st.select(&named.id);
+    st.mark_toggle(&c.id);
+    let list = st.kill_list(&sessions, &c.id).unwrap();
+    let ids: Vec<String> = list.items.iter().map(|i| i.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&named.id) && ids.contains(&c.id));
+    let failed = env.client.kill_many(&ids, false);
+    assert!(failed.is_empty(), "{failed:?}");
+    let left: Vec<String> = env
+        .client
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(left, std::slice::from_ref(&b.id));
+    assert_eq!(st.view(&env.client.sessions().unwrap(), 0).marked, 0);
 }
 
 /// The app watches for "needs you" events and shows the notifications itself; the daemon

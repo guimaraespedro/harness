@@ -10,7 +10,7 @@ use harness_core::config::Settings;
 use harness_core::paths::Paths;
 use harness_core::{McpReport, Request, ScreenSnapshot, SessionInfo, TERMINAL_TOOL};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -383,8 +383,66 @@ fn model(state: St<'_>) -> Model {
 
 #[tauri::command]
 fn select(state: St<'_>, id: String) {
-    lock(&state.list).selected = Some(id);
+    lock(&state.list).select(&id);
     state.publish();
+}
+
+/// The multi-selection: `toggle` (⌘-click), `range` (Shift-click), `all` (⌘A: the
+/// selected session's project), `clear`.
+#[tauri::command]
+fn mark(state: St<'_>, id: Option<String>, mode: String) {
+    let sessions = lock(&state.sessions).clone();
+    {
+        let mut list = lock(&state.list);
+        match (mode.as_str(), id) {
+            ("toggle", Some(id)) => list.mark_toggle(&id),
+            ("range", Some(id)) => list.mark_range(&sessions, &id),
+            ("all", _) => list.mark_all(&sessions),
+            _ => list.marked.clear(),
+        }
+    }
+    state.publish();
+}
+
+/// What killing session `id` would kill (the multi-selection, if it's in it).
+#[tauri::command]
+fn kill_list(state: St<'_>, id: String) -> Option<crate::model::KillList> {
+    let sessions = lock(&state.sessions).clone();
+    let list = lock(&state.list).kill_list(&sessions, &id);
+    list
+}
+
+/// What "Clean up" proposes for the project at `root`.
+#[tauri::command]
+fn cleanup_list(state: St<'_>, root: String) -> crate::model::KillList {
+    let sessions = lock(&state.sessions).clone();
+    let list = lock(&state.list).cleanup_list(&sessions, Path::new(&root));
+    list
+}
+
+/// Kill several sessions. Returns what went wrong (`name: why`), if anything; the others
+/// are gone.
+#[tauri::command]
+async fn kill_many(
+    state: St<'_>,
+    ids: Vec<String>,
+    delete_worktrees: bool,
+) -> Result<Vec<String>, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let names: HashMap<String, String> = lock(&shared.sessions)
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        let failed = shared.client()?.kill_many(&ids, delete_worktrees);
+        lock(&shared.list).marked.clear();
+        shared.refresh();
+        Ok(failed
+            .into_iter()
+            .map(|(id, why)| format!("{}: {why}", names.get(&id).unwrap_or(&id)))
+            .collect())
+    })
+    .await
 }
 
 /// ⌘↓ / ⌘↑.
@@ -508,6 +566,9 @@ async fn tools(state: St<'_>) -> Result<Vec<String>, String> {
 #[derive(Debug, Deserialize)]
 pub struct CreateSpec {
     pub tool: String,
+    /// Empty: the folder's name, then an auto-title from the first prompt.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -527,7 +588,7 @@ pub fn new_request(spec: CreateSpec, env: BTreeMap<String, String>) -> Request {
         tool: spec.tool,
         args: Vec::new(),
         cwd: expand_tilde(spec.folder.trim()),
-        name: None,
+        name: clean(spec.name),
         model: if terminal { None } else { clean(spec.model) },
         prompt: if terminal { None } else { clean(spec.prompt) },
         env,
@@ -561,6 +622,7 @@ async fn new_terminal(state: St<'_>, cols: u16, rows: u16) -> Result<String, Str
         state,
         CreateSpec {
             tool: TERMINAL_TOOL.into(),
+            name: None,
             model: None,
             prompt: None,
             folder,
@@ -634,12 +696,27 @@ fn session_menu(
 ) -> Result<(), String> {
     let s = lock(&state.sessions).iter().find(|s| s.id == id).cloned();
     let Some(s) = s else { return Ok(()) };
+    let many = {
+        let list = lock(&state.list);
+        if list.marked.len() > 1 && list.marked.contains(&id) {
+            list.marked.len()
+        } else {
+            0
+        }
+    };
     let item = |action: &str, label: &str| {
         MenuItemBuilder::with_id(format!("ctx|{action}|{id}"), label)
             .build(&app)
             .map_err(|e| e.to_string())
     };
     let mut menu = MenuBuilder::new(&app);
+    if many > 0 {
+        let menu = menu
+            .item(&item("kill", &format!("Kill {many} Sessions…"))?)
+            .build()
+            .map_err(|e| e.to_string())?;
+        return menu.popup(window).map_err(|e| e.to_string());
+    }
     if !s.is_running() {
         menu = menu.item(&item(
             "resume",
@@ -715,7 +792,9 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .cut()
         .copy()
         .paste()
-        .select_all()
+        // Not the stock item: the page decides (text in a box, the terminal's text, or
+        // every session when the list has the focus).
+        .item(&item("select_all", "Select All", Some("CmdOrCtrl+A"))?)
         .separator()
         .item(&item("filter", "Filter Sessions", Some("CmdOrCtrl+F"))?)
         .build()?;
@@ -760,6 +839,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             model,
             select,
+            mark,
+            kill_list,
+            cleanup_list,
+            kill_many,
             step,
             nth,
             set_filter,

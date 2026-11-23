@@ -154,12 +154,16 @@ pub fn top_of(cwd: &Path) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?))
 }
 
-/// Remove a worktree. Refuses (with git's explanation) if it has uncommitted changes or
+/// Remove a worktree. Refuses ("it has uncommitted changes") if it has changes or
 /// untracked files, so no work is lost. The branch is kept.
 pub fn remove(info: &WorktreeInfo, path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
         let _ = git(&info.repo, &["worktree", "prune"]);
         return Ok(());
+    }
+    // Say it plainly (git's own message suggests `--force`, which would lose the work).
+    if !git(path, &["status", "--porcelain"])?.trim().is_empty() {
+        anyhow::bail!("it has uncommitted changes");
     }
     let path_s = path.to_string_lossy().into_owned();
     git(&info.repo, &["worktree", "remove", &path_s])?;
@@ -223,7 +227,7 @@ mod tests {
         // Uncommitted work keeps it from being removed.
         std::fs::write(c.path.join("new.txt"), "work").unwrap();
         let err = remove(&c.info, &c.path).unwrap_err().to_string();
-        assert!(err.contains("untracked"), "{err}");
+        assert_eq!(err, "it has uncommitted changes");
         std::fs::remove_file(c.path.join("new.txt")).unwrap();
         remove(&c.info, &c.path).unwrap();
         assert!(!c.path.exists());

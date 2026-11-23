@@ -161,6 +161,7 @@ function render(m) {
   const prev = model;
   model = m;
   renderList();
+  renderMarks();
   renderHeader();
   renderMcpBar();
   syncView(false, prev);
@@ -169,6 +170,7 @@ function render(m) {
 function rowHtml(r, selected) {
   const cls = ['row', `state-${r.class}`];
   if (r.id === selected) cls.push('selected');
+  if (r.marked) cls.push('marked');
   const title = `${r.name} · ${r.tool} · ${r.label}${r.branch ? ' · ' + r.branch : ''}`;
   return `<div class="${cls.join(' ')}" data-id="${esc(r.id)}" title="${esc(title)}">
     <span class="glyph ${r.class}">${esc(r.glyph)}</span>
@@ -193,6 +195,7 @@ function renderList() {
     html += `<div class="project"><div class="project-head" data-root="${esc(p.root)}" title="${esc(p.root)}">
       <span class="caret">${p.collapsed ? '▸' : '▾'}</span><span class="pname">${esc(p.name)}</span>
       ${p.waiting ? `<span class="pwait">${p.waiting} waiting</span>` : ''}
+      ${p.cleanable ? `<button class="cleanup" data-root="${esc(p.root)}" title="Remove ended and idle sessions">Clean up</button>` : ''}
       ${p.collapsed ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
     if (!p.collapsed) {
       for (const r of p.agents) html += rowHtml(r, m.list.selected);
@@ -204,6 +207,19 @@ function renderList() {
     html += '</div>';
   }
   list.innerHTML = html;
+}
+
+function renderMarks() {
+  const n = model.list.marked;
+  $('marks-bar').hidden = !n;
+  $('marks-count').textContent = `${n} selected`;
+  $('marks-kill').textContent = n > 1 ? `Kill ${n}…` : 'Kill…';
+}
+function firstMarked() {
+  for (const p of model?.list.projects || []) {
+    for (const r of [...p.agents, ...p.terminals]) if (r.marked) return r.id;
+  }
+  return null;
 }
 
 function renderHeader() {
@@ -266,9 +282,17 @@ function syncView(force, prev) {
 // Clicks
 
 $('list').addEventListener('click', (e) => {
+  const clean = e.target.closest('.cleanup');
+  if (clean) { askCleanup(clean.dataset.root); return; }
   const head = e.target.closest('.project-head');
   if (head) { invoke('toggle_project', { root: head.dataset.root }); return; }
   const row = e.target.closest('.row');
+  // ⌘-click / Shift-click: select several (the list keeps the keys: ⌘A, ⌫, Esc).
+  if (row && !e.target.closest('input') && (e.metaKey || e.shiftKey)) {
+    invoke('mark', { id: row.dataset.id, mode: e.metaKey ? 'toggle' : 'range' });
+    $('list').focus();
+    return;
+  }
   if (row && !e.target.closest('input')) {
     invoke('select', { id: row.dataset.id });
     if (page === 'mcp') showPage('sessions');
@@ -277,6 +301,19 @@ $('list').addEventListener('click', (e) => {
     setTimeout(() => { if (!renaming) term.focus(); }, 0);
   }
 });
+$('list').addEventListener('keydown', (e) => {
+  if (e.target !== $('list')) return; // not while renaming
+  if ((e.key === 'Backspace' || e.key === 'Delete') && !e.metaKey) {
+    e.preventDefault();
+    const id = firstMarked() || model?.list.selected;
+    if (id) askKill(id);
+  } else if (e.key === 'Escape' && model?.list.marked) {
+    e.preventDefault();
+    invoke('mark', { mode: 'clear' });
+  }
+});
+$('marks-kill').onclick = () => { const id = firstMarked(); if (id) askKill(id); };
+$('marks-clear').onclick = () => { invoke('mark', { mode: 'clear' }); term.focus(); };
 $('list').addEventListener('dblclick', (e) => {
   const row = e.target.closest('.row');
   if (row && e.target.closest('.name')) startRename(row.dataset.id);
@@ -344,10 +381,18 @@ function findRow(id) {
 }
 
 let killTarget = null;
-function askKill(id) {
+async function askKill(id) {
+  const list = await invoke('kill_list', { id }).catch(() => null);
+  if (!list) return;
+  if (!list.confirm) {
+    // Only exited terminals: nothing to lose.
+    const failed = await invoke('kill_many', { ids: list.items.map((i) => i.id), deleteWorktrees: false }).catch((e) => [String(e)]);
+    if (failed.length) setBanner(failed.join('\n'), [], true);
+    return;
+  }
+  if (list.items.length > 1) { showBulk(list); return; }
   const r = findRow(id) || (model.list.current?.id === id ? model.list.current : null);
   if (!r) return;
-  if (r.terminal && !r.running) { invoke('kill', { id, deleteWorktree: false }); return; }
   killTarget = id;
   $('kill-title').textContent = `Kill ${r.name}?`;
   $('kill-text').textContent = r.terminal
@@ -365,6 +410,53 @@ async function doKill(deleteWorktree) {
     term.focus();
   } catch (e) { $('kill-error').textContent = String(e); }
 }
+// Several at once: marked sessions, or "Clean up". Each can be unticked.
+let bulkDone = false;
+function showBulk(list) {
+  bulkDone = false;
+  $('bulk-title').textContent = list.title;
+  $('bulk-items').innerHTML = list.items.map((i) => `<label class="check"><input type="checkbox" checked data-id="${esc(i.id)}"><span>${esc(i.name)}<small>${esc(i.detail)}</small>${i.branch ? `<span class="wt">⎇ ${esc(i.branch)}</span>` : ''}</span></label>`).join('');
+  $('bulk-wt-row').hidden = !list.items.some((i) => i.branch);
+  $('bulk-wt').checked = true;
+  $('bulk-error').textContent = '';
+  $('bulk-ok').hidden = false;
+  $('bulk-cancel').textContent = 'Cancel';
+  bulkCount();
+  $('bulk-dialog').showModal();
+  $('bulk-ok').focus();
+}
+function bulkIds() {
+  return [...$('bulk-items').querySelectorAll('input:checked')].map((el) => el.dataset.id);
+}
+function bulkCount() {
+  const n = bulkIds().length;
+  $('bulk-ok').textContent = n === 1 ? 'Kill 1 session' : `Kill ${n} sessions`;
+  $('bulk-ok').disabled = n === 0;
+}
+$('bulk-items').addEventListener('change', bulkCount);
+$('bulk-ok').onclick = async () => {
+  const ids = bulkIds();
+  if (!ids.length) return;
+  $('bulk-ok').disabled = true;
+  $('bulk-ok').textContent = 'Killing…';
+  let failed;
+  try {
+    failed = await invoke('kill_many', { ids, deleteWorktrees: !$('bulk-wt-row').hidden && $('bulk-wt').checked });
+  } catch (e) { failed = [String(e)]; }
+  if (!failed.length) { $('bulk-dialog').close(); term.focus(); return; }
+  // Some couldn't go all the way (e.g. a worktree with changes): say which, then Close.
+  bulkDone = true;
+  $('bulk-error').textContent = failed.join('\n');
+  $('bulk-ok').hidden = true;
+  $('bulk-cancel').textContent = 'Close';
+  $('bulk-cancel').focus();
+};
+$('bulk-cancel').onclick = () => { $('bulk-dialog').close(); term.focus(); };
+async function askCleanup(root) {
+  const list = await invoke('cleanup_list', { root }).catch(() => null);
+  if (list?.items.length) showBulk(list);
+}
+
 $('kill-ok').onclick = () => doKill(false);
 $('kill-worktree').onclick = () => doKill(true);
 $('kill-cancel').onclick = () => { $('kill-dialog').close(); term.focus(); };
@@ -382,10 +474,15 @@ async function openNew() {
   const prevTool = sel.value;
   sel.innerHTML = toolsCache.map((t) => `<option value="${esc(t)}">${t === 'shell' ? 'terminal' : esc(t)}</option>`).join('');
   sel.value = toolsCache.includes(prevTool) ? prevTool : (toolsCache.includes('claude') ? 'claude' : toolsCache[0]);
+  $('new-name').value = '';
   $('new-model').value = '';
   $('new-prompt').value = '';
   $('new-worktree').checked = false;
+  const projects = model?.list.all_projects || [];
+  $('new-project').innerHTML = projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name)}</option>`).join('') +
+    '<option value="">Other folder</option>';
   $('new-folder').value = model?.list.folder || '';
+  folderChanged();
   toolChanged();
   $('new-dialog').showModal();
   $('new-prompt').focus();
@@ -393,11 +490,26 @@ async function openNew() {
 function toolChanged() {
   const terminal = $('new-tool').value === 'shell';
   document.querySelectorAll('#new-form .agent-only').forEach((el) => { el.hidden = terminal; });
+  $('new-name').placeholder = terminal ? "the folder's name" : 'from the first prompt';
 }
+// The Project list follows the folder: a project's folder picks it, anything else is
+// "Other folder".
+function folderChanged() {
+  const f = $('new-folder').value.trim().replace(/\/+$/, '');
+  const home = model?.list.home || '';
+  const full = f.startsWith('~') && home ? home + f.slice(1) : f;
+  const match = [...$('new-project').options].find((o) => o.value && o.value === full);
+  $('new-project').value = match ? match.value : '';
+}
+$('new-folder').addEventListener('input', folderChanged);
+$('new-project').onchange = () => {
+  if ($('new-project').value) $('new-folder').value = $('new-project').value;
+  else { $('new-folder').focus(); $('new-folder').select(); }
+};
 $('new-tool').onchange = toolChanged;
 $('new-pick').onclick = async () => {
   const picked = await invoke('pick_folder', { start: $('new-folder').value }).catch(() => null);
-  if (picked) $('new-folder').value = picked;
+  if (picked) { $('new-folder').value = picked; folderChanged(); }
 };
 $('new-cancel').onclick = () => { $('new-dialog').close(); term.focus(); };
 $('new-form').addEventListener('submit', async (e) => {
@@ -407,7 +519,7 @@ $('new-form').addEventListener('submit', async (e) => {
   $('new-error').textContent = '';
   fit.fit();
   const spec = {
-    tool: $('new-tool').value, model: $('new-model').value, prompt: $('new-prompt').value,
+    tool: $('new-tool').value, name: $('new-name').value, model: $('new-model').value, prompt: $('new-prompt').value,
     folder: $('new-folder').value, worktree: $('new-worktree').checked, cols: term.cols, rows: term.rows,
   };
   try {
@@ -534,6 +646,13 @@ const actions = {
   rename: (id) => { const s = id || model?.list.selected; if (s) { showPage('sessions'); startRename(s); } },
   kill: (id) => { const s = id || model?.list.selected; if (s) askKill(s); },
   resume: (id) => { invoke('select', { id }); attach(id); },
+  select_all: () => {
+    const a = document.activeElement;
+    if (a?.classList.contains('xterm-helper-textarea')) { term.selectAll(); return; }
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) { a.select(); return; }
+    if (a === $('list') && page === 'sessions') { invoke('mark', { mode: 'all' }); return; }
+    if (page === 'sessions') term.selectAll();
+  },
 };
 listen('menu', (e) => {
   const f = actions[e.payload.action];

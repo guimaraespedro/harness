@@ -937,7 +937,7 @@ impl Daemon {
             worktree::remove(&wt, &top).map_err(|e| {
                 anyhow::anyhow!(
                     "the session is gone, but its worktree was kept: {e} \
-                     (it's at {}; branch {})",
+                     (it's at {}, branch {})",
                     top.display(),
                     wt.branch
                 )

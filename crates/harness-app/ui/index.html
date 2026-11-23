@@ -14,7 +14,13 @@
       <div id="filter-row">
         <input id="filter" type="search" placeholder="Filter sessions" spellcheck="false" autocomplete="off">
       </div>
-      <nav id="list" aria-label="Sessions"></nav>
+      <nav id="list" aria-label="Sessions" tabindex="0"></nav>
+      <div id="marks-bar" hidden>
+        <span id="marks-count"></span>
+        <span class="spacer"></span>
+        <button id="marks-kill" class="danger">Kill…</button>
+        <button id="marks-clear" title="Clear the selection (Esc)">Clear</button>
+      </div>
       <div id="sidebar-buttons">
         <button id="btn-new" title="New session (⌘N)">+ New session</button>
         <button id="btn-term" title="New terminal (⌘T)">+ Terminal</button>
@@ -57,8 +63,10 @@
     <form id="new-form" method="dialog">
       <h2>New session</h2>
       <label>Tool <select id="new-tool"></select></label>
+      <label>Name <input id="new-name" placeholder="from the first prompt" spellcheck="false" autocomplete="off"></label>
       <label class="agent-only">Model <input id="new-model" placeholder="the tool's default" spellcheck="false" autocomplete="off"></label>
       <label class="agent-only">First prompt <textarea id="new-prompt" rows="4" placeholder="optional"></textarea></label>
+      <label>Project <select id="new-project"></select></label>
       <label>Folder
         <span class="folder-row"><input id="new-folder" spellcheck="false" autocomplete="off"><button type="button" id="new-pick">Choose…</button></span>
       </label>
@@ -80,6 +88,20 @@
         <button type="button" id="kill-cancel">Cancel</button>
         <button type="button" id="kill-worktree" class="danger">Kill and delete worktree</button>
         <button type="button" id="kill-ok" class="danger primary">Kill</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="bulk-dialog">
+    <form method="dialog">
+      <h2 id="bulk-title"></h2>
+      <p class="note">These stop and leave the list. Untick any you want to keep.</p>
+      <div id="bulk-items"></div>
+      <label class="check" id="bulk-wt-row"><input type="checkbox" id="bulk-wt" checked><span>Also delete their worktree folders<small>A worktree with uncommitted changes is kept. Branches are always kept.</small></span></label>
+      <p id="bulk-error" class="error"></p>
+      <div class="buttons">
+        <button type="button" id="bulk-cancel">Cancel</button>
+        <button type="button" id="bulk-ok" class="danger primary">Kill</button>
       </div>
     </form>
   </dialog>

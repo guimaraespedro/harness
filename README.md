@@ -95,6 +95,8 @@ the terminal dashboard work side by side on the same sessions.
   it needs you.
 - **Automatic names.** A session is named after its first prompt. Rename it with `r`.
 - **Filter** with `/` (by name, tool or branch), **kill** with `x`, **help** with `?`.
+- **Tidy up in one go.** Select several sessions and kill them with one confirm, or let
+  **Clean up** propose everything that has ended or sits idle.
 
 ### Safe with your files
 
@@ -140,9 +142,11 @@ just another window onto the same background process: quitting it never stops an
 |---|---|
 | click a session | Show it on the right and type into it (every key but ⌘ goes to the agent) |
 | trackpad / ⌘C / ⌘V | Scroll back through its history, copy, paste. Hold Option to select text when the agent uses the mouse |
-| ⌘N / ⌘T | New session (tool, model, first prompt, folder, worktree) / new terminal |
+| ⌘N / ⌘T | New session (tool, name, model, first prompt, project or folder, worktree) / new terminal |
 | double-click a name | Rename (also: right-click → Rename…) |
 | right-click → Kill… | Kill, after asking (an ended terminal is just removed) |
+| ⌘-click / Shift-click | Select several; then ⌘A selects the whole project, ⌫ kills them (one confirm), Esc clears |
+| **Clean up** (project header) | Remove ended, closed and idle sessions; untick any to keep |
 | ⌘F | Filter the list (Esc clears it) |
 | ⌘1–⌘9, ⌘↑ / ⌘↓ | Jump to the nth session, previous / next session |
 | ⌘M | MCP servers (click one for its tools or error; Re-check). ⌘0 or Esc goes back |
@@ -162,7 +166,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `harness attach <id\|name>` | Attach to a session, resuming it first if it isn't running |
 | `harness ls` | List sessions and their status (`--json` too) |
 | `harness rename <id\|name> <new name>` | Rename a session |
-| `harness kill <id\|name>` | Stop a session and remove it (`--delete-worktree` to also delete its worktree) |
+| `harness kill <id\|name>…` | Stop sessions and remove them (`--delete-worktree` to also delete their worktrees) |
 | `harness mcp` | List MCP servers and their health (`--tools`, `--refresh`, `--json`) |
 | `harness daemon --stop` | Stop the background process **and every session it runs** |
 
@@ -176,11 +180,13 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `Ctrl-]` | While typing: back to the list. `Ctrl-]` `f` goes full screen (and `Ctrl-]` comes back to typing) |
 | `f` | Full screen (attach). `Ctrl-]` comes back |
 | mouse wheel | Scroll the pane through the session's history |
-| `n` | New session: tool, model, first prompt, folder |
+| `n` | New session: tool, name, model, first prompt, project or folder |
 | `w` | New session in a fresh git worktree |
 | `m` | MCP screen (`R` re-checks, `Enter` shows details, `Esc` goes back) |
 | `r` | Rename |
-| `x` | Kill (asks first) |
+| `x` | Kill (asks first); with marks, kills every marked session |
+| `Space` / `Esc` | Mark / unmark a session; clear the marks |
+| `C` | Clean up: remove ended, closed and idle sessions in this project |
 | `/` | Filter |
 | `?` | Help |
 | `q` | Quit the dashboard (agents keep running) |

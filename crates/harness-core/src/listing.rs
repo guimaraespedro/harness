@@ -75,3 +75,80 @@ pub fn matches_filter(s: &SessionInfo, needle: &str) -> bool {
 pub fn is_waiting(s: &SessionInfo) -> bool {
     s.is_running() && !s.is_terminal() && s.status == Status::Waiting
 }
+
+/// What "Clean up" proposes to remove: sessions that aren't running any more (ended or
+/// stopped agents, exited terminals) and agents that are idle with nothing unread. Never a
+/// session that's working, waiting for the user, or has an unread result, and never a live
+/// terminal.
+pub fn cleanup_candidate(s: &SessionInfo) -> bool {
+    !s.is_running() || (!s.is_terminal() && s.status == Status::Idle)
+}
+
+/// Killing it asks first. Only a terminal whose shell has exited goes without a confirm
+/// (there's nothing to lose).
+pub fn kill_needs_confirm(s: &SessionInfo) -> bool {
+    !(s.is_terminal() && !s.is_running())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionKind;
+
+    fn s(state: SessionState, status: Status, kind: SessionKind) -> SessionInfo {
+        SessionInfo {
+            id: "a".into(),
+            name: "a".into(),
+            tool: "claude".into(),
+            cwd: PathBuf::from("/x"),
+            command: vec!["claude".into()],
+            created_at: 0,
+            state,
+            attached: 0,
+            status,
+            status_since: 0,
+            native_id: None,
+            model: None,
+            args: Vec::new(),
+            auto_title: false,
+            worktree: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn clean_up_proposes_only_what_is_not_in_use() {
+        use SessionKind::*;
+        let ended = SessionState::Exited { code: Some(0) };
+        let run = SessionState::Running;
+        assert!(cleanup_candidate(&s(ended.clone(), Status::Running, Agent)));
+        assert!(cleanup_candidate(&s(
+            SessionState::Stopped,
+            Status::Waiting,
+            Agent
+        )));
+        assert!(cleanup_candidate(&s(ended.clone(), Status::Idle, Terminal)));
+        assert!(cleanup_candidate(&s(run.clone(), Status::Idle, Agent)));
+        assert!(!cleanup_candidate(&s(run.clone(), Status::Running, Agent)));
+        assert!(!cleanup_candidate(&s(run.clone(), Status::Waiting, Agent)));
+        assert!(!cleanup_candidate(&s(run.clone(), Status::Done, Agent)));
+        assert!(!cleanup_candidate(&s(run.clone(), Status::Idle, Terminal)));
+    }
+
+    #[test]
+    fn only_exited_terminals_go_without_a_confirm() {
+        use SessionKind::*;
+        let ended = SessionState::Exited { code: Some(0) };
+        assert!(!kill_needs_confirm(&s(
+            ended.clone(),
+            Status::Idle,
+            Terminal
+        )));
+        assert!(kill_needs_confirm(&s(ended, Status::Idle, Agent)));
+        assert!(kill_needs_confirm(&s(
+            SessionState::Running,
+            Status::Idle,
+            Terminal
+        )));
+    }
+}

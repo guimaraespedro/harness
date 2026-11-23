@@ -184,6 +184,19 @@ impl Client {
         expect_ok(self.request(&req, false)?)
     }
 
+    /// Kill several sessions, one after another. `delete_worktrees` applies to those that
+    /// have a worktree (one with uncommitted changes is kept; its session still goes).
+    /// Returns what went wrong, per session id; every other session is gone.
+    pub fn kill_many(&self, ids: &[String], delete_worktrees: bool) -> Vec<(String, String)> {
+        ids.iter()
+            .filter_map(|id| {
+                self.kill(id, delete_worktrees)
+                    .err()
+                    .map(|e| (id.clone(), format!("{e:#}")))
+            })
+            .collect()
+    }
+
     pub fn tools(&self) -> anyhow::Result<Vec<String>> {
         match self.request(&Request::Tools, false)? {
             Response::Tools { tools } => Ok(tools),

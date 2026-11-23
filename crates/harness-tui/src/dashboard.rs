@@ -5,7 +5,9 @@
 //! Rendering is a pure function of [`App`] (see [`render`]) so it can be snapshot-tested
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
-use crate::dialog::{tilde, Dialog, DialogResult, NewDialog, NewSessionSpec, TextField};
+use crate::dialog::{
+    tilde, Dialog, DialogResult, KillItem, NewDialog, NewSessionSpec, ProjectChoice, TextField,
+};
 use crate::keys::{Input, KeyParser, Mouse, PaneChunk, PaneInput};
 use crate::mcp::{self, McpView};
 use crate::pane::{PaneTerm, DASHBOARD_MODES};
@@ -21,7 +23,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use ratatui::Frame;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -71,7 +73,9 @@ pub trait DaemonApi {
 }
 
 pub use harness_core::listing::project_root;
-use harness_core::listing::{display_order, matches_filter, project_name};
+use harness_core::listing::{
+    cleanup_candidate, display_order, kill_needs_confirm, matches_filter, project_name,
+};
 
 pub struct Project {
     pub root: PathBuf,
@@ -112,6 +116,8 @@ pub struct App {
     pub filter: TextField,
     /// Typing into the filter (vs. moving through the filtered list).
     pub filter_editing: bool,
+    /// Sessions marked with `Space`: `x` kills them all.
+    pub marked: BTreeSet<String>,
     /// Last seen status per session, to ring the bell when one starts waiting or finishes.
     last_status: Option<HashMap<String, Status>>,
     /// The session you're typing into in the right pane (it has the keyboard). `None`:
@@ -149,6 +155,10 @@ pub enum Action {
         id: String,
         delete_worktree: bool,
     },
+    KillMany {
+        ids: Vec<String>,
+        delete_worktrees: bool,
+    },
 }
 
 impl App {
@@ -173,6 +183,7 @@ impl App {
             dialog: None,
             filter: TextField::default(),
             filter_editing: false,
+            marked: BTreeSet::new(),
             last_status: None,
             pane: None,
             just_left: false,
@@ -257,8 +268,16 @@ impl App {
 
     pub fn open_new_dialog(&mut self, worktree: bool, tools: Vec<String>) {
         let folder = self.new_session_folder();
+        let projects = self
+            .projects()
+            .into_iter()
+            .map(|p| ProjectChoice {
+                name: p.name,
+                root: p.root,
+            })
+            .collect();
         self.dialog = Some(Dialog::New(NewDialog::new(
-            worktree, tools, &folder, &self.home,
+            worktree, tools, &folder, projects, &self.home,
         )));
     }
 
@@ -266,6 +285,7 @@ impl App {
     pub fn terminal_spec(&self) -> NewSessionSpec {
         NewSessionSpec {
             tool: TERMINAL_TOOL.to_string(),
+            name: None,
             model: None,
             prompt: None,
             cwd: self.new_session_folder(),
@@ -326,6 +346,8 @@ impl App {
             }
         }
         self.sessions = sessions;
+        let ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        self.marked.retain(|id| ids.contains(id.as_str()));
         let projects = self.projects();
         let tab_exists = |p: &Option<PathBuf>| {
             p.as_ref()
@@ -423,6 +445,7 @@ impl App {
         let n = projects.len() as isize;
         let next = ((cur + delta) % n + n) % n;
         self.project = Some(projects[next as usize].root.clone());
+        self.marked.clear(); // marks are per project: `x` never kills what isn't shown
         self.selected = self.visible().first().map(|s| s.id.clone());
         self.preview = None;
     }
@@ -467,6 +490,17 @@ impl App {
                         delete_worktree,
                     }
                 }
+                DialogResult::KillMany {
+                    ids,
+                    delete_worktrees,
+                } => {
+                    self.dialog = None;
+                    self.marked.clear();
+                    Action::KillMany {
+                        ids,
+                        delete_worktrees,
+                    }
+                }
             };
         }
         if let View::Mcp(view) = &self.view {
@@ -497,6 +531,62 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
+            KeyCode::Esc if !self.marked.is_empty() => {
+                self.marked.clear();
+                Action::None
+            }
+            KeyCode::Char(' ') => {
+                if let Some(id) = self.selected_visible().map(|s| s.id.clone()) {
+                    if !self.marked.remove(&id) {
+                        self.marked.insert(id);
+                    }
+                }
+                Action::None
+            }
+            KeyCode::Char('x') if !self.marked_visible().is_empty() => {
+                let marked = self.marked_visible();
+                if !marked.iter().any(|s| kill_needs_confirm(s)) {
+                    // Only exited terminals: nothing to lose, no confirm.
+                    let ids = marked.iter().map(|s| s.id.clone()).collect();
+                    self.marked.clear();
+                    return Action::KillMany {
+                        ids,
+                        delete_worktrees: false,
+                    };
+                }
+                let n = marked.len();
+                let items = kill_items(&marked);
+                self.dialog = Some(Dialog::KillMany {
+                    title: format!(" Kill {n} sessions "),
+                    items,
+                    cursor: 0,
+                    delete_worktrees: true,
+                });
+                Action::None
+            }
+            KeyCode::Char('C') => {
+                let project = self.project.clone();
+                let mut found: Vec<&SessionInfo> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| project.as_ref() == Some(&self.root_of(s)))
+                    .filter(|s| cleanup_candidate(s))
+                    .collect();
+                found.sort_by(|a, b| display_order(a, b));
+                let name = project.as_deref().map(project_name).unwrap_or_default();
+                if found.is_empty() {
+                    self.show_message(format!("nothing to clean up in {name}"));
+                    return Action::None;
+                }
+                let items = kill_items(&found);
+                self.dialog = Some(Dialog::KillMany {
+                    title: format!(" Clean up {name} "),
+                    items,
+                    cursor: 0,
+                    delete_worktrees: true,
+                });
+                Action::None
+            }
             KeyCode::Esc if !self.filter.text.is_empty() => {
                 self.filter = TextField::default();
                 self.keep_selection_visible();
@@ -526,7 +616,7 @@ impl App {
             }
             KeyCode::Char('x') => {
                 if let Some(s) = self.selected_visible() {
-                    if s.is_terminal() && !s.is_running() {
+                    if !kill_needs_confirm(s) {
                         // The shell has exited: nothing to lose, no confirm.
                         return Action::Kill {
                             id: s.id.clone(),
@@ -592,6 +682,14 @@ impl App {
         } else if m.wheel_down() {
             self.preview_scroll = self.preview_scroll.saturating_sub(WHEEL_LINES as usize);
         }
+    }
+
+    /// Marked sessions in the (filtered) list, in display order.
+    fn marked_visible(&self) -> Vec<&SessionInfo> {
+        self.visible()
+            .into_iter()
+            .filter(|s| self.marked.contains(&s.id))
+            .collect()
     }
 
     /// The selected session, if it's in the (filtered) list.
@@ -743,6 +841,20 @@ impl App {
 
 /// Marker of plain terminals (instead of a status dot).
 const TERMINAL_MARK: &str = "❯";
+
+/// Rows of the "kill several" dialog, all ticked.
+fn kill_items(sessions: &[&SessionInfo]) -> Vec<KillItem> {
+    sessions
+        .iter()
+        .map(|s| KillItem {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            detail: format!("{} · {}", tool_column(s), s.status_label()),
+            worktree: s.worktree.is_some(),
+            ticked: true,
+        })
+        .collect()
+}
 
 fn glyph(s: &SessionInfo) -> (&'static str, Style) {
     if s.is_terminal() {
@@ -1041,6 +1153,20 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         Some(msg) => {
             Line::styled(format!(" {msg}"), Style::new().fg(Color::Yellow)).render(keys_area, buf)
         }
+        None if !app.marked.is_empty() => {
+            let n = app.marked.len();
+            Line::from(vec![
+                Span::styled(format!(" {n} marked "), Style::new().fg(Color::Cyan)),
+                Span::raw(" "),
+                Span::styled("x", bold),
+                Span::raw(" kill them  "),
+                Span::styled("space", bold),
+                Span::raw(" mark/unmark  "),
+                Span::styled("esc", bold),
+                Span::raw(" clear marks"),
+            ])
+            .render(keys_area, buf);
+        }
         None => {
             // As many as fit, most important first.
             let enter = match app.selected_session() {
@@ -1102,12 +1228,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
     }
 
     if let Some(d) = &app.dialog {
-        let project = app.new_session_folder();
-        let name = project
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tilde(&project, &app.home));
-        d.render(buf, area, &name);
+        d.render(buf, area);
     }
     if let Some(c) = cursor {
         frame.set_cursor_position(c);
@@ -1192,8 +1313,16 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
         let (g, gstyle) = glyph(s);
         let ended = !s.is_running();
         let text_style = if ended { dim } else { Style::new() };
+        let mark = if app.marked.contains(&s.id) {
+            Span::styled(
+                "✓",
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(" ")
+        };
         let mut line = Line::from(vec![
-            Span::raw(" "),
+            mark,
             Span::styled(g, gstyle),
             Span::raw(" "),
             Span::styled(fit(&s.name, name_w), text_style),
@@ -1766,6 +1895,33 @@ impl Ui<'_> {
                 } => {
                     if let Err(e) = self.api.kill(&id, delete_worktree) {
                         self.app.show_message(format!("{e:#}"));
+                    }
+                    self.last_refresh = None;
+                    Action::None
+                }
+                Action::KillMany {
+                    ids,
+                    delete_worktrees,
+                } => {
+                    let names: HashMap<String, String> = self
+                        .app
+                        .sessions
+                        .iter()
+                        .map(|s| (s.id.clone(), s.name.clone()))
+                        .collect();
+                    let mut failed = Vec::new();
+                    for id in &ids {
+                        if let Err(e) = self.api.kill(id, delete_worktrees) {
+                            let name = names.get(id).unwrap_or(id);
+                            failed.push(format!("{name}: {e:#}"));
+                        }
+                    }
+                    let n = ids.len();
+                    let what = if n == 1 { "session" } else { "sessions" };
+                    if failed.is_empty() {
+                        self.app.show_message(format!("removed {n} {what}"));
+                    } else {
+                        self.app.show_message(failed.join("; "));
                     }
                     self.last_refresh = None;
                     Action::None
@@ -2418,6 +2574,8 @@ mod tests {
         );
         app.on_key(KeyEvent::from(KeyCode::Right)); // codex
         app.on_key(KeyEvent::from(KeyCode::Tab));
+        type_str(&mut app, "login");
+        app.on_key(KeyEvent::from(KeyCode::Tab));
         type_str(&mut app, "gpt-5.5");
         app.on_key(KeyEvent::from(KeyCode::Tab));
         type_str(&mut app, "fix the login bug");
@@ -2427,6 +2585,7 @@ mod tests {
             _ => panic!("expected Create"),
         };
         assert_eq!(spec.tool, "codex");
+        assert_eq!(spec.name.as_deref(), Some("login"));
         assert_eq!(spec.cwd, PathBuf::from("/nonexistent/hevy"));
         // The daemon refuses: the dialog stays open with the error.
         app.created(Err(anyhow::anyhow!("codex is not installed")), true);
@@ -2463,11 +2622,17 @@ mod tests {
         for _ in 0..4 {
             app.on_key(KeyEvent::from(KeyCode::Tab));
         }
+        // Project: the other project fills in its folder.
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        app.on_key(KeyEvent::from(KeyCode::Tab));
         type_str(&mut app, "feature/login");
         insta::assert_snapshot!(draw(&app, 80, 22));
         match app.on_key(KeyEvent::from(KeyCode::Enter)) {
             Action::Create(spec) => {
                 assert!(spec.worktree);
+                assert_eq!(spec.cwd, PathBuf::from("/nonexistent/side-proj"));
+                assert_eq!(spec.name, None);
                 assert_eq!(spec.branch.as_deref(), Some("feature/login"));
                 assert_eq!(spec.prompt, None);
             }
@@ -2490,6 +2655,96 @@ mod tests {
         assert!(
             matches!(app.on_key(KeyEvent::from(KeyCode::Enter)), Action::Rename(id, n) if id == "d4444" && n == "db migration")
         );
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn mark_several_and_kill_them_with_one_confirm() {
+        let mut app = sample_app();
+        // Order: migrate-db, refactor-api, fix-login, docs-pass, old-run.
+        app.on_key(key(' '));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(key(' '));
+        let mut sessions = app.sessions.clone();
+        sessions[0].worktree = Some(harness_core::WorktreeInfo {
+            repo: "/nonexistent/hevy".into(),
+            branch: "harness/a1".into(),
+        });
+        app.set_sessions(sessions);
+        insta::assert_snapshot!("marked", draw(&app, 80, 20));
+        // Esc clears the marks; mark again.
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.marked.is_empty());
+        app.on_key(key(' '));
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        app.on_key(key(' '));
+        app.on_key(key('x'));
+        insta::assert_snapshot!("kill_marked_dialog", draw(&app, 80, 20));
+        // Untick the first, keep worktrees.
+        app.on_key(key(' '));
+        app.on_key(key('w'));
+        match app.on_key(KeyEvent::from(KeyCode::Enter)) {
+            Action::KillMany {
+                ids,
+                delete_worktrees,
+            } => {
+                assert_eq!(ids, ["a1"]);
+                assert!(!delete_worktrees);
+            }
+            _ => panic!("expected KillMany"),
+        }
+        assert!(app.marked.is_empty());
+        // Switching project drops the marks: x never kills what isn't shown.
+        app.on_key(key(' '));
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        assert!(app.marked.is_empty());
+    }
+
+    #[test]
+    fn exited_terminals_marked_go_without_a_confirm() {
+        let mut app = terminals_app();
+        let mut sessions = app.sessions.clone();
+        for s in &mut sessions {
+            if s.is_terminal() {
+                s.state = SessionState::Exited { code: Some(0) };
+            }
+        }
+        app.set_sessions(sessions);
+        let terms: Vec<String> = app
+            .visible()
+            .iter()
+            .filter(|s| s.is_terminal())
+            .map(|s| s.id.clone())
+            .collect();
+        app.marked = terms.iter().cloned().collect();
+        match app.on_key(key('x')) {
+            Action::KillMany { ids, .. } => assert_eq!(ids, terms),
+            _ => panic!("expected KillMany without a confirm"),
+        }
+    }
+
+    #[test]
+    fn clean_up_proposes_ended_and_idle_sessions() {
+        let mut app = sample_app();
+        app.on_key(key('C'));
+        insta::assert_snapshot!("clean_up_dialog", draw(&app, 80, 20));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(key(' ')); // keep old-run
+        match app.on_key(key('y')) {
+            Action::KillMany { ids, .. } => assert_eq!(ids, ["c333"]),
+            _ => panic!("expected KillMany"),
+        }
+        // Nothing to clean up in side-proj (one running session).
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        app.on_key(key('C'));
+        assert!(app.dialog.is_none());
+        assert!(draw(&app, 80, 20).contains("nothing to clean up in side-proj"));
+        // Esc cancels.
+        app.on_key(KeyEvent::from(KeyCode::Left));
+        app.on_key(key('C'));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.dialog.is_none());
     }
 

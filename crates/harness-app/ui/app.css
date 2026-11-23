@@ -53,6 +53,17 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 .row { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 26px; border-radius: 6px; margin: 0 6px; }
 .row:hover { background: #232a35; }
 .row.selected { background: var(--sel); }
+.row.marked { background: #24395c; box-shadow: inset 3px 0 0 var(--accent); }
+.row.marked.selected { background: #2d4670; }
+#list:focus { outline: none; }
+.project-head .cleanup { font-size: 11px; font-weight: 400; padding: 1px 7px; color: var(--dim);
+  background: transparent; border-color: transparent; }
+.project-head .cleanup:hover { color: var(--text); background: #2c323d; border-color: #3a414d; }
+#marks-bar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line);
+  background: #1e2533; }
+#marks-bar .spacer { flex: 1; }
+#marks-count { color: var(--text); font-weight: 600; }
+#marks-bar button { padding: 3px 9px; }
 .row .glyph { width: 14px; text-align: center; font-weight: 700; font-family: Menlo, monospace; }
 .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .tool { color: var(--dim); font-size: 12px; }
@@ -143,6 +154,12 @@ dialog label.check { display: flex; gap: 8px; align-items: baseline; color: var(
 dialog label.check > input { display: inline-block; width: auto; margin: 0; flex: none; }
 dialog label.check small { display: block; }
 dialog label.check small { color: var(--dim); }
+dialog p.note { margin: -6px 0 10px; color: var(--dim); }
+#bulk-items { max-height: 260px; overflow-y: auto; margin-bottom: 12px; padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: #1a1e25; }
+#bulk-items label.check { margin: 3px 0; align-items: center; }
+#bulk-items label.check small { display: inline; margin-left: 6px; }
+#bulk-items label.check .wt { color: var(--faint); margin-left: 6px; font-size: 11.5px; }
 dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .error { color: #ff7b72; min-height: 0; margin: 4px 0; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
 .error:empty { display: none; }

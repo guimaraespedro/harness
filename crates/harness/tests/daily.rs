@@ -61,12 +61,12 @@ fn new_session_dialog_starts_sessions_and_titles_them() {
     let mut t = env.terminal_sized(&[], 30, 100);
     t.wait_for("No sessions yet");
 
-    // n → dialog; Tab twice to the prompt; Enter starts it. With a first prompt the session
-    // is named after it and the dashboard stays put.
+    // n → dialog; Tab three times to the prompt; Enter starts it. With a first prompt the
+    // session is named after it and the dashboard stays put.
     t.type_text("n");
-    t.wait_for("New session in");
+    t.wait_for("New session");
     t.wait_for("claude  codex");
-    t.type_text("\t\t");
+    t.type_text("\t\t\t");
     t.type_text("fix the login bug");
     t.wait_for("fix the login bug");
     t.type_text("\r");
@@ -76,10 +76,24 @@ fn new_session_dialog_starts_sessions_and_titles_them() {
     assert_eq!(s["tool"], "claude");
     assert_eq!(s["auto_title"], false);
 
+    // A name typed in the dialog is kept: the first prompt doesn't replace it.
+    t.type_text("n");
+    t.wait_for("from the first prompt");
+    t.type_text("\t");
+    t.type_text("my-name");
+    t.type_text("\t\t");
+    t.type_text("tidy the readme");
+    t.wait_for("tidy the readme");
+    t.type_text("\r");
+    t.wait_for("started my-name");
+    let s = by_name(&env, "my-name").expect("named in the dialog");
+    assert_eq!(s["auto_title"], false);
+    assert!(by_name(&env, "tidy the readme").is_none());
+
     // Without a prompt: you type into it right away, in the pane; the first prompt typed
     // names it (reported by Claude's UserPromptSubmit hook).
     t.type_text("n");
-    t.wait_for("New session in");
+    t.wait_for("New session");
     t.type_text("\r");
     wait_until("typing into the new session", || {
         let v = t.visible();
@@ -104,16 +118,16 @@ fn new_session_dialog_starts_sessions_and_titles_them() {
 
     // Picking another tool and a model; an error (unknown folder) keeps the dialog open.
     t.type_text("n");
-    t.wait_for("New session in");
+    t.wait_for("New session");
     t.type_text("\x1b[C"); // → codex
-    t.type_text("\t");
-    t.type_text("gpt-5.5");
     t.type_text("\t\t");
+    t.type_text("gpt-5.5");
+    t.type_text("\t\t\t");
     t.type_text("\x15/no/such/folder");
     t.type_text("\r");
     t.wait_for("does not exist");
     t.type_text("\x1b");
-    wait_until("dialog closed", || !t.visible().contains("New session in"));
+    wait_until("dialog closed", || !t.visible().contains("New session"));
     t.type_text("q");
     assert!(t.wait_exit().success());
 }
@@ -268,8 +282,9 @@ fn worktree_sessions() {
     let tabs = t.visible().lines().next().unwrap().to_string();
     assert_eq!(tabs.matches("[shop").count(), 1, "{tabs}");
     t.type_text("w");
-    t.wait_for("New session in a worktree of shop");
-    t.type_text("\t\t\t\t");
+    t.wait_for("New session in a git worktree");
+    t.wait_for("shop  other folder"); // its project is preset
+    t.type_text("\t\t\t\t\t\t");
     t.type_text("feature/cart");
     t.type_text("\r");
     wait_until("typing into the worktree session", || {
