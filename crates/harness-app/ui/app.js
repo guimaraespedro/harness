@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let model = null;
-let page = 'sessions'; // or 'mcp'
+let page = 'sessions'; // or 'mcp', 'todo'
 let renaming = null; // { id, where: 'list' | 'header' } while a name is being edited
 
 // ---------------------------------------------------------------------------------------
@@ -164,6 +164,7 @@ function render(m) {
   renderMarks();
   renderHeader();
   renderMcpBar();
+  if (page === 'todo') renderTodoPage();
   syncView(false, prev);
 }
 
@@ -198,6 +199,7 @@ function renderList() {
       ${p.cleanable ? `<button class="cleanup" data-root="${esc(p.root)}" title="Remove ended and idle sessions">Clean up</button>` : ''}
       ${p.collapsed ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
     if (!p.collapsed) {
+      html += todoSidebarHtml(p);
       for (const r of p.agents) html += rowHtml(r, m.list.selected);
       if (p.terminals.length) {
         html += '<div class="subhead">TERMINALS</div>';
@@ -207,6 +209,22 @@ function renderList() {
     html += '</div>';
   }
   list.innerHTML = html;
+}
+
+// A project's "To do" heading (click: the list on the right; caret: fold) and the to-dos
+// not done yet, each with its state and the session started for it.
+function todoSidebarHtml(p) {
+  const n = p.todos.length;
+  let html = `<div class="todo-head" data-root="${esc(p.root)}" title="Open ${esc(p.name)}'s to-do list">
+    <span class="tcaret">${n ? (p.todos_collapsed ? '▸' : '▾') : ''}</span><span class="tlabel">TO DO</span>
+    <span class="tcount">${n || ''}</span></div>`;
+  if (p.todos_collapsed) return html;
+  for (const t of p.todos) {
+    html += `<div class="todo-row" data-root="${esc(p.root)}" data-id="${t.id}" title="${esc(t.text)} · ${esc(t.label)}">
+      <span class="glyph t-${t.state}">${esc(t.glyph)}</span><span class="ttext">${esc(t.text)}</span>
+      ${t.session ? `<span class="tsess" data-sid="${esc(t.session)}" title="Go to ${esc(t.session_name)}">▸ ${esc(t.session_name)}</span>` : ''}</div>`;
+  }
+  return html;
 }
 
 function renderMarks() {
@@ -284,6 +302,16 @@ function syncView(force, prev) {
 $('list').addEventListener('click', (e) => {
   const clean = e.target.closest('.cleanup');
   if (clean) { askCleanup(clean.dataset.root); return; }
+  const sess = e.target.closest('.tsess');
+  if (sess) { goToSession(sess.dataset.sid); return; }
+  const thead = e.target.closest('.todo-head');
+  if (thead) {
+    if (e.target.closest('.tcaret') && thead.querySelector('.tcaret').textContent) invoke('toggle_todos', { root: thead.dataset.root });
+    else openTodos(thead.dataset.root);
+    return;
+  }
+  const trow = e.target.closest('.todo-row');
+  if (trow) { openTodos(trow.dataset.root, +trow.dataset.id); return; }
   const head = e.target.closest('.project-head');
   if (head) { invoke('toggle_project', { root: head.dataset.root }); return; }
   const row = e.target.closest('.row');
@@ -295,7 +323,7 @@ $('list').addEventListener('click', (e) => {
   }
   if (row && !e.target.closest('input')) {
     invoke('select', { id: row.dataset.id });
-    if (page === 'mcp') showPage('sessions');
+    if (page !== 'sessions') showPage('sessions');
     // Not while a name is being edited: the click that starts a double-click would
     // otherwise take the focus from the rename box and close it.
     setTimeout(() => { if (!renaming) term.focus(); }, 0);
@@ -465,7 +493,10 @@ $('kill-cancel').onclick = () => { $('kill-dialog').close(); term.focus(); };
 // New session
 
 let toolsCache = null;
-async function openNew() {
+let newTodo = null; // the to-do being started ("▶ Start"), if any
+async function openNew(todo) {
+  newTodo = todo && todo.id != null ? todo : null;
+  $('new-title').textContent = newTodo ? 'Start the to-do' : 'New session';
   $('new-error').textContent = '';
   $('new-start').disabled = false;
   $('new-start').textContent = 'Start';
@@ -474,14 +505,14 @@ async function openNew() {
   const prevTool = sel.value;
   sel.innerHTML = toolsCache.map((t) => `<option value="${esc(t)}">${t === 'shell' ? 'terminal' : esc(t)}</option>`).join('');
   sel.value = toolsCache.includes(prevTool) ? prevTool : (toolsCache.includes('claude') ? 'claude' : toolsCache[0]);
-  $('new-name').value = '';
+  $('new-name').value = newTodo ? newTodo.title : '';
   $('new-model').value = '';
-  $('new-prompt').value = '';
+  $('new-prompt').value = newTodo ? newTodo.text : '';
   $('new-worktree').checked = false;
   const projects = model?.list.all_projects || [];
   $('new-project').innerHTML = projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name)}</option>`).join('') +
     '<option value="">Other folder</option>';
-  $('new-folder').value = model?.list.folder || '';
+  $('new-folder').value = newTodo ? newTodo.root : (model?.list.folder || '');
   folderChanged();
   toolChanged();
   $('new-dialog').showModal();
@@ -521,10 +552,13 @@ $('new-form').addEventListener('submit', async (e) => {
   const spec = {
     tool: $('new-tool').value, name: $('new-name').value, model: $('new-model').value, prompt: $('new-prompt').value,
     folder: $('new-folder').value, worktree: $('new-worktree').checked, cols: term.cols, rows: term.rows,
+    todo: newTodo && $('new-tool').value !== 'shell' ? newTodo.id : null,
   };
   try {
     await invoke('create', { spec });
     $('new-dialog').close();
+    // Started from the to-do list: stay there and watch it go.
+    if (spec.todo != null && page === 'todo') { renderTodoPage(); $('todo-list').focus(); return; }
     showPage('sessions');
     term.focus();
   } catch (err) {
@@ -556,8 +590,10 @@ let mcpData = null;
 function showPage(p) {
   page = p;
   $('mcp-page').hidden = p !== 'mcp';
+  $('todo-page').hidden = p !== 'todo';
   clearTimeout(mcpTimer);
   if (p === 'mcp') loadMcp(false);
+  else if (p === 'todo') renderTodoPage();
   else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming) term.focus(); }, 0); }
 }
 async function loadMcp(refresh) {
@@ -611,12 +647,225 @@ $('mcp-recheck').onclick = () => loadMcp(true);
 $('mcp-close').onclick = () => showPage('sessions');
 
 // ---------------------------------------------------------------------------------------
+// To-do page: one project's list. Add, edit (double-click), reorder (drag), tick, delete
+// (⌫ or ×), start (▶: the new-session dialog with the to-do as its first prompt), and
+// jump to the session started for it.
+
+let todoRoot = null;     // project whose list is shown
+let todoSel = null;      // selected to-do id
+let todoEditing = null;  // id being edited in place
+let todoDrag = null;     // id being dragged
+const doneOpen = new Set(); // projects whose "Done" section is unfolded
+
+function openTodos(root, id) {
+  todoRoot = root;
+  if (id != null) todoSel = id;
+  showPage('todo');
+  if (id != null) $('todo-list').focus(); else $('todo-add').focus();
+}
+function todoProject() {
+  return model?.list.projects.find((p) => p.root === todoRoot) || null;
+}
+function todoById(id) {
+  const p = todoProject();
+  return p && [...p.todos, ...p.done].find((t) => t.id === id);
+}
+function goToSession(id) {
+  invoke('select', { id });
+  showPage('sessions');
+}
+
+function todoItemHtml(t, draggable) {
+  const cls = ['todo-item', `t-row-${t.state}`];
+  if (t.id === todoSel) cls.push('selected');
+  if (t.done) cls.push('is-done');
+  const state = t.state === 'open' || t.state === 'done' ? '' : t.label;
+  return `<div class="${cls.join(' ')}" data-id="${t.id}" ${draggable ? 'draggable="true"' : ''}>
+    <input type="checkbox" class="tick" ${t.done ? 'checked' : ''} title="${t.done ? 'Not done' : 'Done'}">
+    <span class="glyph t-${t.state}" title="${esc(t.label)}">${esc(t.glyph)}</span>
+    <span class="ttext" title="${esc(t.text)}">${esc(t.text)}</span>
+    ${t.session ? `<span class="tsess" data-sid="${esc(t.session)}" title="Go to the session">▸ ${esc(t.session_name)}</span>` : ''}
+    <span class="tstate t-${t.state}">${esc(state)}</span>
+    ${t.can_start ? '<button class="tstart" title="Start a session on it">▶ Start</button>' : ''}
+    <button class="tdel" title="Delete (⌫)">×</button>
+  </div>`;
+}
+
+function renderTodoPage() {
+  if (page !== 'todo' || todoEditing != null || todoDrag != null) return;
+  const p = todoProject();
+  const name = p ? p.name : (model?.list.all_projects.find((x) => x.root === todoRoot)?.name || '');
+  $('todo-title').textContent = `${name} — To do`;
+  if (!p) { $('todo-summary').textContent = ''; $('todo-list').innerHTML = '<div class="todo-empty">No to-dos match the filter.</div>'; return; }
+  const count = (s) => p.todos.filter((t) => t.state === s).length;
+  $('todo-summary').textContent = `${p.todos.length} to do · ${count('in_progress')} in progress · ${count('to_review')} to review · ${p.done.length} done`;
+  const filtering = !!model.filter.trim();
+  let html = p.todos.length ? p.todos.map((t) => todoItemHtml(t, !filtering)).join('')
+    : `<div class="todo-empty">${p.done.length ? 'All done.' : 'Nothing to do yet.'} Type one above and press Return.</div>`;
+  if (p.done.length) {
+    const open = doneOpen.has(p.root);
+    html += `<div class="todo-section foldable" id="done-head"><span class="caret">${open ? '▾' : '▸'}</span>DONE (${p.done.length})
+      <span class="spacer"></span><button id="todo-clear" title="Delete the done to-dos">Clear</button></div>`;
+    if (open) html += p.done.map((t) => todoItemHtml(t, false)).join('');
+  }
+  $('todo-list').innerHTML = html;
+}
+
+async function todoOp(op) {
+  try { return await invoke('todo_op', { op }); } catch (e) { setBanner(`To-do: ${e}`, [], true); return null; }
+}
+function startTodo(t) {
+  openNew({ id: t.id, text: t.text, title: t.title, root: todoRoot });
+}
+function deleteTodo(id) {
+  const p = todoProject();
+  const all = p ? [...p.todos, ...(doneOpen.has(p.root) ? p.done : [])] : [];
+  const i = all.findIndex((t) => t.id === id);
+  todoSel = (all[i + 1] || all[i - 1] || {}).id ?? null;
+  todoOp({ op: 'delete', id });
+}
+
+$('todo-add').addEventListener('keydown', async (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const text = $('todo-add').value.trim();
+    if (!text || !todoRoot) return;
+    $('todo-add').value = '';
+    const t = await todoOp({ op: 'add', project: todoRoot, text });
+    if (t) { todoSel = t.id; renderTodoPage(); }
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    if ($('todo-add').value) $('todo-add').value = ''; else showPage('sessions');
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    $('todo-list').focus();
+  }
+});
+$('todo-close').onclick = () => showPage('sessions');
+
+$('todo-list').addEventListener('click', (e) => {
+  if (e.target.closest('#todo-clear')) { todoOp({ op: 'clear_done', project: todoRoot }); return; }
+  if (e.target.closest('#done-head')) {
+    if (doneOpen.has(todoRoot)) doneOpen.delete(todoRoot); else doneOpen.add(todoRoot);
+    renderTodoPage();
+    return;
+  }
+  const item = e.target.closest('.todo-item');
+  if (!item || e.target.closest('input.edit')) return;
+  const id = +item.dataset.id;
+  const t = todoById(id);
+  if (!t) return;
+  if (e.target.closest('.tick')) { todoOp({ op: 'done', id, done: !t.done }); return; }
+  if (e.target.closest('.tsess')) { goToSession(t.session); return; }
+  if (e.target.closest('.tstart')) { todoSel = id; startTodo(t); return; }
+  if (e.target.closest('.tdel')) { deleteTodo(id); return; }
+  todoSel = id;
+  renderTodoPage();
+  $('todo-list').focus();
+});
+$('todo-list').addEventListener('dblclick', (e) => {
+  const item = e.target.closest('.todo-item');
+  if (item && e.target.closest('.ttext')) editTodo(+item.dataset.id);
+});
+$('todo-list').addEventListener('keydown', (e) => {
+  if (e.target !== $('todo-list')) return; // not while editing
+  const p = todoProject();
+  if (!p) return;
+  const all = [...p.todos, ...(doneOpen.has(p.root) ? p.done : [])];
+  const i = all.findIndex((t) => t.id === todoSel);
+  const t = all[i];
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const next = all[Math.max(0, Math.min(all.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
+    if (next) { todoSel = next.id; renderTodoPage(); }
+  } else if (!t) {
+    return;
+  } else if (e.key === 'Backspace' || e.key === 'Delete') {
+    e.preventDefault();
+    deleteTodo(t.id);
+  } else if (e.key === ' ') {
+    e.preventDefault();
+    todoOp({ op: 'done', id: t.id, done: !t.done });
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (t.can_start) startTodo(t); else if (t.session) goToSession(t.session); else editTodo(t.id);
+  }
+});
+
+// Edit a to-do's text in place.
+function editTodo(id) {
+  const el = document.querySelector(`.todo-item[data-id="${id}"] .ttext`);
+  const t = todoById(id);
+  if (!el || !t || todoEditing != null) return;
+  todoEditing = id;
+  const input = document.createElement('input');
+  input.className = 'edit';
+  input.value = t.text;
+  input.spellcheck = false;
+  el.replaceWith(input);
+  input.focus();
+  input.select();
+  const finish = async (save) => {
+    if (todoEditing !== id) return;
+    todoEditing = null;
+    const text = input.value.trim();
+    if (save && text && text !== t.text) await todoOp({ op: 'edit', id, text });
+    renderTodoPage();
+    $('todo-list').focus();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    e.stopPropagation();
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+// Drag to reorder (to-dos not done yet).
+function clearDropMarks() {
+  document.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+}
+$('todo-list').addEventListener('dragstart', (e) => {
+  const item = e.target.closest('.todo-item[draggable="true"]');
+  if (!item) return;
+  todoDrag = +item.dataset.id;
+  item.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', String(todoDrag));
+});
+$('todo-list').addEventListener('dragover', (e) => {
+  const item = e.target.closest('.todo-item[draggable="true"]');
+  if (todoDrag == null || !item) return;
+  e.preventDefault();
+  clearDropMarks();
+  const r = item.getBoundingClientRect();
+  item.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after');
+});
+$('todo-list').addEventListener('drop', (e) => {
+  e.preventDefault();
+  const target = document.querySelector('.drop-before, .drop-after');
+  const id = todoDrag;
+  if (target && id != null) {
+    const ids = [...document.querySelectorAll('.todo-item[draggable="true"]')].map((el) => +el.dataset.id);
+    let to = ids.indexOf(+target.dataset.id) + (target.classList.contains('drop-after') ? 1 : 0);
+    if (ids.indexOf(id) < to) to -= 1;
+    if (to !== ids.indexOf(id)) todoOp({ op: 'move', id, to });
+  }
+  clearDropMarks();
+});
+$('todo-list').addEventListener('dragend', () => {
+  todoDrag = null;
+  clearDropMarks();
+  renderTodoPage();
+});
+
+// ---------------------------------------------------------------------------------------
 // Buttons, menus and shortcuts
 
-$('btn-new').onclick = openNew;
+$('btn-new').onclick = () => openNew();
 $('btn-term').onclick = newTerminal;
 $('btn-mcp').onclick = () => showPage(page === 'mcp' ? 'sessions' : 'mcp');
-$('empty-new').onclick = openNew;
+$('empty-new').onclick = () => openNew();
 $('empty-term').onclick = newTerminal;
 
 let filterTimer = null;
@@ -636,7 +885,7 @@ $('filter').addEventListener('keydown', (e) => {
 });
 
 const actions = {
-  new_session: openNew,
+  new_session: () => openNew(),
   new_terminal: newTerminal,
   filter: () => { $('filter').focus(); $('filter').select(); },
   mcp: () => showPage('mcp'),
@@ -663,9 +912,9 @@ document.addEventListener('keydown', (e) => {
   if (e.metaKey && !e.ctrlKey && !e.altKey && /^[1-9]$/.test(e.key)) {
     e.preventDefault();
     invoke('nth', { n: +e.key });
-    if (page === 'mcp') showPage('sessions');
+    if (page !== 'sessions') showPage('sessions');
     term.focus();
-  } else if (e.key === 'Escape' && page === 'mcp' && !document.querySelector('dialog[open]')) {
+  } else if (e.key === 'Escape' && (page === 'mcp' || page === 'todo') && !document.querySelector('dialog[open]') && !todoEditing) {
     showPage('sessions');
   }
 }, true);

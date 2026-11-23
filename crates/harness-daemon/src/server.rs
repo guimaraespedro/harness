@@ -9,6 +9,7 @@ use harness_core::config::Settings;
 use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::{encode_line, Event};
 use harness_core::title::title_from_prompt;
+use harness_core::todo::{session_name, TodoOp};
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
     SessionKind, SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
@@ -493,25 +494,60 @@ impl Daemon {
                 rows,
                 worktree,
                 branch,
-            } => match self.new_session(
-                tool,
-                LaunchOpts {
-                    cwd,
-                    args,
-                    model,
-                    prompt,
-                    env,
-                    hook: None,
-                },
-                name,
-                (rows, cols),
-                worktree.then_some(branch),
-            ) {
-                Ok(s) => Response::Created { session: s.info() },
+                todo,
+            } => {
+                // Started from a to-do: it must still be there and not done; the session
+                // is named after it unless a name was given.
+                let todo = match todo.map(|id| self.store.todo(id)).transpose() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Response::Error {
+                            message: format!("{e:#}"),
+                        }
+                    }
+                };
+                if todo.as_ref().is_some_and(|t| t.done) {
+                    return Response::Error {
+                        message: "that to-do is already done".into(),
+                    };
+                }
+                let name = name
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| todo.as_ref().map(|t| session_name(&t.text)));
+                match self.new_session(
+                    tool,
+                    LaunchOpts {
+                        cwd,
+                        args,
+                        model,
+                        prompt,
+                        env,
+                        hook: None,
+                    },
+                    name,
+                    (rows, cols),
+                    worktree.then_some(branch),
+                ) {
+                    Ok(s) => {
+                        if let Some(t) = &todo {
+                            if let Err(e) = self.store.link_todo(t.id, &s.id) {
+                                tracing::warn!(todo = t.id, "linking the to-do failed: {e:#}");
+                            }
+                        }
+                        Response::Created { session: s.info() }
+                    }
+                    Err(e) => Response::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
+            Request::Todos => match self.store.todos() {
+                Ok(todos) => Response::Todos { todos },
                 Err(e) => Response::Error {
                     message: format!("{e:#}"),
                 },
             },
+            Request::Todo { op } => self.todo_op(op),
             Request::Resize { id, cols, rows } => match self.find(&id) {
                 Ok(s) => {
                     s.resize(rows, cols);
@@ -560,6 +596,24 @@ impl Daemon {
             | Request::Kill { .. }
             | Request::Watch { .. } => Response::Error {
                 message: "handled separately".into(),
+            },
+        }
+    }
+
+    fn todo_op(&self, op: TodoOp) -> Response {
+        let changed = match op {
+            TodoOp::Add { project, text } => self.store.add_todo(&project, &text).map(Some),
+            TodoOp::Edit { id, text } => self.store.edit_todo(id, &text).map(Some),
+            TodoOp::Done { id, done } => self.store.set_todo_done(id, done).map(Some),
+            TodoOp::Move { id, to } => self.store.move_todo(id, to).map(Some),
+            TodoOp::Delete { id } => self.store.delete_todo(id).map(|_| None),
+            TodoOp::ClearDone { project } => self.store.clear_done_todos(&project).map(|_| None),
+        };
+        match changed {
+            Ok(Some(todo)) => Response::Todo { todo },
+            Ok(None) => Response::Ok,
+            Err(e) => Response::Error {
+                message: format!("{e:#}"),
             },
         }
     }
@@ -920,6 +974,10 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&s.id);
         self.store.remove(&s.id)?;
+        // A to-do it was working on is open again (unless it was ticked off).
+        if let Err(e) = self.store.unlink_todos(&s.id) {
+            tracing::warn!(session = %s.id, "unlinking to-dos failed: {e:#}");
+        }
         let _ = std::fs::remove_file(self.paths.scrollback_dir().join(format!("{}.log", s.id)));
         tracing::info!(session = %s.id, "session removed");
         let Some(wt) = s.worktree.clone().filter(|_| delete_worktree) else {

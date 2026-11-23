@@ -234,6 +234,7 @@ mod tests {
                 auto_title: false,
                 worktree: None,
                 kind: SessionKind::Agent,
+                finished_turn: false,
             },
             status,
         }

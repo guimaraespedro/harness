@@ -8,6 +8,7 @@
 
 use crate::mcp::McpReport;
 use crate::session::{ScreenSnapshot, SessionInfo};
+use crate::todo::{Todo, TodoOp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,8 +39,18 @@ pub enum Request {
         /// Branch to create for the worktree (default: `harness/<session id>`).
         #[serde(default)]
         branch: Option<String>,
+        /// Started from this to-do ("Start"): the session is linked to it.
+        #[serde(default)]
+        todo: Option<i64>,
     },
     List,
+    /// Every project's to-dos.
+    Todos,
+    /// Change the to-do list. Answers `Response::Todo` (`Add`, `Edit`, `Done`, `Move`) or
+    /// `Response::Ok`.
+    Todo {
+        op: TodoOp,
+    },
     /// Attach to a session. A session that isn't running (stopped by a daemon restart, or
     /// exited) is resumed first, with the tool's own resume command, in `env`.
     Attach {
@@ -137,6 +148,13 @@ pub enum Response {
     },
     Tools {
         tools: Vec<String>,
+    },
+    Todos {
+        todos: Vec<Todo>,
+    },
+    /// The to-do that was added or changed.
+    Todo {
+        todo: Todo,
     },
     /// Sent right before the connection switches to raw attach mode.
     Attached {

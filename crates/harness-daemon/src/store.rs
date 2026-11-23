@@ -1,12 +1,14 @@
-//! SQLite storage (`~/.harness/harness.db`): sessions, so they survive a daemon restart, and
-//! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up.
+//! SQLite storage (`~/.harness/harness.db`): sessions, so they survive a daemon restart,
+//! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up, and
+//! each project's to-do list.
 
-use harness_core::{SessionInfo, SessionKind, SessionState, Status, WorktreeInfo};
+use harness_core::todo::{clean_text, reorder};
+use harness_core::{SessionInfo, SessionKind, SessionState, Status, Todo, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -66,6 +68,17 @@ impl Store {
                 tool TEXT NOT NULL,
                 cwd  TEXT NOT NULL,
                 PRIMARY KEY (tool, cwd)
+            );
+            -- M9: to-do lists, per project (its root folder).
+            CREATE TABLE IF NOT EXISTS todos (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                project    TEXT NOT NULL,
+                text       TEXT NOT NULL,
+                position   INTEGER NOT NULL,
+                done       INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                done_at    INTEGER,
+                session    TEXT
             );",
         )?;
         if version < 2 {
@@ -188,6 +201,7 @@ impl Store {
                     auto_title: r.get(13)?,
                     worktree,
                     kind: SessionKind::parse(&kind).unwrap_or_default(),
+                    finished_turn: false,
                 },
                 rows: r.get(9)?,
                 cols: r.get(10)?,
@@ -234,6 +248,177 @@ impl Store {
     }
 }
 
+/// The columns of a to-do, in `todo_row`'s order.
+const TODO_COLS: &str = "id, project, text, position, done, created_at, done_at, session";
+
+fn todo_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
+    Ok(Todo {
+        id: r.get(0)?,
+        project: PathBuf::from(r.get::<_, String>(1)?),
+        text: r.get(2)?,
+        position: r.get(3)?,
+        done: r.get(4)?,
+        created_at: r.get::<_, i64>(5)?.max(0) as u64,
+        done_at: r.get::<_, Option<i64>>(6)?.map(|t| t.max(0) as u64),
+        session: r.get(7)?,
+    })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// To-do lists.
+impl Store {
+    pub fn todos(&self) -> anyhow::Result<Vec<Todo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TODO_COLS} FROM todos ORDER BY project, position, id"
+        ))?;
+        let rows = stmt.query_map([], todo_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn todo(&self, id: i64) -> anyhow::Result<Todo> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {TODO_COLS} FROM todos WHERE id = ?1"),
+                [id],
+                todo_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("that to-do no longer exists"))
+    }
+
+    /// Add a to-do at the end of `project`'s list.
+    pub fn add_todo(&self, project: &Path, text: &str) -> anyhow::Result<Todo> {
+        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a to-do can't be empty"))?;
+        let id = {
+            let conn = self.conn();
+            let project = project.to_string_lossy();
+            let next: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM todos WHERE project = ?1",
+                [&project],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO todos (project, text, position, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![project, text, next, now_secs() as i64],
+            )?;
+            conn.last_insert_rowid()
+        };
+        self.todo(id)
+    }
+
+    pub fn edit_todo(&self, id: i64, text: &str) -> anyhow::Result<Todo> {
+        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a to-do can't be empty"))?;
+        self.todo(id)?;
+        self.conn().execute(
+            "UPDATE todos SET text = ?2 WHERE id = ?1",
+            params![id, text],
+        )?;
+        self.todo(id)
+    }
+
+    /// Tick (or untick) a to-do. Unticked, it goes back to its place in the list.
+    pub fn set_todo_done(&self, id: i64, done: bool) -> anyhow::Result<Todo> {
+        let t = self.todo(id)?;
+        if t.done != done {
+            let at = done.then(|| now_secs() as i64);
+            self.conn().execute(
+                "UPDATE todos SET done = ?2, done_at = ?3 WHERE id = ?1",
+                params![id, done, at],
+            )?;
+        }
+        self.todo(id)
+    }
+
+    /// Move a to-do to index `to` among its project's to-dos that aren't done.
+    pub fn move_todo(&self, id: i64, to: usize) -> anyhow::Result<Todo> {
+        let t = self.todo(id)?;
+        if t.done {
+            anyhow::bail!("a done to-do can't be moved");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let ids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM todos WHERE project = ?1 AND done = 0 ORDER BY position, id",
+                )?;
+                let rows = stmt.query_map([t.project.to_string_lossy()], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            // Done ones keep their old positions; these get 0..n before them.
+            for (pos, id) in reorder(&ids, id, to).into_iter().enumerate() {
+                tx.execute(
+                    "UPDATE todos SET position = ?2 WHERE id = ?1",
+                    params![id, pos as i64 - ids.len() as i64],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.normalize_positions(&t.project)?;
+        self.todo(id)
+    }
+
+    /// Positions 0, 1, 2… again (keeps them small and in order).
+    fn normalize_positions(&self, project: &Path) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ids: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM todos WHERE project = ?1 ORDER BY position, id")?;
+            let rows = stmt.query_map([project.to_string_lossy()], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (pos, id) in ids.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE todos SET position = ?2 WHERE id = ?1",
+                params![id, pos as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_todo(&self, id: i64) -> anyhow::Result<()> {
+        self.todo(id)?;
+        self.conn()
+            .execute("DELETE FROM todos WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Delete every done to-do of `project`. Returns how many went.
+    pub fn clear_done_todos(&self, project: &Path) -> anyhow::Result<usize> {
+        Ok(self.conn().execute(
+            "DELETE FROM todos WHERE project = ?1 AND done = 1",
+            [project.to_string_lossy()],
+        )?)
+    }
+
+    /// A session was started for the to-do.
+    pub fn link_todo(&self, id: i64, session: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE todos SET session = ?2 WHERE id = ?1",
+            params![id, session],
+        )?;
+        Ok(())
+    }
+
+    /// The session was killed: to-dos it was working on (not ticked yet) are open again.
+    pub fn unlink_todos(&self, session: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE todos SET session = NULL WHERE session = ?1 AND done = 0",
+            [session],
+        )?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +444,7 @@ mod tests {
                 branch: "harness/a".into(),
             }),
             kind: SessionKind::Agent,
+            finished_turn: false,
         }
     }
 
@@ -353,6 +539,56 @@ mod tests {
         // Opening again doesn't try to add the columns twice.
         drop(store);
         Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn todo_list_add_edit_move_tick_delete() {
+        let store = Store::in_memory().unwrap();
+        let p = Path::new("/repo");
+        let a = store.add_todo(p, "  first\n thing ").unwrap();
+        assert_eq!(a.text, "first thing");
+        let b = store.add_todo(p, "second").unwrap();
+        let c = store.add_todo(p, "third").unwrap();
+        store.add_todo(Path::new("/other"), "elsewhere").unwrap();
+        assert!(store.add_todo(p, "  ").is_err());
+        let order = |s: &Store| {
+            let all = s.todos().unwrap();
+            let (open, _) = harness_core::todo::project_todos(&all, p);
+            open.iter().map(|t| t.text.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&store), ["first thing", "second", "third"]);
+        store.move_todo(c.id, 0).unwrap();
+        assert_eq!(order(&store), ["third", "first thing", "second"]);
+        store.edit_todo(b.id, "2nd").unwrap();
+        // Ticked: out of the list; unticked: back in its place.
+        let done = store.set_todo_done(a.id, true).unwrap();
+        assert!(done.done && done.done_at.is_some());
+        assert_eq!(order(&store), ["third", "2nd"]);
+        store.move_todo(b.id, 0).unwrap();
+        assert!(store.move_todo(a.id, 0).is_err());
+        assert_eq!(order(&store), ["2nd", "third"]);
+        store.set_todo_done(a.id, false).unwrap();
+        assert_eq!(order(&store).len(), 3);
+        store.set_todo_done(a.id, true).unwrap();
+        assert_eq!(store.clear_done_todos(p).unwrap(), 1);
+        assert!(store.todo(a.id).is_err());
+        store.delete_todo(c.id).unwrap();
+        assert_eq!(order(&store), ["2nd"]);
+        assert_eq!(store.todos().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn killing_its_session_reopens_a_todo_unless_ticked() {
+        let store = Store::in_memory().unwrap();
+        let p = Path::new("/repo");
+        let a = store.add_todo(p, "a").unwrap();
+        let b = store.add_todo(p, "b").unwrap();
+        store.link_todo(a.id, "s1").unwrap();
+        store.link_todo(b.id, "s1").unwrap();
+        store.set_todo_done(b.id, true).unwrap();
+        store.unlink_todos("s1").unwrap();
+        assert_eq!(store.todo(a.id).unwrap().session, None);
+        assert_eq!(store.todo(b.id).unwrap().session.as_deref(), Some("s1"));
     }
 
     #[test]

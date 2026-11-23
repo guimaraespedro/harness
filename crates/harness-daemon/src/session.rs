@@ -50,6 +50,11 @@ struct Activity {
     hooks_seen: bool,
     last_output: Instant,
     last_output_secs: u64,
+    /// Output has arrived since the process started.
+    output_seen: bool,
+    /// A hook reported a finished turn since the process started (or it's a resumed
+    /// conversation, which has finished turns behind it).
+    turn_done: bool,
 }
 
 /// The live process side of a session. Absent for sessions restored from the database.
@@ -216,6 +221,8 @@ impl Session {
                 auto_title: req.auto_title,
                 worktree: req.worktree,
                 kind,
+                // A resumed conversation has finished turns behind it.
+                finished_turn: req.created_at.is_some(),
             },
             Some(req.adapter),
             req.uses_hooks,
@@ -338,6 +345,8 @@ impl Session {
                 hooks_seen: false,
                 last_output: Instant::now(),
                 last_output_secs: info.status_since,
+                output_seen: false,
+                turn_done: info.finished_turn,
             }),
             term: Mutex::new(TermState {
                 vt,
@@ -362,6 +371,7 @@ impl Session {
         let mut a = lock(&self.activity);
         a.last_output = Instant::now();
         a.last_output_secs = now_secs();
+        a.output_seen = true;
     }
 
     pub fn state(&self) -> SessionState {
@@ -372,26 +382,31 @@ impl Session {
         matches!(self.state(), SessionState::Running)
     }
 
-    /// Status as the user should see it right now.
-    fn effective_status(&self) -> (Status, u64) {
+    /// Status as the user should see it right now, since when, and whether the agent has
+    /// finished a turn since it started.
+    fn effective_status(&self) -> (Status, u64, bool) {
         if self.kind == SessionKind::Terminal {
             // Terminals have no status, only alive or not; their age is since they opened.
-            return (Status::Idle, self.created_at);
+            return (Status::Idle, self.created_at, false);
         }
         let a = lock(&self.activity);
         let quiet = a.last_output.elapsed();
         if !self.uses_hooks || !a.hooks_seen {
-            let st = if quiet < ACTIVITY_WINDOW {
-                Status::Running
-            } else {
-                Status::Idle
-            };
-            return (st, a.last_output_secs);
+            // No hooks: it worked (printed) and has gone quiet.
+            if quiet < ACTIVITY_WINDOW {
+                return (Status::Running, a.last_output_secs, a.turn_done);
+            }
+            return (
+                Status::Idle,
+                a.last_output_secs,
+                a.turn_done || a.output_seen,
+            );
         }
         if a.status == Status::Running && quiet >= RUNNING_SILENCE {
-            return (Status::Idle, a.last_output_secs);
+            // Most likely interrupted: it stopped working.
+            return (Status::Idle, a.last_output_secs, true);
         }
-        (a.status, a.since)
+        (a.status, a.since, a.turn_done)
     }
 
     pub fn name(&self) -> String {
@@ -435,7 +450,7 @@ impl Session {
     }
 
     pub fn info(&self) -> SessionInfo {
-        let (status, status_since) = self.effective_status();
+        let (status, status_since, finished_turn) = self.effective_status();
         let (name, auto_title) = {
             let t = lock(&self.name);
             (t.name.clone(), t.auto)
@@ -457,6 +472,7 @@ impl Session {
             auto_title,
             worktree: self.worktree.clone(),
             kind: self.kind,
+            finished_turn,
         }
     }
 
@@ -481,6 +497,9 @@ impl Session {
                 return out;
             }
             let asked = st;
+            if asked == Status::Done {
+                a.turn_done = true;
+            }
             // Finishing while you watch: you've already seen it.
             if st == Status::Done && attached {
                 st = Status::Idle;

@@ -12,10 +12,13 @@ use crate::keys::{Input, KeyParser, Mouse, PaneChunk, PaneInput};
 use crate::mcp::{self, McpView};
 use crate::pane::{PaneTerm, DASHBOARD_MODES};
 use crate::terminal;
+use crate::todo::{self as todo_screen, TodoView};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use harness_core::config::EnterOpens;
+use harness_core::todo::{can_start, linked_session, todo_projects};
 use harness_core::{
-    format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status, TERMINAL_TOOL,
+    format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status, Todo, TodoOp,
+    TERMINAL_TOOL,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -70,6 +73,10 @@ pub trait DaemonApi {
     fn rename(&self, id: &str, name: &str) -> anyhow::Result<()>;
     /// Kill (if running) and remove from the list.
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()>;
+    /// Every project's to-dos.
+    fn todos(&self) -> anyhow::Result<Vec<Todo>>;
+    /// Change the to-do list; returns the to-do added or changed.
+    fn todo(&self, op: TodoOp) -> anyhow::Result<Option<Todo>>;
 }
 
 pub use harness_core::listing::project_root;
@@ -88,10 +95,14 @@ pub struct Project {
 pub enum View {
     Sessions,
     Mcp(McpView),
+    /// `T`: the current project's to-do list.
+    Todos(TodoView),
 }
 
 pub struct App {
     pub sessions: Vec<SessionInfo>,
+    /// Every project's to-dos.
+    pub todos: Vec<Todo>,
     /// Root of the selected project tab.
     pub project: Option<PathBuf>,
     pub selected: Option<String>,
@@ -159,6 +170,10 @@ pub enum Action {
         ids: Vec<String>,
         delete_worktrees: bool,
     },
+    /// Open the new-session dialog for a to-do (`true` = in a worktree); needs the tools.
+    StartTodo(i64, bool),
+    /// Change the to-do list.
+    Todo(TodoOp),
 }
 
 impl App {
@@ -167,6 +182,7 @@ impl App {
     pub fn new(start_dir: &Path) -> Self {
         Self {
             sessions: Vec::new(),
+            todos: Vec::new(),
             project: Some(project_root(start_dir)),
             selected: None,
             preview: None,
@@ -276,9 +292,9 @@ impl App {
                 root: p.root,
             })
             .collect();
-        self.dialog = Some(Dialog::New(NewDialog::new(
+        self.dialog = Some(Dialog::New(Box::new(NewDialog::new(
             worktree, tools, &folder, projects, &self.home,
-        )));
+        ))));
     }
 
     /// `t`: a terminal in the selected project.
@@ -291,6 +307,7 @@ impl App {
             cwd: self.new_session_folder(),
             worktree: false,
             branch: None,
+            todo: None,
         }
     }
 
@@ -311,9 +328,11 @@ impl App {
                     self.sessions.push(s.clone());
                 }
                 if s.is_terminal() {
+                    self.view = View::Sessions;
                     return Action::Focus(s.id);
                 }
                 if !had_prompt {
+                    self.view = View::Sessions;
                     return self.open(s.id);
                 }
                 self.show_message(format!("started {}", s.name));
@@ -366,7 +385,8 @@ impl App {
         }
     }
 
-    /// Project tabs, in order of their oldest session.
+    /// Project tabs, in order of their oldest session, then projects that only have
+    /// to-dos.
     pub fn projects(&self) -> Vec<Project> {
         let mut by_age: Vec<&SessionInfo> = self.sessions.iter().collect();
         by_age.sort_by_key(|s| (s.created_at, s.id.clone()));
@@ -384,6 +404,17 @@ impl App {
                 name,
                 waiting,
             });
+        }
+        // Projects with to-dos but no sessions (e.g. `harness todo add` in a new folder).
+        for root in todo_projects(&self.todos) {
+            if !out.iter().any(|p| p.root == root) {
+                let name = project_name(&root);
+                out.push(Project {
+                    root,
+                    name,
+                    waiting: false,
+                });
+            }
         }
         out
     }
@@ -501,7 +532,19 @@ impl App {
                         delete_worktrees,
                     }
                 }
+                DialogResult::Todo(op) => {
+                    self.dialog = None;
+                    Action::Todo(op)
+                }
             };
+        }
+        if let View::Todos(view) = &self.view {
+            let mut view = view.clone();
+            let action = self.on_todo_key(&mut view, key);
+            if let View::Todos(v) = &mut self.view {
+                *v = view;
+            }
+            return action;
         }
         if let View::Mcp(view) = &self.view {
             let mut view = view.clone();
@@ -637,6 +680,10 @@ impl App {
                 self.mcp_fetched = None; // fetch right away
                 Action::None
             }
+            KeyCode::Char('T') => {
+                self.open_todos();
+                Action::None
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1);
                 Action::None
@@ -703,6 +750,212 @@ impl App {
         if self.selected_visible().is_none() {
             self.selected = self.visible().first().map(|s| s.id.clone());
             self.preview = None;
+        }
+    }
+
+    /// The current project's to-dos, in the order they're shown (open, then done).
+    pub fn project_todos(&self) -> Vec<&Todo> {
+        match &self.project {
+            Some(p) => todo_screen::items(&self.todos, p),
+            None => Vec::new(),
+        }
+    }
+
+    /// `T`: the to-do screen, on the first to-do of the current project.
+    pub fn open_todos(&mut self) {
+        let selected = self.project_todos().first().map(|t| t.id);
+        self.view = View::Todos(TodoView { selected });
+    }
+
+    /// Show session `id` in the session list (from its to-do).
+    fn go_to_session(&mut self, id: &str) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        self.project = Some(self.root_of(s));
+        self.filter = TextField::default();
+        self.filter_editing = false;
+        self.marked.clear();
+        self.selected = Some(id.to_string());
+        self.preview = None;
+        self.view = View::Sessions;
+    }
+
+    /// Keys on the to-do screen.
+    fn on_todo_key(&mut self, view: &mut TodoView, key: KeyEvent) -> Action {
+        let items: Vec<Todo> = self.project_todos().into_iter().cloned().collect();
+        let cur = view
+            .selected
+            .and_then(|id| items.iter().position(|t| t.id == id));
+        let selected = cur.map(|i| items[i].clone());
+        let select = |view: &mut TodoView, delta: isize| {
+            if items.is_empty() {
+                return;
+            }
+            let i = match cur {
+                Some(c) => (c as isize + delta).clamp(0, items.len() as isize - 1) as usize,
+                None => 0,
+            };
+            view.selected = Some(items[i].id);
+        };
+        // Open to-dos (the ones that can be moved), in order.
+        let open: Vec<i64> = items.iter().filter(|t| !t.done).map(|t| t.id).collect();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
+                self.view = View::Sessions;
+            }
+            KeyCode::Up | KeyCode::Char('k') => select(view, -1),
+            KeyCode::Down | KeyCode::Char('j') => select(view, 1),
+            KeyCode::Right | KeyCode::Tab | KeyCode::Left | KeyCode::BackTab => {
+                let delta = if matches!(key.code, KeyCode::Right | KeyCode::Tab) {
+                    1
+                } else {
+                    -1
+                };
+                self.switch_tab(delta);
+                view.selected = self.project_todos().first().map(|t| t.id);
+            }
+            KeyCode::Char('a') => {
+                if let Some(project) = self.project.clone() {
+                    self.dialog = Some(Dialog::TodoText {
+                        id: None,
+                        project,
+                        field: TextField::default(),
+                    });
+                }
+            }
+            KeyCode::Char('e') => {
+                if let (Some(t), Some(project)) = (&selected, self.project.clone()) {
+                    self.dialog = Some(Dialog::TodoText {
+                        id: Some(t.id),
+                        project,
+                        field: TextField::new(&t.text),
+                    });
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(t) = &selected {
+                    if !t.done {
+                        // It moves to "done": stay on the open list, at the next one.
+                        let pos = open.iter().position(|x| *x == t.id).unwrap_or(0);
+                        if let Some(next) = open
+                            .get(pos + 1)
+                            .or_else(|| pos.checked_sub(1).and_then(|p| open.get(p)))
+                        {
+                            view.selected = Some(*next);
+                        }
+                    }
+                    return Action::Todo(TodoOp::Done {
+                        id: t.id,
+                        done: !t.done,
+                    });
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(t) = &selected {
+                    // The selection moves to the next one (or the one before).
+                    let i = cur.unwrap_or(0);
+                    view.selected = items
+                        .get(i + 1)
+                        .or_else(|| i.checked_sub(1).and_then(|j| items.get(j)))
+                        .map(|n| n.id);
+                    return Action::Todo(TodoOp::Delete { id: t.id });
+                }
+            }
+            KeyCode::Char('K') | KeyCode::Char('J') => {
+                if let Some(t) = selected.as_ref().filter(|t| !t.done) {
+                    let pos = open.iter().position(|x| *x == t.id).unwrap_or(0);
+                    let to = if key.code == KeyCode::Char('K') {
+                        pos.saturating_sub(1)
+                    } else {
+                        pos + 1
+                    };
+                    if to != pos && to < open.len() {
+                        return Action::Todo(TodoOp::Move { id: t.id, to });
+                    }
+                }
+            }
+            KeyCode::Char('C') => {
+                if let Some(project) = self.project.clone() {
+                    if items.iter().any(|t| t.done) {
+                        return Action::Todo(TodoOp::ClearDone { project });
+                    }
+                    self.show_message("no done to-dos to clear");
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('w') => {
+                let Some(t) = &selected else {
+                    return Action::None;
+                };
+                if can_start(t, &self.sessions) {
+                    return Action::StartTodo(t.id, key.code == KeyCode::Char('w'));
+                }
+                if key.code == KeyCode::Enter {
+                    match linked_session(t, &self.sessions) {
+                        Some(s) => {
+                            let id = s.id.clone();
+                            self.go_to_session(&id);
+                        }
+                        None => self.show_message("this to-do is done"),
+                    }
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// The new-session dialog for to-do `id` (its text as the first prompt, named after
+    /// it, in its project's folder).
+    pub fn open_todo_dialog(&mut self, id: i64, worktree: bool, tools: Vec<String>) {
+        let Some(t) = self.todos.iter().find(|t| t.id == id).cloned() else {
+            self.show_message("that to-do no longer exists");
+            return;
+        };
+        let projects = self
+            .projects()
+            .into_iter()
+            .map(|p| ProjectChoice {
+                name: p.name,
+                root: p.root,
+            })
+            .collect();
+        self.dialog = Some(Dialog::New(Box::new(
+            NewDialog::new(worktree, tools, &t.project, projects, &self.home).for_todo(&t),
+        )));
+    }
+
+    /// The daemon answered a to-do change: an added one gets selected.
+    pub fn todo_changed(&mut self, op: &TodoOp, result: anyhow::Result<Option<Todo>>) {
+        match result {
+            Ok(Some(t)) => {
+                if let Some(i) = self.todos.iter().position(|x| x.id == t.id) {
+                    self.todos[i] = t.clone();
+                } else {
+                    self.todos.push(t.clone());
+                }
+                if let (TodoOp::Add { .. }, View::Todos(v)) = (op, &mut self.view) {
+                    v.selected = Some(t.id);
+                }
+            }
+            Ok(None) => {
+                if let TodoOp::ClearDone { .. } = op {
+                    self.show_message("cleared the done to-dos");
+                }
+            }
+            Err(e) => self.show_message(format!("{e:#}")),
+        }
+    }
+
+    /// Replace the to-do list, keeping the to-do screen's selection on one that exists.
+    pub fn set_todos(&mut self, todos: Vec<Todo>) {
+        self.todos = todos;
+        let first = self.project_todos().first().map(|t| t.id);
+        let ids: HashSet<i64> = self.project_todos().iter().map(|t| t.id).collect();
+        if let View::Todos(v) = &mut self.view {
+            if !v.selected.is_some_and(|id| ids.contains(&id)) {
+                v.selected = first;
+            }
         }
     }
 
@@ -787,6 +1040,10 @@ impl App {
     /// Fetch sessions and the selected session's screen.
     pub fn refresh(&mut self, api: &dyn DaemonApi) {
         self.refresh_mcp(api);
+        // To-dos first: a project with only to-dos keeps its tab.
+        if let Ok(t) = api.todos() {
+            self.set_todos(t);
+        }
         match api.sessions() {
             Ok(s) => {
                 self.error = None;
@@ -1012,6 +1269,27 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
             now,
         };
         mcp::render(buf, area, view, &data, app.current_message());
+        if let Some(d) = &app.dialog {
+            d.render(buf, area);
+        }
+        return;
+    }
+    if let View::Todos(view) = &app.view {
+        let data = todo_screen::ScreenData {
+            todos: &app.todos,
+            sessions: &app.sessions,
+            project: app.project.as_deref(),
+            tabs: app
+                .projects()
+                .into_iter()
+                .map(|p| (p.name, Some(&p.root) == app.project.as_ref()))
+                .collect(),
+            error: app.error.as_deref(),
+        };
+        todo_screen::render(buf, area, view, &data, app.current_message());
+        if let Some(d) = &app.dialog {
+            d.render(buf, area);
+        }
         return;
     }
     let dim = Style::new().fg(Color::DarkGray);
@@ -1187,6 +1465,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
                 ("x", "kill"),
                 ("/", "filter"),
                 ("m", "mcp"),
+                ("T", "to do"),
                 ("q", "quit"),
             ] {
                 let w = 1 + k.chars().count() + 1 + what.chars().count() + 1;
@@ -1247,6 +1526,19 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
         ));
     }
     Line::from(header).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    // How many to-dos are open in this project, on the right (`T` shows them).
+    let open = app.project_todos().iter().filter(|t| !t.done).count();
+    if open > 0 {
+        let hint = format!("T to do ({open}) ");
+        let w = hint.chars().count() as u16;
+        if area.width > w + 20 {
+            Line::from(vec![
+                Span::styled("T", bold),
+                Span::styled(hint[1..].to_string(), dim),
+            ])
+            .render(Rect::new(area.x + area.width - w, area.y, w, 1), buf);
+        }
+    }
     let rows = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     if let Some(err) = &app.error {
         let msg = format!(" Can't reach the harness daemon: {err}");
@@ -1926,6 +2218,24 @@ impl Ui<'_> {
                     self.last_refresh = None;
                     Action::None
                 }
+                Action::StartTodo(id, worktree) => match self.api.tools() {
+                    Ok(tools) => {
+                        self.app.open_todo_dialog(id, worktree, tools);
+                        Action::None
+                    }
+                    Err(e) => {
+                        self.app.show_message(format!("{e:#}"));
+                        Action::None
+                    }
+                },
+                Action::Todo(op) => {
+                    let res = self.api.todo(op.clone());
+                    self.app.todo_changed(&op, res);
+                    if let Ok(t) = self.api.todos() {
+                        self.app.set_todos(t);
+                    }
+                    Action::None
+                }
                 Action::Focus(id) => {
                     self.open_pane(&id);
                     Action::None
@@ -2147,6 +2457,7 @@ mod tests {
             auto_title: false,
             worktree: None,
             kind: SessionKind::Agent,
+            finished_turn: false,
         }
     }
 
@@ -2523,7 +2834,7 @@ mod tests {
         open_mcp(&mut app);
         let view = |app: &App| match &app.view {
             View::Mcp(v) => v.clone(),
-            View::Sessions => panic!("left the MCP screen"),
+            _ => panic!("left the MCP screen"),
         };
         assert_eq!(view(&app).selected.as_deref(), Some("exa#0"));
         for _ in 0..20 {
@@ -3148,6 +3459,12 @@ mod tests {
         fn kill(&self, _: &str, _: bool) -> anyhow::Result<()> {
             Ok(())
         }
+        fn todos(&self) -> anyhow::Result<Vec<Todo>> {
+            Ok(vec![])
+        }
+        fn todo(&self, _: TodoOp) -> anyhow::Result<Option<Todo>> {
+            Ok(None)
+        }
     }
 
     #[test]
@@ -3320,5 +3637,178 @@ mod tests {
         assert!(text.contains("✎ TYPING"));
         assert!(text.contains("typing into hevy"));
         assert!(text.contains("a terminal has no MCP servers"));
+    }
+
+    fn todo(id: i64, project: &str, text: &str, pos: i64, session: Option<&str>) -> Todo {
+        Todo {
+            id,
+            project: project.into(),
+            text: text.into(),
+            position: pos,
+            done: false,
+            created_at: NOW - 1000 + id as u64,
+            done_at: None,
+            session: session.map(String::from),
+        }
+    }
+
+    /// The sample sessions, and to-dos in "hevy": one open, one in progress (fix-login is
+    /// running), one to review (refactor-api finished), one done; and a project that only
+    /// has a to-do.
+    fn todo_app() -> App {
+        let mut app = sample_app();
+        let mut done = todo(4, "/nonexistent/hevy", "write release notes", 3, None);
+        done.done = true;
+        done.done_at = Some(NOW - 60);
+        app.set_todos(vec![
+            todo(1, "/nonexistent/hevy", "add expired-token test", 0, None),
+            todo(2, "/nonexistent/hevy", "fix login redirect", 1, Some("a1")),
+            todo(3, "/nonexistent/hevy", "bump RN to 0.80", 2, Some("b22")),
+            done,
+            todo(5, "/nonexistent/new-proj", "set up CI", 0, None),
+        ]);
+        let sessions = app.sessions.clone();
+        app.set_sessions(sessions);
+        app
+    }
+
+    fn todo_view(app: &App) -> TodoView {
+        match &app.view {
+            View::Todos(v) => v.clone(),
+            _ => panic!("not on the to-do screen"),
+        }
+    }
+
+    #[test]
+    fn todo_screen() {
+        let mut app = todo_app();
+        app.on_key(key('T'));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        insta::assert_snapshot!(draw(&app, 90, 20));
+    }
+
+    #[test]
+    fn todo_count_on_the_session_list() {
+        let app = todo_app();
+        let text = draw(&app, 100, 20);
+        assert!(text.contains("T to do (3)"), "{text}");
+        // A project with only to-dos gets a tab.
+        assert!(text.contains("[new-proj]"), "{text}");
+    }
+
+    #[test]
+    fn todo_keys() {
+        let mut app = todo_app();
+        app.on_key(key('T'));
+        assert_eq!(todo_view(&app).selected, Some(1));
+        // Enter / w on an open to-do: the new-session dialog for it.
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::StartTodo(1, false)
+        ));
+        assert!(matches!(app.on_key(key('w')), Action::StartTodo(1, true)));
+        // Space ticks (the selection goes on to the next open one), J/K move, x deletes.
+        assert!(matches!(
+            app.on_key(key(' ')),
+            Action::Todo(TodoOp::Done { id: 1, done: true })
+        ));
+        assert_eq!(todo_view(&app).selected, Some(2));
+        assert!(matches!(
+            app.on_key(key('J')),
+            Action::Todo(TodoOp::Move { id: 2, to: 2 })
+        ));
+        assert!(matches!(
+            app.on_key(key('K')),
+            Action::Todo(TodoOp::Move { id: 2, to: 0 })
+        ));
+        app.on_key(KeyEvent::from(KeyCode::Up));
+        assert!(matches!(app.on_key(key('K')), Action::None)); // already first
+        assert!(matches!(
+            app.on_key(key('x')),
+            Action::Todo(TodoOp::Delete { id: 1 })
+        ));
+        assert_eq!(todo_view(&app).selected, Some(2));
+        // a: type a to-do, Enter adds it to this project.
+        app.on_key(key('a'));
+        type_str(&mut app, "update the docs");
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::Todo(TodoOp::Add { ref project, ref text })
+                if project == Path::new("/nonexistent/hevy") && text == "update the docs"
+        ));
+        // e edits the selected one.
+        app.on_key(key('e'));
+        type_str(&mut app, "!");
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::Todo(TodoOp::Edit { id: 2, ref text }) if text == "fix login redirect!"
+        ));
+        // C clears the done ones.
+        assert!(matches!(
+            app.on_key(key('C')),
+            Action::Todo(TodoOp::ClearDone { .. })
+        ));
+        // Enter on a started to-do jumps to its session.
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        // Esc goes back; T again shows the list; → goes to the next project's list.
+        app.on_key(key('T'));
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        assert_eq!(
+            app.project.as_deref(),
+            Some(Path::new("/nonexistent/new-proj"))
+        );
+        assert_eq!(todo_view(&app).selected, Some(5));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.view, View::Sessions);
+    }
+
+    #[test]
+    fn killing_a_started_todos_session_opens_it_again() {
+        let mut app = todo_app();
+        let state = |app: &App, id: i64| {
+            let t = app.todos.iter().find(|t| t.id == id).unwrap();
+            harness_core::todo::todo_state(t, &app.sessions)
+        };
+        use harness_core::TodoState::*;
+        assert_eq!(state(&app, 2), InProgress);
+        assert_eq!(state(&app, 3), ToReview);
+        let rest: Vec<SessionInfo> = app
+            .sessions
+            .iter()
+            .filter(|s| s.id != "b22")
+            .cloned()
+            .collect();
+        app.set_sessions(rest);
+        assert_eq!(state(&app, 3), Open);
+        app.on_key(key('T'));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Enter)),
+            Action::StartTodo(3, false)
+        ));
+    }
+
+    #[test]
+    fn start_todo_dialog() {
+        let mut app = todo_app();
+        app.on_key(key('T'));
+        app.open_todo_dialog(1, true, vec!["claude".into(), "codex".into()]);
+        let Some(Dialog::New(d)) = &app.dialog else {
+            panic!("no dialog")
+        };
+        let spec = d.spec().unwrap();
+        assert_eq!(spec.prompt.as_deref(), Some("add expired-token test"));
+        assert_eq!(spec.name.as_deref(), Some("add expired-token test"));
+        assert_eq!(spec.cwd, Path::new("/nonexistent/hevy"));
+        assert_eq!(spec.todo, Some(1));
+        assert!(spec.worktree);
+        insta::assert_snapshot!(draw(&app, 90, 24));
     }
 }

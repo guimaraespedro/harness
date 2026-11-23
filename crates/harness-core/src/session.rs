@@ -114,6 +114,10 @@ pub struct SessionInfo {
     /// Agent or plain terminal.
     #[serde(default)]
     pub kind: SessionKind,
+    /// The agent has finished a turn since it (re)started (so "idle" means "finished and
+    /// seen", not "hasn't begun").
+    #[serde(default)]
+    pub finished_turn: bool,
 }
 
 /// A git worktree harness created for a session (`w` / `harness new --worktree`).

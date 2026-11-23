@@ -20,6 +20,9 @@
 //! - `args`     print the command-line arguments it was started with, one per line
 //! - anything else is echoed back as `echo: <text>`
 //!
+//! As Claude Code (only), a prompt given as the last argument (`fakeagent [--model M] "work 2"`)
+//! is handled as the first line typed.
+//!
 //! It fires the same hooks, through the same channel, as the CLI it imitates. Which one is
 //! decided the way the real CLIs would see their hooks:
 //! - **Gemini CLI**: `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` is set → hooks from that file
@@ -409,6 +412,19 @@ fn cursor_report(out: &mut std::io::Stdout) {
     }
 }
 
+/// Claude Code's positional first prompt: the last argument, unless it's a flag or a
+/// flag's value.
+fn first_prompt(args: &[String], resumed: bool) -> Option<String> {
+    let last = args.last()?;
+    let before = args.len().checked_sub(2).map(|i| args[i].as_str());
+    let takes_value = |f: &str| matches!(f, "--model" | "--resume" | "--session" | "-c");
+    let codex_resume = args.first().map(String::as_str) == Some("resume");
+    if resumed || codex_resume || last.starts_with('-') || before.is_some_and(takes_value) {
+        return None;
+    }
+    Some(last.clone())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (hooks, resume) = Hooks::load(&args);
@@ -424,7 +440,12 @@ fn main() {
 
     let mut asking = false;
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
+    let claude = matches!(hooks.flavor, Flavor::Claude(_));
+    let first = first_prompt(&args, resume.is_some() || !claude).map(|p| {
+        println!("{p}");
+        Ok(p)
+    });
+    for line in first.into_iter().chain(stdin.lock().lines()) {
         let Ok(line) = line else { break };
         let line = line.trim();
         if asking {

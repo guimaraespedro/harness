@@ -3,7 +3,7 @@
 
 use harness_core::paths::Paths;
 use harness_core::protocol::{encode_line, Event};
-use harness_core::{McpReport, Request, Response, ScreenSnapshot, SessionInfo};
+use harness_core::{McpReport, Request, Response, ScreenSnapshot, SessionInfo, Todo, TodoOp};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -195,6 +195,23 @@ impl Client {
                     .map(|e| (id.clone(), format!("{e:#}")))
             })
             .collect()
+    }
+
+    /// Every project's to-dos.
+    pub fn todos(&self) -> anyhow::Result<Vec<Todo>> {
+        match self.request(&Request::Todos, false)? {
+            Response::Todos { todos } => Ok(todos),
+            other => unexpected(other),
+        }
+    }
+
+    /// Change the to-do list. Returns the to-do added or changed (`None` after a delete).
+    pub fn todo(&self, op: TodoOp) -> anyhow::Result<Option<Todo>> {
+        match self.request(&Request::Todo { op }, false)? {
+            Response::Todo { todo } => Ok(Some(todo)),
+            Response::Ok => Ok(None),
+            other => unexpected(other),
+        }
     }
 
     pub fn tools(&self) -> anyhow::Result<Vec<String>> {

@@ -740,3 +740,68 @@ increasing precedence. Nothing outside the adapters knows these paths.
 - The dashboard dialog's title no longer names the project ("New session", "New session in
   a git worktree"), since the Project row says it.
 
+
+## M9
+
+### Storage and protocol
+- To-dos live in a `todos` table in `~/.harness/harness.db` (schema version 4), keyed by
+  the **project root** (`listing::project_root`: the git repository, a worktree counting
+  as its main repository). Nothing is written into the repo.
+- Two requests: `Todos` (every project's to-dos) and `Todo { op }` with `add`, `edit`,
+  `done`, `move`, `delete`, `clear_done`. "Live like sessions" means the same way sessions
+  reach clients: the app polls both every 300 ms, the dashboard every 100 ms. No push
+  channel was added.
+- `New` takes an optional `todo` id: the daemon checks the to-do still exists and isn't
+  done, names the session after it if no name was given, and links them once the session
+  has started. **Killing a session** unlinks the to-dos it was on, unless they're ticked.
+
+### States (`harness_core::todo::todo_state`, shared by everything)
+- *done* = ticked, whatever its session does. *open* = no linked session (never started,
+  or its session was killed / is gone).
+- *in progress* = its session is running and working or waiting for the user, **or has
+  just started** and not finished anything yet.
+- *to review* = its session finished a turn (unread, or already seen: a session the app is
+  showing goes straight from running to idle), or isn't running any more (exited, or
+  stopped by a daemon restart).
+- To tell "idle because it finished" from "idle because it hasn't begun", sessions now
+  report `finished_turn`: a hook said the turn ended; for tools without hooks, it printed
+  something and went quiet; a resumed conversation counts as finished. A hooked session
+  "running" but silent for 30 s (interrupted) counts as finished too.
+- **Start is offered only for open to-dos.** On a started one, the dashboard's Enter jumps
+  to its session instead.
+
+### Order and numbers
+- Open to-dos keep the order you give them (new ones at the end); done ones are listed
+  after, most recently ticked first, and can't be moved. Unticking puts one back in its
+  old place.
+- `harness todo ls` numbers the open to-dos 1, 2, 3… in that order; `harness todo done`
+  takes those numbers (several at once are all looked up before any is ticked, so they
+  don't shift under you). `--json` gives states as `open`, `in_progress`, `to_review`,
+  `done`.
+
+### The app
+- Every project in the sidebar has a **TO DO** heading (even with no to-dos, so there's
+  always a way to add the first one) listing the open to-dos with their state and linked
+  session; the arrow folds them. A project with to-dos but no sessions is listed too, after
+  the others (same in the dashboard's tabs).
+- The list opens on the right like the MCP page. After **▶ Start** you stay on the list,
+  to watch the to-do go in progress → to review; the new session is selected meanwhile.
+- **Done** is folded by default; **Clear** has no confirm (like delete: they're done).
+- The sidebar filter also filters to-dos by text.
+
+### The dashboard
+- `T` opens a full-screen to-do view (like `m`), rather than squeezing it into the
+  session column. Keys as in the spec (`a`, `e`, `K`/`J`, `x`, `Space`, `Enter`), plus `w`
+  to start in a worktree (like `w` for sessions), `C` to clear the done ones (like Clean
+  up), `←/→` for other projects, `Esc`/`q`/`T` back.
+- Ticking moves the selection to the next open to-do, so you can tick several in a row.
+- The session list's header shows `T to do (N)` when the project has open to-dos; the key
+  bar lists `T to do` after `m mcp` (it's dropped first when the window is narrow).
+
+### Testing
+- The fake agent now takes Claude Code's positional first prompt (`-p "work 3"` reaches
+  it as its first message), so a to-do started from the dashboard really runs.
+- `scripts/appcheck.sh` wraps the app's automation hook (sandboxed daemon in
+  `target/appcheck`, fake agents, JS in the page, PNG screenshots). It writes each file
+  under a temporary name and renames it: the app used to pick up half-written scripts.
+  See VALIDATION.md.

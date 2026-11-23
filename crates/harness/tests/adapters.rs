@@ -223,12 +223,16 @@ fn model_and_prompt_reach_each_cli_in_its_own_syntax() {
         );
         let mut t = env.terminal(&["attach", &id]);
         t.wait_for("> ");
+        if tool == "claude" {
+            // Claude's prompt is its first message (the fake agent answers it first).
+            t.wait_for("echo: fix it");
+        }
         t.type_text("args\r");
         t.wait_for("arg: fix it");
         let screen = t.everything();
         let args: Vec<&str> = screen
             .lines()
-            .filter_map(|l| l.trim_end().strip_prefix("arg: "))
+            .filter_map(|l| l.trim_end().trim_start_matches("> ").strip_prefix("arg: "))
             .collect();
         // Codex gets its hooks first (`-c hooks=…`).
         let args: Vec<&str> = match tool {

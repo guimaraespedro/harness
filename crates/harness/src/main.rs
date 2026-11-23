@@ -1,4 +1,5 @@
 mod mcp_cmd;
+mod todo_cmd;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -84,6 +85,12 @@ enum Cmd {
         /// Also list each server's tools.
         #[arg(short, long)]
         tools: bool,
+    },
+    /// The current folder's project's to-do list (the same list as in the dashboard's `T`
+    /// and the app).
+    Todo {
+        #[command(subcommand)]
+        cmd: todo_cmd::TodoCmd,
     },
     /// Forward an agent CLI's hook event (JSON on stdin) to the daemon. Run by the hooks
     /// harness installs; always exits 0 and prints nothing.
@@ -184,6 +191,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 rows,
                 worktree: worktree.is_some(),
                 branch: worktree.filter(|b| !b.is_empty()),
+                todo: None,
             };
             let session = match client.request(&req, true)? {
                 Response::Created { session } => session,
@@ -227,6 +235,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             tools,
         }) => mcp_cmd::run(&client, refresh, json, tools),
         Some(Cmd::App) => open_app(),
+        Some(Cmd::Todo { cmd }) => todo_cmd::run(&client, cmd),
     }
 }
 
@@ -303,11 +312,20 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
             rows,
             worktree: spec.worktree,
             branch: spec.branch.clone(),
+            todo: spec.todo,
         })
     }
 
     fn rename(&self, id: &str, name: &str) -> anyhow::Result<()> {
         self.client.rename(id, name)
+    }
+
+    fn todos(&self) -> anyhow::Result<Vec<harness_core::Todo>> {
+        self.client.todos()
+    }
+
+    fn todo(&self, op: harness_core::TodoOp) -> anyhow::Result<Option<harness_core::Todo>> {
+        self.client.todo(op)
     }
 
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {

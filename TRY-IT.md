@@ -3,6 +3,60 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M9: to-do list
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+**In the app** (`harness app`):
+
+1. **The list.** Each project in the sidebar has a **TO DO** heading at the top, with the
+   to-dos that aren't done under it (the arrow folds them). Click **TO DO** and the
+   project's list opens on the right.
+
+2. **Add, edit, reorder, delete.** Type in the box at the top and press Return (it stays
+   ready for the next one). Double-click a to-do's text to edit it. Drag one up or down to
+   reorder. Click one and press ⌫ (or click its **×**) to delete it; no confirm.
+
+3. **Start one.** **▶ Start** opens the usual new-session window, already filled in: the
+   to-do's text is the first prompt and the session is named after it. Tick **In a new git
+   worktree** if you like, then **Start**. You stay on the list: the to-do goes **● in
+   progress** (green) with **▸ its session's name** next to it, then **◐ to review**
+   (yellow) when the agent finishes. Click the session's name to jump to it.
+
+4. **Tick it.** The checkbox ticks it off: it moves to **DONE** (click the heading to
+   unfold it). **Clear** deletes the done ones. Untick to bring one back.
+
+5. **Kill its session before ticking** (right-click the session → Kill): the to-do goes
+   back to **○ open** and can be started again. A ticked to-do stays done.
+
+**In the dashboard** (`harness` in iTerm2):
+
+6. The session list's header says **T to do (3)** when the project has open to-dos.
+   **T** opens the list: **a** add, **e** edit, **K**/**J** move up/down, **x** delete,
+   **space** tick/untick, **Enter** start (the new-session window, filled in), **w** start
+   in a worktree, **C** clear the done ones, **←/→** other projects, **Esc** back. On a
+   started to-do, **Enter** jumps to its session.
+
+**From the command line** (in any folder of the project):
+
+```sh
+harness todo add "update the changelog"
+harness todo ls          # numbered, with each one's state and session
+harness todo done 2      # tick off number 2 (several numbers work too)
+```
+
+7. **Acceptance:** add three to-dos in the app, start one in a worktree, and watch it go
+   *in progress* → *to review* when the agent finishes; tick it off. Run
+   `harness todo add "…"` in the project's folder: it appears in the app and the dashboard
+   within a second. Kill a started to-do's session: the to-do is back to *open*.
+
 ## How to try it — M8: tidy up
 
 **Before you start (once):** update the command line and the app (this stops the

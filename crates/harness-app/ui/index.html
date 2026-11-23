@@ -49,6 +49,20 @@
         <div id="mcp-table"></div>
       </section>
 
+      <section id="todo-page" hidden>
+        <div class="mcp-head">
+          <h1 id="todo-title"></h1>
+          <span id="todo-summary"></span>
+          <span class="spacer"></span>
+          <button id="todo-close" title="Back to the session (Esc)">Close</button>
+        </div>
+        <div id="todo-add-row">
+          <input id="todo-add" placeholder="Add a to-do, then press Return" spellcheck="false" autocomplete="off">
+        </div>
+        <div id="todo-list" tabindex="0"></div>
+        <p class="todo-help">▶ Start opens a new session with the to-do as its first prompt. Drag to reorder, double-click to edit, ⌫ deletes.</p>
+      </section>
+
       <section id="empty" hidden>
         <div class="empty-box">
           <h1>No sessions yet</h1>
@@ -61,7 +75,7 @@
 
   <dialog id="new-dialog">
     <form id="new-form" method="dialog">
-      <h2>New session</h2>
+      <h2 id="new-title">New session</h2>
       <label>Tool <select id="new-tool"></select></label>
       <label>Name <input id="new-name" placeholder="from the first prompt" spellcheck="false" autocomplete="off"></label>
       <label class="agent-only">Model <input id="new-model" placeholder="the tool's default" spellcheck="false" autocomplete="off"></label>

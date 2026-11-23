@@ -9,6 +9,7 @@ pub mod paths;
 pub mod protocol;
 pub mod session;
 pub mod title;
+pub mod todo;
 
 pub use adapter::{
     program_override, shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, SessionHook,
@@ -22,6 +23,7 @@ pub use protocol::{Request, Response};
 pub use session::{
     format_age, ScreenSnapshot, SessionInfo, SessionKind, SessionState, Status, WorktreeInfo,
 };
+pub use todo::{Todo, TodoOp, TodoState};
 
 /// Environment variables harness sets for every agent process.
 pub const SESSION_ID_ENV: &str = "HARNESS_SESSION_ID";

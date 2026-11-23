@@ -6,7 +6,10 @@ use harness_core::listing::{
     cleanup_candidate, display_order, is_waiting, kill_needs_confirm, matches_filter, project_name,
     project_root,
 };
-use harness_core::{format_age, McpHealth, McpReport, SessionInfo, SessionState, Status};
+use harness_core::todo::{can_start, linked_session, project_todos, todo_projects, todo_state};
+use harness_core::{
+    format_age, McpHealth, McpReport, SessionInfo, SessionState, Status, Todo, TodoState,
+};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +38,45 @@ pub struct Row {
     pub marked: bool,
 }
 
+/// One to-do, in the sidebar and on the to-do page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TodoRow {
+    pub id: i64,
+    pub text: String,
+    /// `open`, `in_progress`, `to_review`, `done` (also its CSS class).
+    pub state: TodoState,
+    /// `open`, `in progress`…
+    pub label: &'static str,
+    pub glyph: &'static str,
+    pub done: bool,
+    /// The session started for it, if it's still around.
+    pub session: Option<String>,
+    pub session_name: Option<String>,
+    /// "Start" is offered.
+    pub can_start: bool,
+    /// What a session started for it is called.
+    pub title: String,
+}
+
+impl TodoRow {
+    fn of(t: &Todo, sessions: &[SessionInfo]) -> Self {
+        let state = todo_state(t, sessions);
+        let s = linked_session(t, sessions);
+        Self {
+            id: t.id,
+            text: t.text.clone(),
+            state,
+            label: state.label(),
+            glyph: state.glyph(),
+            done: t.done,
+            session: s.map(|s| s.id.clone()),
+            session_name: s.map(|s| s.name.clone()),
+            can_start: can_start(t, sessions),
+            title: harness_core::todo::session_name(&t.text),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectView {
     pub root: String,
@@ -48,6 +90,12 @@ pub struct ProjectView {
     pub cleanable: usize,
     pub agents: Vec<Row>,
     pub terminals: Vec<Row>,
+    /// To-dos not done yet, in order (matching the filter, if there is one).
+    pub todos: Vec<TodoRow>,
+    /// Done to-dos, most recently ticked first.
+    pub done: Vec<TodoRow>,
+    /// The sidebar's "To do" section is folded.
+    pub todos_collapsed: bool,
 }
 
 /// The selected session, for the header above the terminal view.
@@ -155,6 +203,8 @@ pub struct ListState {
     pub selected: Option<String>,
     /// The multi-selection (empty: just the selected session).
     pub marked: BTreeSet<String>,
+    /// Projects whose "To do" section is folded in the sidebar.
+    pub todos_collapsed: HashSet<PathBuf>,
     /// Project root per session folder (looking it up touches the disk).
     roots: HashMap<PathBuf, PathBuf>,
     /// The user's home folder, shown as `~`.
@@ -383,6 +433,13 @@ impl ListState {
         }
     }
 
+    /// Fold / unfold a project's "To do" section.
+    pub fn toggle_todos(&mut self, root: &Path) {
+        if !self.todos_collapsed.remove(root) {
+            self.todos_collapsed.insert(root.to_path_buf());
+        }
+    }
+
     pub fn toggle_project(&mut self, root: &Path) {
         if !self.collapsed.remove(root) {
             self.collapsed.insert(root.to_path_buf());
@@ -394,6 +451,12 @@ impl ListState {
     }
 
     pub fn view(&mut self, sessions: &[SessionInfo], now: u64) -> ListView {
+        self.view_with(sessions, &[], now)
+    }
+
+    /// The list, with every project's to-dos. A project that only has to-dos is listed
+    /// after the ones with sessions.
+    pub fn view_with(&mut self, sessions: &[SessionInfo], todos: &[Todo], now: u64) -> ListView {
         self.fix_selection(sessions);
         self.marked
             .retain(|id| sessions.iter().any(|s| &s.id == id));
@@ -403,12 +466,26 @@ impl ListState {
         let mut shortcut = 0usize;
         let mut projects = Vec::new();
         let filtering = !self.filter.trim().is_empty();
-        for (root, all, shown) in self.groups(sessions) {
+        let needle = self.filter.trim().to_lowercase();
+        let mut groups = self.groups(sessions);
+        for root in todo_projects(todos) {
+            if !groups.iter().any(|(r, _, _)| *r == root) {
+                groups.push((root, Vec::new(), Vec::new()));
+            }
+        }
+        for (root, all, shown) in groups {
+            let (open, done) = project_todos(todos, &root);
+            let todo_rows: Vec<TodoRow> = open
+                .iter()
+                .filter(|t| !filtering || t.text.to_lowercase().contains(&needle))
+                .map(|t| TodoRow::of(t, sessions))
+                .collect();
+            let done_rows: Vec<TodoRow> = done.iter().map(|t| TodoRow::of(t, sessions)).collect();
             all_projects.push(ProjectRef {
                 root: root.display().to_string(),
                 name: project_name(&root),
             });
-            if filtering && shown.is_empty() {
+            if filtering && shown.is_empty() && todo_rows.is_empty() {
                 continue;
             }
             let folded = collapsed.contains(&root);
@@ -452,6 +529,9 @@ impl ListState {
                 cleanable: all.iter().filter(|s| cleanup_candidate(s)).count(),
                 agents,
                 terminals,
+                todos: todo_rows,
+                done: done_rows,
+                todos_collapsed: self.todos_collapsed.contains(&root),
             });
         }
         let current_session = self
@@ -563,6 +643,7 @@ mod tests {
             auto_title: false,
             worktree: None,
             kind: SessionKind::Agent,
+            finished_turn: false,
         }
     }
 
@@ -683,6 +764,70 @@ mod tests {
         assert_eq!(v.projects.len(), 1);
         let names: Vec<&str> = v.all_projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["hevy", "side"]);
+    }
+
+    fn todo(id: i64, project: &str, text: &str, session: Option<&str>) -> Todo {
+        Todo {
+            id,
+            project: project.into(),
+            text: text.into(),
+            position: id,
+            done: false,
+            created_at: id as u64,
+            done_at: None,
+            session: session.map(String::from),
+        }
+    }
+
+    #[test]
+    fn todos_per_project_with_their_state_and_session() {
+        let sessions = sample();
+        let mut done = todo(4, "/nonexistent/hevy", "ship it", None);
+        done.done = true;
+        done.done_at = Some(50);
+        let todos = vec![
+            todo(1, "/nonexistent/hevy", "add a test", None),
+            // a3 is running, a2 waiting: in progress; b1 finished (done, unread): to review.
+            todo(2, "/nonexistent/hevy", "fix login redirect", Some("a3")),
+            todo(3, "/nonexistent/side", "bump RN", Some("b1")),
+            done,
+            // Its session was killed: open again.
+            todo(5, "/nonexistent/hevy", "gone", Some("zzz")),
+            // A project with no sessions at all.
+            todo(6, "/nonexistent/new", "set up CI", None),
+        ];
+        let mut l = ListState::new("/home/u");
+        let v = l.view_with(&sessions, &todos, 100);
+        let names: Vec<&str> = v.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["hevy", "side", "new"]);
+        assert_eq!(v.all_projects.len(), 3);
+        let hevy = &v.projects[0];
+        let rows: Vec<(i64, TodoState)> = hevy.todos.iter().map(|t| (t.id, t.state)).collect();
+        assert_eq!(
+            rows,
+            [
+                (1, TodoState::Open),
+                (2, TodoState::InProgress),
+                (5, TodoState::Open)
+            ]
+        );
+        assert!(hevy.todos[0].can_start && !hevy.todos[1].can_start && hevy.todos[2].can_start);
+        assert_eq!(hevy.todos[1].session_name.as_deref(), Some("name-a3"));
+        assert_eq!(hevy.todos[2].session, None);
+        assert_eq!(hevy.done.len(), 1);
+        assert_eq!(hevy.done[0].glyph, "✓");
+        assert_eq!(v.projects[1].todos[0].state, TodoState::ToReview);
+        assert_eq!(v.projects[1].todos[0].label, "to review");
+        assert!(v.projects[2].agents.is_empty());
+        assert_eq!(v.projects[2].todos[0].title, "set up CI");
+        // Folding the sidebar's "To do" section.
+        l.toggle_todos(Path::new("/nonexistent/hevy"));
+        assert!(l.view_with(&sessions, &todos, 100).projects[0].todos_collapsed);
+        // The filter applies to to-dos too.
+        l.filter = "redirect".into();
+        let v = l.view_with(&sessions, &todos, 100);
+        assert_eq!(v.projects.len(), 1);
+        assert_eq!(v.projects[0].todos.len(), 1);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! filter) use.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use harness_core::TERMINAL_TOOL;
+use harness_core::{TodoOp, TERMINAL_TOOL};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -121,6 +121,8 @@ pub struct NewSessionSpec {
     /// In a fresh git worktree of the repository `cwd` is in.
     pub worktree: bool,
     pub branch: Option<String>,
+    /// Started from this to-do (linked to it).
+    pub todo: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,8 @@ pub struct NewDialog {
     pub error: Option<String>,
     /// Waiting for the daemon (starting the session / creating the worktree).
     pub busy: bool,
+    /// Started from this to-do ("Start" on the to-do list): linked to it.
+    pub todo: Option<i64>,
     home: String,
 }
 
@@ -194,8 +198,17 @@ impl NewDialog {
             focus: Field::Tool,
             error: None,
             busy: false,
+            todo: None,
             home: home.to_string(),
         }
+    }
+
+    /// "Start" on a to-do: its text is the first prompt and the session is named after it.
+    pub fn for_todo(mut self, todo: &harness_core::Todo) -> Self {
+        self.todo = Some(todo.id);
+        self.prompt = TextField::new(&todo.text);
+        self.name = TextField::new(&harness_core::todo::session_name(&todo.text));
+        self
     }
 
     /// The selected tool is a plain terminal (no model, no prompt).
@@ -278,6 +291,7 @@ impl NewDialog {
             } else {
                 None
             },
+            todo: self.todo,
         })
     }
 
@@ -357,10 +371,11 @@ impl NewDialog {
     }
 
     fn render(&self, buf: &mut Buffer, screen: Rect) {
-        let title = if self.worktree {
-            " New session in a git worktree "
-        } else {
-            " New session "
+        let title = match (self.todo.is_some(), self.worktree) {
+            (true, true) => " Start the to-do in a git worktree ",
+            (true, false) => " Start the to-do ",
+            (false, true) => " New session in a git worktree ",
+            (false, false) => " New session ",
         };
         let rows = self.rows().len() as u16;
         let area = centered(screen, 70, rows + 6);
@@ -502,7 +517,7 @@ impl NewDialog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
-    New(NewDialog),
+    New(Box<NewDialog>),
     Rename {
         id: String,
         field: TextField,
@@ -522,6 +537,12 @@ pub enum Dialog {
         cursor: usize,
         /// Also delete their worktrees (only offered if one has a worktree).
         delete_worktrees: bool,
+    },
+    /// Add a to-do (`id: None`) or edit one.
+    TodoText {
+        id: Option<i64>,
+        project: PathBuf,
+        field: TextField,
     },
     /// The list of keys.
     Help {
@@ -556,6 +577,7 @@ pub enum DialogResult {
         ids: Vec<String>,
         delete_worktrees: bool,
     },
+    Todo(TodoOp),
 }
 
 impl Dialog {
@@ -626,6 +648,24 @@ impl Dialog {
                 }
                 DialogResult::Stay
             }
+            Dialog::TodoText { id, project, field } => match key.code {
+                KeyCode::Esc => DialogResult::Close,
+                KeyCode::Enter if field.text.trim().is_empty() => DialogResult::Stay,
+                KeyCode::Enter => {
+                    let text = field.text.trim().to_string();
+                    DialogResult::Todo(match id {
+                        Some(id) => TodoOp::Edit { id: *id, text },
+                        None => TodoOp::Add {
+                            project: project.clone(),
+                            text,
+                        },
+                    })
+                }
+                _ => {
+                    field.on_key(key);
+                    DialogResult::Stay
+                }
+            },
             Dialog::Help { .. } => DialogResult::Close,
         }
     }
@@ -635,6 +675,18 @@ impl Dialog {
         let dim = Style::new().fg(Color::DarkGray);
         match self {
             Dialog::New(d) => d.render(buf, screen),
+            Dialog::TodoText { id, field, .. } => {
+                let title = if id.is_some() {
+                    " Edit to-do "
+                } else {
+                    " Add a to-do "
+                };
+                let area = centered(screen, 70, 5);
+                let inner = frame(buf, area, title);
+                field.render(buf, Rect::new(inner.x, inner.y, inner.width, 1), true, "");
+                Line::styled("⏎ save  esc cancel", dim)
+                    .render(Rect::new(inner.x, inner.y + 2, inner.width, 1), buf);
+            }
             Dialog::Rename { field, .. } => {
                 let area = centered(screen, 50, 5);
                 let inner = frame(buf, area, " Rename session ");
@@ -778,6 +830,7 @@ impl Dialog {
                     ("space", "mark / unmark (x kills every marked one)"),
                     ("C", "clean up: remove ended and idle sessions"),
                     ("/", "filter sessions (esc clears)"),
+                    ("T", "the project's to-do list (⏎ starts a to-do)"),
                     ("m", "MCP servers"),
                     ("q", "quit (agents keep running)"),
                 ];
@@ -979,6 +1032,7 @@ mod tests {
                 cwd: "/home/u/proj".into(),
                 worktree: false,
                 branch: None,
+                todo: None,
             })
         );
         assert!(d.busy);

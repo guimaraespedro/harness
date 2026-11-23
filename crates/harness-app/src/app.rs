@@ -8,7 +8,7 @@ use crate::notify::{self, Notifier};
 use harness_client::{client_env, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
-use harness_core::{McpReport, Request, ScreenSnapshot, SessionInfo, TERMINAL_TOOL};
+use harness_core::{McpReport, Request, ScreenSnapshot, SessionInfo, Todo, TodoOp, TERMINAL_TOOL};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -55,6 +55,7 @@ pub struct Shared {
     env_ready: Condvar,
     list: Mutex<ListState>,
     sessions: Mutex<Vec<SessionInfo>>,
+    todos: Mutex<Vec<Todo>>,
     mcp: Mutex<Option<McpReport>>,
     daemon: Mutex<DaemonView>,
     /// The live attach stream of the session in the terminal view.
@@ -79,6 +80,7 @@ impl Shared {
             env_ready: Condvar::new(),
             list: Mutex::new(ListState::new(home)),
             sessions: Mutex::new(Vec::new()),
+            todos: Mutex::new(Vec::new()),
             mcp: Mutex::new(None),
             daemon: Mutex::new(DaemonView::Starting),
             bridge: Mutex::new(None),
@@ -125,8 +127,9 @@ impl Shared {
 
     pub fn model(&self) -> Model {
         let sessions = lock(&self.sessions).clone();
+        let todos = lock(&self.todos).clone();
         let mut list = lock(&self.list);
-        let view = list.view(&sessions, now_secs());
+        let view = list.view_with(&sessions, &todos, now_secs());
         let current = view
             .selected
             .as_ref()
@@ -176,6 +179,9 @@ impl Shared {
     }
 
     fn poll_once(&self, client: &Client, with_mcp: bool) {
+        if let Ok(t) = client.todos() {
+            *lock(&self.todos) = t;
+        }
         match client.sessions() {
             Ok(s) => {
                 *lock(&self.sessions) = s;
@@ -194,7 +200,7 @@ impl Shared {
         }
     }
 
-    /// Follow the daemon: the session list every 300 ms, MCP every 2 s.
+    /// Follow the daemon: the session and to-do lists every 300 ms, MCP every 2 s.
     fn poller(self: Arc<Self>) {
         let mut last_mcp: Option<Instant> = None;
         loop {
@@ -467,6 +473,26 @@ fn set_filter(state: St<'_>, text: String) {
     state.publish();
 }
 
+/// Fold / unfold a project's "To do" section in the sidebar.
+#[tauri::command]
+fn toggle_todos(state: St<'_>, root: String) {
+    lock(&state.list).toggle_todos(Path::new(&root));
+    state.publish();
+}
+
+/// Change the to-do list (add, edit, tick, move, delete, clear done). Returns the to-do
+/// added or changed.
+#[tauri::command]
+async fn todo_op(state: St<'_>, op: TodoOp) -> Result<Option<Todo>, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let res = shared.client()?.todo(op).map_err(err);
+        shared.refresh();
+        res
+    })
+    .await
+}
+
 #[tauri::command]
 fn toggle_project(state: St<'_>, root: String) {
     lock(&state.list).toggle_project(Path::new(&root));
@@ -578,6 +604,9 @@ pub struct CreateSpec {
     pub worktree: bool,
     pub cols: u16,
     pub rows: u16,
+    /// Started from this to-do.
+    #[serde(default)]
+    pub todo: Option<i64>,
 }
 
 /// The `Request::New` for a session started from the app.
@@ -596,6 +625,7 @@ pub fn new_request(spec: CreateSpec, env: BTreeMap<String, String>) -> Request {
         rows: spec.rows.max(1),
         worktree: spec.worktree,
         branch: None,
+        todo: spec.todo,
     }
 }
 
@@ -629,6 +659,7 @@ async fn new_terminal(state: St<'_>, cols: u16, rows: u16) -> Result<String, Str
             worktree: false,
             cols,
             rows,
+            todo: None,
         },
     )
     .await
@@ -847,6 +878,8 @@ pub fn run() {
             nth,
             set_filter,
             toggle_project,
+            toggle_todos,
+            todo_op,
             attach,
             detach,
             input,

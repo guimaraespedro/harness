@@ -113,6 +113,7 @@ mod tests {
             auto_title: false,
             worktree: None,
             kind,
+            finished_turn: false,
         }
     }
 
