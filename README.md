@@ -97,6 +97,9 @@ the terminal dashboard work side by side on the same sessions.
 - **Filter** with `/` (by name, tool or branch), **kill** with `x`, **help** with `?`.
 - **Tidy up in one go.** Select several sessions and kill them with one confirm, or let
   **Clean up** propose everything that has ended or sits idle.
+- **A to-do list per project.** Start an agent on a to-do with one click; the to-do shows
+  whether it's in progress, ready to review, or done. Kept in harness's own database, never
+  in your repository.
 
 ### Safe with your files
 
@@ -147,6 +150,7 @@ just another window onto the same background process: quitting it never stops an
 | right-click → Kill… | Kill, after asking (an ended terminal is just removed) |
 | ⌘-click / Shift-click | Select several; then ⌘A selects the whole project, ⌫ kills them (one confirm), Esc clears |
 | **Clean up** (project header) | Remove ended, closed and idle sessions; untick any to keep |
+| **TO DO** (top of a project) | The project's to-do list: add, edit (double-click), drag to reorder, tick, ⌫ delete, **▶ Start** a session on one |
 | ⌘F | Filter the list (Esc clears it) |
 | ⌘1–⌘9, ⌘↑ / ⌘↓ | Jump to the nth session, previous / next session |
 | ⌘M | MCP servers (click one for its tools or error; Re-check). ⌘0 or Esc goes back |
@@ -168,6 +172,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `harness rename <id\|name> <new name>` | Rename a session |
 | `harness kill <id\|name>…` | Stop sessions and remove them (`--delete-worktree` to also delete their worktrees) |
 | `harness mcp` | List MCP servers and their health (`--tools`, `--refresh`, `--json`) |
+| `harness todo add "<text>"` / `ls` / `done <n>…` | This project's to-do list: add one, list them (`--json` too), tick them off by number |
 | `harness daemon --stop` | Stop the background process **and every session it runs** |
 
 ## Dashboard keys
@@ -187,6 +192,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `x` | Kill (asks first); with marks, kills every marked session |
 | `Space` / `Esc` | Mark / unmark a session; clear the marks |
 | `C` | Clean up: remove ended, closed and idle sessions in this project |
+| `T` | To-do list: `a` add, `e` edit, `K`/`J` move, `x` delete, `space` tick, `Enter` start (or go to its session), `w` start in a worktree, `C` clear done |
 | `/` | Filter |
 | `?` | Help |
 | `q` | Quit the dashboard (agents keep running) |
@@ -230,6 +236,7 @@ See [SPEC.md](SPEC.md) for the full plan.
 
 - [TRY-IT.md](TRY-IT.md): step-by-step checks for each milestone.
 - [DECISIONS.md](DECISIONS.md): choices made along the way.
+- [VALIDATION.md](VALIDATION.md): how changes are tested and checked by hand.
 - [CLAUDE.md](CLAUDE.md): design notes for contributors.
 
 ### For developers
@@ -240,5 +247,6 @@ cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings
 
 Tests never call a real AI CLI or MCP server. The Mac app (`crates/harness-app`, Tauri 2)
 is tested on its Rust side against the real daemon; for checking the built app by hand,
-`--features automation` adds a test-only driver (see `crates/harness-app/src/automation.rs`). They use `crates/fakeagent`, which contains
+`scripts/appcheck.sh` opens it in a sandbox, runs JS in the page and takes screenshots
+(see [VALIDATION.md](VALIDATION.md)). They use `crates/fakeagent`, which contains
 `fakeagent` (a fake agent CLI) and `fakemcp` (a tiny MCP server over stdio, HTTP and SSE).

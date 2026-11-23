@@ -80,21 +80,25 @@ crates/
 
 ## How to verify your work (mandatory)
 
-- `cargo build --workspace && cargo clippy --workspace -- -D warnings && cargo test --workspace`
+Full guide: **[VALIDATION.md](VALIDATION.md)**. In short:
+
+- `cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
   must pass before you say you're done. Run `cargo fmt --all`.
 - **Use the fake agent for tests**, never a real AI CLI (costs money, non-deterministic).
-  `crates/fakeagent` is a tiny binary that behaves like an agent CLI: prints a prompt,
-  echoes input, can be told to "work" for N seconds, emits the same hook calls a real CLI
-  would, and supports a `--resume <id>` flag. Register it as a custom adapter in tests.
-- Integration tests drive the real daemon over the socket: start session → detach → kill
-  client → reattach → assert screen contents survived.
+  `crates/fakeagent` behaves like an agent CLI: prints a prompt, echoes input, "works" for
+  N seconds, emits the same hook calls the real CLIs would, takes a first prompt and
+  `--resume <id>`. `TestEnv::with_fake_tools()` runs it behind the real adapters.
+- Put rules the app and the dashboard share in `harness-core` and unit-test them there.
+- Integration tests drive the real daemon over the socket and the real dashboard in a
+  pseudo-terminal: e.g. start session → detach → kill client → reattach → assert screen
+  contents survived.
 - For TUI screens, render with ratatui's `TestBackend` and snapshot the buffer with
   `insta`.
-- For the Mac app: test the Rust side (session list model, attach bridge, notifications
-  logic) against the real daemon with the fake agent. Then launch the built app yourself
-  and check it with screenshots: the list, typing into a session, scrolling a long output,
-  the MCP page.
-- At the end of each milestone, write a short "How to try it" section in `README.md` with
+- For the Mac app: test the Rust side (list model, attach bridge, notifications) against
+  the real daemon with the fake agent. Then **use the built app yourself**:
+  `scripts/appcheck.sh` opens it in a sandbox, runs JS in the page and takes screenshots;
+  look at them for every acceptance step.
+- At the end of each milestone, write a short "How to try it" section in `TRY-IT.md` with
   the exact commands the owner should run to check the acceptance criteria.
 
 ## Working style
