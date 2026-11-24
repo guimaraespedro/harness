@@ -1,0 +1,25 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+assertion_line: 3751
+expression: "draw(&app, 110, 20)"
+---
+"┌ harness ─ board ─ [All] [hevy] [new-proj] [No project] ────────────────────────────────────────────────────┐"
+"│ TO DO (3)                │ IN PROGRESS (1)          │ TO REVIEW (1)            │ DONE (1)                  │"
+"│ ○ add expired-token test │ ● fix login redirect     │ ◐ bump RN to 0.80        │ ✓ write release notes     │"
+"│   hevy                   │   hevy ▸ fix-login       │   hevy ▸ refactor-api    │   hevy                    │"
+"│ ○ buy a birthday present │                          │                          │                           │"
+"│ ○ set up CI              │                          │                          │                           │"
+"│   new-proj               │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"│                          │                          │                          │                           │"
+"├────────────────────────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ start agent  w worktree  a add  e edit  space done  H/L move  K/J reorder  x delete  p project  esc back │"
+"└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"

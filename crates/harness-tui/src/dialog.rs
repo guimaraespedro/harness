@@ -3,7 +3,7 @@
 //! filter) use.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use harness_core::{TodoOp, TERMINAL_TOOL};
+use harness_core::{Column, TodoOp, TERMINAL_TOOL};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -121,8 +121,21 @@ pub struct NewSessionSpec {
     /// In a fresh git worktree of the repository `cwd` is in.
     pub worktree: bool,
     pub branch: Option<String>,
-    /// Started from this to-do (linked to it).
+    /// Started from this card (linked to it).
     pub todo: Option<i64>,
+}
+
+/// How a line break shows in a one-line field.
+const NEWLINE: char = '↵';
+
+/// Several lines as one, for a one-line field.
+pub fn to_line(s: &str) -> String {
+    s.replace('\n', &NEWLINE.to_string())
+}
+
+/// Back from [`to_line`].
+pub fn from_line(s: &str) -> String {
+    s.replace(NEWLINE, "\n")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,10 +216,11 @@ impl NewDialog {
         }
     }
 
-    /// "Start" on a to-do: its text is the first prompt and the session is named after it.
+    /// "Start" on a card: its title and notes are the first prompt and the session is
+    /// named after it.
     pub fn for_todo(mut self, todo: &harness_core::Todo) -> Self {
         self.todo = Some(todo.id);
-        self.prompt = TextField::new(&todo.text);
+        self.prompt = TextField::new(&to_line(&harness_core::todo::start_prompt(todo)));
         self.name = TextField::new(&harness_core::todo::session_name(&todo.text));
         self
     }
@@ -283,7 +297,7 @@ impl NewDialog {
             tool,
             name: opt(&self.name),
             model: opt(&self.model).filter(|_| agent),
-            prompt: opt(&self.prompt).filter(|_| agent),
+            prompt: opt(&self.prompt).filter(|_| agent).map(|p| from_line(&p)),
             cwd: untilde(self.folder.text.trim(), &self.home),
             worktree: self.worktree,
             branch: if self.worktree {
@@ -372,8 +386,8 @@ impl NewDialog {
 
     fn render(&self, buf: &mut Buffer, screen: Rect) {
         let title = match (self.todo.is_some(), self.worktree) {
-            (true, true) => " Start the to-do in a git worktree ",
-            (true, false) => " Start the to-do ",
+            (true, true) => " Start an agent on the card, in a git worktree ",
+            (true, false) => " Start an agent on the card ",
             (false, true) => " New session in a git worktree ",
             (false, false) => " New session ",
         };
@@ -538,17 +552,193 @@ pub enum Dialog {
         /// Also delete their worktrees (only offered if one has a worktree).
         delete_worktrees: bool,
     },
-    /// Add a to-do (`id: None`) or edit one.
-    TodoText {
-        id: Option<i64>,
-        project: PathBuf,
-        field: TextField,
-    },
+    /// Add a card (`id: None`) or edit one.
+    Card(Box<CardDialog>),
     /// The list of keys.
     Help {
         /// `Enter` attaches full screen (`"enter": "full-screen"` in config.json).
         enter_full_screen: bool,
     },
+}
+
+/// A project a card can be tagged with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagChoice {
+    pub name: String,
+    /// `None`: no project.
+    pub project: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardField {
+    Title,
+    Notes,
+    Project,
+}
+
+/// Add or edit a card: its title, notes and project tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardDialog {
+    /// `None`: a new card.
+    pub id: Option<i64>,
+    /// Where a new card goes.
+    pub column: Column,
+    pub title: TextField,
+    /// Line breaks show as `↵`.
+    pub notes: TextField,
+    /// "No project" first, then the projects.
+    pub tags: Vec<TagChoice>,
+    pub tag: usize,
+    pub focus: CardField,
+    /// The card's tag before editing.
+    was: Option<PathBuf>,
+}
+
+impl CardDialog {
+    /// `projects`: name and root of each project offered; `project`: the card's tag.
+    pub fn new(
+        id: Option<i64>,
+        column: Column,
+        title: &str,
+        notes: &str,
+        project: Option<PathBuf>,
+        projects: Vec<(String, PathBuf)>,
+    ) -> Self {
+        let mut tags = vec![TagChoice {
+            name: "no project".into(),
+            project: None,
+        }];
+        tags.extend(projects.into_iter().map(|(name, root)| TagChoice {
+            name,
+            project: Some(root),
+        }));
+        if let Some(p) = &project {
+            if !tags.iter().any(|t| t.project.as_ref() == Some(p)) {
+                tags.push(TagChoice {
+                    name: harness_core::listing::project_name(p),
+                    project: Some(p.clone()),
+                });
+            }
+        }
+        let tag = tags.iter().position(|t| t.project == project).unwrap_or(0);
+        Self {
+            id,
+            column,
+            title: TextField::new(title),
+            notes: TextField::new(&to_line(notes)),
+            tags,
+            tag,
+            focus: CardField::Title,
+            was: project,
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> DialogResult {
+        const FIELDS: [CardField; 3] = [CardField::Title, CardField::Notes, CardField::Project];
+        let i = FIELDS.iter().position(|f| *f == self.focus).unwrap_or(0);
+        match key.code {
+            KeyCode::Esc => return DialogResult::Close,
+            KeyCode::Tab | KeyCode::Down => self.focus = FIELDS[(i + 1) % FIELDS.len()],
+            KeyCode::BackTab | KeyCode::Up => {
+                self.focus = FIELDS[(i + FIELDS.len() - 1) % FIELDS.len()]
+            }
+            KeyCode::Enter => {
+                let text = self.title.text.trim().to_string();
+                if text.is_empty() {
+                    self.focus = CardField::Title;
+                    return DialogResult::Stay;
+                }
+                let notes = from_line(&self.notes.text);
+                let project = self.tags.get(self.tag).and_then(|t| t.project.clone());
+                return DialogResult::Todo(match self.id {
+                    None => vec![TodoOp::Add {
+                        project,
+                        text,
+                        notes,
+                        column: self.column,
+                    }],
+                    Some(id) => {
+                        let mut ops = vec![TodoOp::Edit { id, text, notes }];
+                        if project != self.was {
+                            ops.push(TodoOp::Tag { id, project });
+                        }
+                        ops
+                    }
+                });
+            }
+            KeyCode::Left | KeyCode::Char('h') if self.focus == CardField::Project => {
+                self.tag = (self.tag + self.tags.len() - 1) % self.tags.len().max(1);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ')
+                if self.focus == CardField::Project =>
+            {
+                self.tag = (self.tag + 1) % self.tags.len().max(1);
+            }
+            _ => match self.focus {
+                CardField::Title => {
+                    self.title.on_key(key);
+                }
+                CardField::Notes => {
+                    self.notes.on_key(key);
+                }
+                CardField::Project => {}
+            },
+        }
+        DialogResult::Stay
+    }
+
+    fn render(&self, buf: &mut Buffer, screen: Rect) {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let dim = Style::new().fg(Color::DarkGray);
+        let title = if self.id.is_some() {
+            " Edit the card "
+        } else {
+            " Add a card "
+        };
+        let area = centered(screen, 70, 7);
+        let inner = frame(buf, area, title);
+        let label_w = 10u16;
+        let rows = [
+            (CardField::Title, "Title"),
+            (CardField::Notes, "Notes"),
+            (CardField::Project, "Project"),
+        ];
+        for (i, (field, label)) in rows.into_iter().enumerate() {
+            let y = inner.y + i as u16;
+            let focused = self.focus == field;
+            Line::from(vec![
+                Span::styled(if focused { "▸" } else { " " }, bold),
+                Span::styled(format!("{label:<w$}", w = label_w as usize - 1), bold),
+            ])
+            .render(Rect::new(inner.x, y, label_w, 1), buf);
+            let value = Rect::new(inner.x + label_w, y, inner.width.saturating_sub(label_w), 1);
+            match field {
+                CardField::Title => self.title.render(buf, value, focused, ""),
+                CardField::Notes => self.notes.render(
+                    buf,
+                    value,
+                    focused,
+                    "optional: more details for you or the agent",
+                ),
+                CardField::Project => {
+                    let mut spans = Vec::new();
+                    for (j, t) in self.tags.iter().enumerate() {
+                        let style = if j == self.tag && focused {
+                            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                        } else if j == self.tag {
+                            bold
+                        } else {
+                            dim
+                        };
+                        spans.push(Span::styled(format!(" {} ", t.name), style));
+                    }
+                    Line::from(spans).render(value, buf);
+                }
+            }
+        }
+        Line::styled("⏎ save  tab next field  ←→ project  esc cancel", dim)
+            .render(Rect::new(inner.x, inner.y + 4, inner.width, 1), buf);
+    }
 }
 
 /// A session in the "kill several" dialog.
@@ -577,7 +767,8 @@ pub enum DialogResult {
         ids: Vec<String>,
         delete_worktrees: bool,
     },
-    Todo(TodoOp),
+    /// Change the board.
+    Todo(Vec<TodoOp>),
 }
 
 impl Dialog {
@@ -648,24 +839,7 @@ impl Dialog {
                 }
                 DialogResult::Stay
             }
-            Dialog::TodoText { id, project, field } => match key.code {
-                KeyCode::Esc => DialogResult::Close,
-                KeyCode::Enter if field.text.trim().is_empty() => DialogResult::Stay,
-                KeyCode::Enter => {
-                    let text = field.text.trim().to_string();
-                    DialogResult::Todo(match id {
-                        Some(id) => TodoOp::Edit { id: *id, text },
-                        None => TodoOp::Add {
-                            project: project.clone(),
-                            text,
-                        },
-                    })
-                }
-                _ => {
-                    field.on_key(key);
-                    DialogResult::Stay
-                }
-            },
+            Dialog::Card(d) => d.on_key(key),
             Dialog::Help { .. } => DialogResult::Close,
         }
     }
@@ -675,18 +849,7 @@ impl Dialog {
         let dim = Style::new().fg(Color::DarkGray);
         match self {
             Dialog::New(d) => d.render(buf, screen),
-            Dialog::TodoText { id, field, .. } => {
-                let title = if id.is_some() {
-                    " Edit to-do "
-                } else {
-                    " Add a to-do "
-                };
-                let area = centered(screen, 70, 5);
-                let inner = frame(buf, area, title);
-                field.render(buf, Rect::new(inner.x, inner.y, inner.width, 1), true, "");
-                Line::styled("⏎ save  esc cancel", dim)
-                    .render(Rect::new(inner.x, inner.y + 2, inner.width, 1), buf);
-            }
+            Dialog::Card(d) => d.render(buf, screen),
             Dialog::Rename { field, .. } => {
                 let area = centered(screen, 50, 5);
                 let inner = frame(buf, area, " Rename session ");
@@ -830,7 +993,7 @@ impl Dialog {
                     ("space", "mark / unmark (x kills every marked one)"),
                     ("C", "clean up: remove ended and idle sessions"),
                     ("/", "filter sessions (esc clears)"),
-                    ("T", "the project's to-do list (⏎ starts a to-do)"),
+                    ("T", "the board: cards to do, in progress, to review, done"),
                     ("m", "MCP servers"),
                     ("q", "quit (agents keep running)"),
                 ];

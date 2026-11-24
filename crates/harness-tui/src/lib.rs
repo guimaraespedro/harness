@@ -2,10 +2,10 @@
 //! screen and the attach passthrough.
 
 pub mod attach;
+pub mod board;
 pub mod dashboard;
 pub mod dialog;
 pub mod keys;
 pub mod mcp;
 pub mod pane;
 pub mod terminal;
-pub mod todo;

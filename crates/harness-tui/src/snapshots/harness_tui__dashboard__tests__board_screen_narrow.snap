@@ -1,0 +1,21 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+assertion_line: 3753
+expression: "draw(&app, 80, 16)"
+---
+"┌ harness ─ board ─ [All] [hevy] [new-proj] [No project] ──────────────────────┐"
+"│ TO DO (3)        │ IN PROGRESS (1)  │ TO REVIEW (1)    │ DONE (1)            │"
+"│ ○ add expired-to…│ ● fix login redi…│ ◐ bump RN to 0.80│ ✓ write release not…│"
+"│   hevy           │   hevy ▸ fix-log…│   hevy ▸ refacto…│   hevy              │"
+"│ ○ buy a birthday…│                  │                  │                     │"
+"│ ○ set up CI      │                  │                  │                     │"
+"│   new-proj       │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"│                  │                  │                  │                     │"
+"├──────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ start agent  w worktree  a add  e edit  space done  H/L move  K/J reorder  │"
+"└──────────────────────────────────────────────────────────────────────────────┘"

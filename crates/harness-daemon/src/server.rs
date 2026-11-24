@@ -9,7 +9,7 @@ use harness_core::config::Settings;
 use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::{encode_line, Event};
 use harness_core::title::title_from_prompt;
-use harness_core::todo::{session_name, TodoOp};
+use harness_core::todo::{auto_move, session_name, TodoOp};
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
     SessionKind, SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
@@ -27,6 +27,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, Notify};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// How often cards started on the board check what their agent is doing.
+const BOARD_INTERVAL: Duration = Duration::from_millis(250);
 /// MCP health checks re-run this often (and on startup, and on request).
 const MCP_RECHECK: Duration = Duration::from_secs(10 * 60);
 
@@ -128,6 +130,18 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         })
     };
 
+    // Cards with an agent move along as it works and finishes.
+    let board = {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(BOARD_INTERVAL);
+            loop {
+                tick.tick().await;
+                d.move_cards();
+            }
+        })
+    };
+
     // MCP health checks: now, then every 10 minutes.
     let mcp_timer = {
         let d = Arc::clone(&daemon);
@@ -162,6 +176,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
 
     tracing::info!("shutting down");
     flusher.abort();
+    board.abort();
     mcp_timer.abort();
     daemon.shutting_down.store(true, Ordering::SeqCst);
     for s in daemon.all_sessions() {
@@ -496,7 +511,7 @@ impl Daemon {
                 branch,
                 todo,
             } => {
-                // Started from a to-do: it must still be there and not done; the session
+                // Started from a card: it must still be there and not done; the session
                 // is named after it unless a name was given.
                 let todo = match todo.map(|id| self.store.todo(id)).transpose() {
                     Ok(t) => t,
@@ -506,9 +521,9 @@ impl Daemon {
                         }
                     }
                 };
-                if todo.as_ref().is_some_and(|t| t.done) {
+                if todo.as_ref().is_some_and(|t| t.done()) {
                     return Response::Error {
-                        message: "that to-do is already done".into(),
+                        message: "that card is already done".into(),
                     };
                 }
                 let name = name
@@ -531,7 +546,7 @@ impl Daemon {
                     Ok(s) => {
                         if let Some(t) = &todo {
                             if let Err(e) = self.store.link_todo(t.id, &s.id) {
-                                tracing::warn!(todo = t.id, "linking the to-do failed: {e:#}");
+                                tracing::warn!(todo = t.id, "linking the card failed: {e:#}");
                             }
                         }
                         Response::Created { session: s.info() }
@@ -602,12 +617,23 @@ impl Daemon {
 
     fn todo_op(&self, op: TodoOp) -> Response {
         let changed = match op {
-            TodoOp::Add { project, text } => self.store.add_todo(&project, &text).map(Some),
-            TodoOp::Edit { id, text } => self.store.edit_todo(id, &text).map(Some),
+            TodoOp::Add {
+                project,
+                text,
+                notes,
+                column,
+            } => self
+                .store
+                .add_todo(project.as_deref(), &text, &notes, column)
+                .map(Some),
+            TodoOp::Edit { id, text, notes } => self.store.edit_todo(id, &text, &notes).map(Some),
+            TodoOp::Tag { id, project } => self.store.tag_todo(id, project.as_deref()).map(Some),
+            TodoOp::Move { id, column, before } => {
+                self.store.move_todo(id, column, before).map(Some)
+            }
             TodoOp::Done { id, done } => self.store.set_todo_done(id, done).map(Some),
-            TodoOp::Move { id, to } => self.store.move_todo(id, to).map(Some),
             TodoOp::Delete { id } => self.store.delete_todo(id).map(|_| None),
-            TodoOp::ClearDone { project } => self.store.clear_done_todos(&project).map(|_| None),
+            TodoOp::ClearDone { ids } => self.store.clear_done_todos(&ids).map(|_| None),
         };
         match changed {
             Ok(Some(todo)) => Response::Todo { todo },
@@ -615,6 +641,28 @@ impl Daemon {
             Err(e) => Response::Error {
                 message: format!("{e:#}"),
             },
+        }
+    }
+
+    /// Move cards whose agent started working again or finished (see `auto_move`).
+    fn move_cards(&self) {
+        let todos = match self.store.todos() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("reading the board failed: {e:#}");
+                return;
+            }
+        };
+        if !todos.iter().any(|t| t.session.is_some() && !t.done()) {
+            return;
+        }
+        let sessions: Vec<_> = self.all_sessions().iter().map(|s| s.info()).collect();
+        for t in &todos {
+            if let Some((column, step)) = auto_move(t, &sessions) {
+                if let Err(e) = self.store.auto_move_todo(t.id, column, step) {
+                    tracing::warn!(todo = t.id, "moving the card failed: {e:#}");
+                }
+            }
         }
     }
 
@@ -974,7 +1022,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&s.id);
         self.store.remove(&s.id)?;
-        // A to-do it was working on is open again (unless it was ticked off).
+        // A card it was working on goes back to "To do" (unless it's done).
         if let Err(e) = self.store.unlink_todos(&s.id) {
             tracing::warn!(session = %s.id, "unlinking to-dos failed: {e:#}");
         }

@@ -3,12 +3,14 @@
 
 use crate::bridge::Bridge;
 use crate::env::{agent_env, fallback_env, login_shell_env, mac_locale, user_shell};
-use crate::model::{mcp_bar, ListState, ListView, McpBar};
+use crate::model::{board_view, mcp_bar, BoardView, ListState, ListView, McpBar};
 use crate::notify::{self, Notifier};
 use harness_client::{client_env, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
-use harness_core::{McpReport, Request, ScreenSnapshot, SessionInfo, Todo, TodoOp, TERMINAL_TOOL};
+use harness_core::{
+    BoardFilter, McpReport, Request, ScreenSnapshot, SessionInfo, Todo, TodoOp, TERMINAL_TOOL,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,7 @@ pub enum DaemonView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Model {
     pub list: ListView,
+    pub board: BoardView,
     pub mcp_bar: Option<McpBar>,
     pub daemon: DaemonView,
     pub filter: String,
@@ -130,6 +133,7 @@ impl Shared {
         let todos = lock(&self.todos).clone();
         let mut list = lock(&self.list);
         let view = list.view_with(&sessions, &todos, now_secs());
+        let board = board_view(&todos, &sessions, &list.board_filter);
         let current = view
             .selected
             .as_ref()
@@ -138,6 +142,7 @@ impl Shared {
         Model {
             mcp_bar: mcp_bar(mcp.as_ref(), current),
             list: view,
+            board,
             daemon: lock(&self.daemon).clone(),
             filter: list.filter.clone(),
         }
@@ -473,14 +478,14 @@ fn set_filter(state: St<'_>, text: String) {
     state.publish();
 }
 
-/// Fold / unfold a project's "To do" section in the sidebar.
+/// Which cards the Board tab shows: all, one project's, or those without a project.
 #[tauri::command]
-fn toggle_todos(state: St<'_>, root: String) {
-    lock(&state.list).toggle_todos(Path::new(&root));
+fn board_filter(state: St<'_>, filter: BoardFilter) {
+    lock(&state.list).board_filter = filter;
     state.publish();
 }
 
-/// Change the to-do list (add, edit, tick, move, delete, clear done). Returns the to-do
+/// Change the board (add, edit, tag, move, done, delete, clear done). Returns the card
 /// added or changed.
 #[tauri::command]
 async fn todo_op(state: St<'_>, op: TodoOp) -> Result<Option<Todo>, String> {
@@ -831,6 +836,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&item("sessions", "Sessions", Some("CmdOrCtrl+0"))?)
+        .item(&item("board", "Board", Some("CmdOrCtrl+B"))?)
         .item(&item("mcp", "MCP Servers", Some("CmdOrCtrl+M"))?)
         .separator()
         .item(&item("prev", "Previous Session", Some("CmdOrCtrl+Up"))?)
@@ -878,7 +884,7 @@ pub fn run() {
             nth,
             set_filter,
             toggle_project,
-            toggle_todos,
+            board_filter,
             todo_op,
             attach,
             detach,

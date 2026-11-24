@@ -97,9 +97,10 @@ the terminal dashboard work side by side on the same sessions.
 - **Filter** with `/` (by name, tool or branch), **kill** with `x`, **help** with `?`.
 - **Tidy up in one go.** Select several sessions and kill them with one confirm, or let
   **Clean up** propose everything that has ended or sits idle.
-- **A to-do list per project.** Start an agent on a to-do with one click; the to-do shows
-  whether it's in progress, ready to review, or done. Kept in harness's own database, never
-  in your repository.
+- **A board, like Trello.** Cards in four columns: to do, in progress, to review, done.
+  Tag a card with a project, or keep it for yourself. Start an agent on a card with one
+  click: the card moves to *in progress*, then to *to review* when the agent finishes. Kept
+  in harness's own database, never in your repository.
 
 ### Safe with your files
 
@@ -150,7 +151,7 @@ just another window onto the same background process: quitting it never stops an
 | right-click → Kill… | Kill, after asking (an ended terminal is just removed) |
 | ⌘-click / Shift-click | Select several; then ⌘A selects the whole project, ⌫ kills them (one confirm), Esc clears |
 | **Clean up** (project header) | Remove ended, closed and idle sessions; untick any to keep |
-| **TO DO** (top of a project) | The project's to-do list: add, edit (double-click), drag to reorder, tick, ⌫ delete, **▶ Start** a session on one |
+| **Board** tab (⌘B) | Cards in columns: **+ Add a card**, click one to edit (title, notes, project), drag between columns, **▶ Start** an agent on one, filter by project. Keys: arrows, Return opens, Space done, ⌫ deletes |
 | ⌘F | Filter the list (Esc clears it) |
 | ⌘1–⌘9, ⌘↑ / ⌘↓ | Jump to the nth session, previous / next session |
 | ⌘M | MCP servers (click one for its tools or error; Re-check). ⌘0 or Esc goes back |
@@ -172,7 +173,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `harness rename <id\|name> <new name>` | Rename a session |
 | `harness kill <id\|name>…` | Stop sessions and remove them (`--delete-worktree` to also delete their worktrees) |
 | `harness mcp` | List MCP servers and their health (`--tools`, `--refresh`, `--json`) |
-| `harness todo add "<text>"` / `ls` / `done <n>…` | This project's to-do list: add one, list them (`--json` too), tick them off by number |
+| `harness todo add "<title>"` / `ls` / `done <n>…` / `move <n> <column>` | The board: add a card tagged with this project (`--personal` for none, `--notes`), list it (`--here`, `--json`), move cards to Done or another column by their number |
 | `harness daemon --stop` | Stop the background process **and every session it runs** |
 
 ## Dashboard keys
@@ -192,7 +193,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `x` | Kill (asks first); with marks, kills every marked session |
 | `Space` / `Esc` | Mark / unmark a session; clear the marks |
 | `C` | Clean up: remove ended, closed and idle sessions in this project |
-| `T` | To-do list: `a` add, `e` edit, `K`/`J` move, `x` delete, `space` tick, `Enter` start (or go to its session), `w` start in a worktree, `C` clear done |
+| `T` | The board: `←→↑↓` select, `a` add, `e` edit (title, notes, project), `H`/`L` move to another column, `K`/`J` reorder, `space` done, `x` delete, `Enter` start an agent (or go to it), `w` start in a worktree, `p` filter by project, `C` clear done |
 | `/` | Filter |
 | `?` | Help |
 | `q` | Quit the dashboard (agents keep running) |

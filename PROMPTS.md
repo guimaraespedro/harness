@@ -124,6 +124,14 @@ steps in the README yourself before moving on. If something's off, describe what
 > tests drive a linked fake-agent session through every state. Screenshots of the app list.
 > Update TRY-IT.md for M9 and commit.
 
+Rework (after trying it): the owner wanted a Trello-like board instead of a list per project.
+
+> Read SPEC.md and CLAUDE.md. Rework M9 into the board SPEC.md now describes: its own tab
+> (app) / `T` (dashboard), cards with notes and an optional project tag, four columns, drag
+> between them, cards with an agent moving by themselves as it works and finishes. Keep
+> existing to-dos (migrate them). Shared rules in harness-core, end-to-end tests with the
+> fake agent, app screenshots, TRY-IT.md, commit.
+
 ## M10
 
 > Read SPEC.md and CLAUDE.md. M0–M9 are done. Build milestone M10: the one-line summary per
@@ -141,7 +149,7 @@ steps in the README yourself before moving on. If something's off, describe what
 > sessions — the Changes view (app tab, dashboard `D`), merge into the base branch (refused
 > cleanly when the main folder is dirty or on conflicts, never left half-merged), open PR via
 > `gh` when available, and discard (session + worktree + branch, with a confirm counting what
-> is lost). Mark a linked to-do done on merge or PR. Tests use throwaway git repos in a temp
+> is lost). Move a linked card (M9) to Done on merge or PR. Tests use throwaway git repos in a temp
 > folder; never touch a real repo or push anywhere. Update TRY-IT.md for M11 and commit.
 
 ## M12

@@ -39,15 +39,15 @@ pub enum Request {
         /// Branch to create for the worktree (default: `harness/<session id>`).
         #[serde(default)]
         branch: Option<String>,
-        /// Started from this to-do ("Start"): the session is linked to it.
+        /// Started from this card ("Start"): the session is linked to it.
         #[serde(default)]
         todo: Option<i64>,
     },
     List,
-    /// Every project's to-dos.
+    /// Every card on the board.
     Todos,
-    /// Change the to-do list. Answers `Response::Todo` (`Add`, `Edit`, `Done`, `Move`) or
-    /// `Response::Ok`.
+    /// Change the board. Answers `Response::Todo` with the card added or changed, or
+    /// `Response::Ok` (`Delete`, `ClearDone`).
     Todo {
         op: TodoOp,
     },

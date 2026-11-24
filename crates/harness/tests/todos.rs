@@ -1,6 +1,6 @@
-//! M9 end-to-end tests: the to-do list through the real binary, daemon and dashboard, with
-//! the fake agent standing in for Claude Code. A started to-do goes open → in progress → to
-//! review → done; killing its session puts it back to open.
+//! M9 end-to-end tests: the board through the real binary, daemon and dashboard, with the
+//! fake agent standing in for Claude Code. A card started on an agent moves to "In progress",
+//! then to "To review" when the agent finishes; killing its agent puts it back in "To do".
 
 mod common;
 
@@ -32,23 +32,27 @@ fn repo(env: &TestEnv, name: &str) -> PathBuf {
 }
 
 /// `harness todo ls --json` in `dir`.
-fn todos(env: &TestEnv, dir: &Path) -> Vec<Value> {
+fn cards(env: &TestEnv, dir: &Path) -> Vec<Value> {
     let out = env.cmd_in(dir, &["todo", "ls", "--json"]);
     assert!(out.status.success(), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn todo_named(env: &TestEnv, dir: &Path, text: &str) -> Value {
-    todos(env, dir)
+fn card_named(env: &TestEnv, dir: &Path, text: &str) -> Value {
+    cards(env, dir)
         .into_iter()
         .find(|t| t["text"] == text)
-        .unwrap_or_else(|| panic!("no to-do {text:?}"))
+        .unwrap_or_else(|| panic!("no card {text:?}"))
 }
 
-fn wait_for_state(env: &TestEnv, dir: &Path, text: &str, state: &str) {
-    wait_until(&format!("{text:?} to be {state}"), || {
-        todo_named(env, dir, text)["state"] == state
+fn wait_for_column(env: &TestEnv, dir: &Path, text: &str, column: &str) {
+    wait_until(&format!("{text:?} to be in {column}"), || {
+        card_named(env, dir, text)["column"] == column
     });
+}
+
+fn stdout(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -57,37 +61,48 @@ fn todo_command_line() {
     let dir = repo(&env, "app");
     let sub = dir.join("src");
     std::fs::create_dir(&sub).unwrap();
-    let out = env.cmd_in(&dir, &["todo", "ls"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("No to-dos in app"));
-    // From any folder of the project: the same list.
+    assert!(stdout(&env.cmd_in(&dir, &["todo", "ls"])).contains("The board is empty"));
+    // From any folder of the project: tagged with it.
     let out = env.cmd_in(&sub, &["todo", "add", "first", "thing"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "1. first thing (in app)\n"
-    );
-    env.cmd_in(&dir, &["todo", "add", "second thing"]);
-    env.cmd_in(&dir, &["todo", "add", "third thing"]);
+    assert_eq!(stdout(&out), "#1 first thing [app] → To do\n");
+    // A card for yourself, and one with notes.
+    let out = env.cmd_in(&dir, &["todo", "add", "--personal", "buy milk"]);
+    assert_eq!(stdout(&out), "#2 buy milk → To do\n");
+    env.cmd_in(&dir, &["todo", "add", "--notes", "only the form", "third"]);
     assert!(!env.cmd_in(&dir, &["todo", "add", "  "]).status.success());
-    // Several at once, by the numbers `ls` shows.
-    let out = env.cmd_in(&dir, &["todo", "done", "3", "1"]);
-    assert!(out.status.success(), "{out:?}");
-    let out = env.cmd_in(&dir, &["todo", "ls"]);
-    let text = String::from_utf8_lossy(&out.stdout);
+    // Move one, and several to "Done" at once (by their number).
+    let out = env.cmd_in(&dir, &["todo", "move", "3", "review"]);
+    assert_eq!(stdout(&out), "#3 third → To review\n");
+    assert!(env
+        .cmd_in(&dir, &["todo", "done", "1", "2"])
+        .status
+        .success());
+    let text = stdout(&env.cmd_in(&dir, &["todo", "ls"]));
     assert!(
-        text.starts_with("app — to do (1)\n  1. ○ second thing\ndone (2)\n"),
+        text.starts_with("TO DO (0)\nIN PROGRESS (0)\nTO REVIEW (1)\n  #3 third        app\nDONE (2)\n  #2 buy milk\n  #1 first thing  app\n"),
         "{text}"
     );
     let out = env.cmd_in(&dir, &["todo", "done", "5"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no to-do number 5"));
-    // Another project has its own list.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no card #5"));
+    assert!(!env
+        .cmd_in(&dir, &["todo", "move", "3", "later"])
+        .status
+        .success());
+    let third = card_named(&env, &dir, "third");
+    assert_eq!(third["notes"], "only the form");
+    assert_eq!(third["column"], "review");
+    assert_eq!(third["project"], dir.display().to_string());
+    // `--here`: only this folder's project.
     let other = repo(&env, "other");
-    assert!(todos(&env, &other).is_empty());
+    let text = stdout(&env.cmd_in(&other, &["todo", "ls", "--here"]));
+    assert!(text.contains("No cards for other"), "{text}");
+    assert_eq!(cards(&env, &other).len(), 3);
 }
 
 #[test]
-fn a_started_todo_goes_through_every_state() {
+fn a_started_card_moves_along_with_its_agent() {
     let env = TestEnv::with_fake_tools();
     let dir = repo(&env, "shop");
     env.cmd_in(&dir, &["todo", "add", "work 3"]);
@@ -97,20 +112,21 @@ fn a_started_todo_goes_through_every_state() {
     assert!(out.status.success(), "{out:?}");
 
     let mut t = env.terminal_sized(&[], 30, 110);
-    t.wait_for("T to do (2)");
+    t.wait_for("T board (2)");
     t.type_text("T");
     t.wait_for("TO DO (2)");
     t.wait_for("○ work 3");
-    // Enter: the new-session dialog, filled in from the to-do; Enter again starts it.
+    // Enter: the new-session dialog, filled in from the card; Enter again starts it.
     t.type_text("\r");
-    t.wait_for("Start the to-do");
+    t.wait_for("Start an agent on the card");
     t.wait_for("Prompt   work 3");
     t.type_text("\r");
     // The fake agent works for 3 seconds: in progress, linked to its session.
-    t.wait_for("in progress");
-    let todo = todo_named(&env, &dir, "work 3");
-    assert_eq!(todo["state"], "in_progress");
-    let sid = todo["session"].as_str().unwrap().to_string();
+    t.wait_for("IN PROGRESS (1)");
+    let card = card_named(&env, &dir, "work 3");
+    assert_eq!(card["column"], "doing");
+    assert_eq!(card["agent"], "working");
+    let sid = card["session"].as_str().unwrap().to_string();
     let session = env
         .sessions()
         .into_iter()
@@ -118,31 +134,34 @@ fn a_started_todo_goes_through_every_state() {
         .unwrap();
     assert_eq!(session["name"], "work 3");
     // It finishes: to review (here and on the command line).
-    t.wait_for("to review");
-    wait_for_state(&env, &dir, "work 3", "to_review");
-    // Enter on it jumps to its session in the list.
+    t.wait_for("TO REVIEW (1)");
+    wait_for_column(&env, &dir, "work 3", "review");
+    // → → to it; Enter jumps to its agent in the list.
+    t.type_text("\x1b[C");
+    t.type_text("\x1b[C");
     t.type_text("\r");
     t.wait_for("PREVIEW: work 3");
-    // Back on the list, Space ticks it off: done.
+    // Back on the board, Space: done.
     t.type_text("T");
-    t.wait_for("TO DO (2)");
+    t.wait_for("TO REVIEW (1)");
     t.type_text(" ");
     t.wait_for("DONE (1)");
-    wait_for_state(&env, &dir, "work 3", "done");
-    // Killing the session of a done to-do leaves it done.
+    wait_for_column(&env, &dir, "work 3", "done");
+    // Killing the agent of a done card leaves it done.
     assert!(env.cmd(&["kill", &sid]).status.success());
-    wait_for_state(&env, &dir, "work 3", "done");
+    wait_for_column(&env, &dir, "work 3", "done");
 
-    // The other one, in a worktree (`w`); killing its session puts it back to open.
-    t.wait_for("○ echo later");
+    // The other one, in a worktree (`w`); killing its agent puts it back in "To do".
+    t.type_text("h");
+    t.type_text("h");
     t.type_text("w");
-    t.wait_for("Start the to-do in a git worktree");
+    t.wait_for("Start an agent on the card, in a git worktree");
     t.type_text("\r");
     wait_until("started", || {
-        todo_named(&env, &dir, "echo later")["session"].is_string()
+        card_named(&env, &dir, "echo later")["session"].is_string()
     });
-    let todo = todo_named(&env, &dir, "echo later");
-    let sid = todo["session"].as_str().unwrap().to_string();
+    let card = card_named(&env, &dir, "echo later");
+    let sid = card["session"].as_str().unwrap().to_string();
     let session = env
         .sessions()
         .into_iter()
@@ -150,15 +169,27 @@ fn a_started_todo_goes_through_every_state() {
         .unwrap();
     assert!(session["worktree"]["branch"].is_string(), "{session}");
     // The fake agent echoes and finishes at once.
-    wait_for_state(&env, &dir, "echo later", "to_review");
+    wait_for_column(&env, &dir, "echo later", "review");
     assert!(env.cmd(&["kill", &sid]).status.success());
-    wait_for_state(&env, &dir, "echo later", "open");
-    assert!(todo_named(&env, &dir, "echo later")["session"].is_null());
-    t.wait_for("○ echo later");
+    wait_for_column(&env, &dir, "echo later", "todo");
+    assert!(card_named(&env, &dir, "echo later")["session"].is_null());
+    t.wait_for("TO DO (1)");
+
+    // Cards without an agent move by hand: L to the next column, H back.
+    t.type_text("L");
+    wait_for_column(&env, &dir, "echo later", "doing");
+    t.type_text("H");
+    wait_for_column(&env, &dir, "echo later", "todo");
 
     // Added from the command line: shows up in the open dashboard.
     env.cmd_in(&dir, &["todo", "add", "from the cli"]);
     t.wait_for("○ from the cli");
+    // a: a card of your own (no project).
+    t.type_text("a");
+    t.wait_for("Add a card");
+    t.type_text("call the bank\r");
+    t.wait_for("○ call the bank");
+    assert!(card_named(&env, &dir, "call the bank")["project"].is_null());
     // q: back to the sessions; q again quits.
     t.type_text("q");
     t.wait_for("SESSIONS");

@@ -20,10 +20,10 @@ owner's `~/.harness` or their tools' config: everything runs under a temporary o
 
 | What | Where | How |
 |---|---|---|
-| Rules both UIs share (ordering, Clean up, to-do states…) | `harness-core` unit tests | Put the rule in `harness-core` (e.g. `listing.rs`, `todo.rs`) so the app and the dashboard can't disagree, and test it there with plain values |
+| Rules both UIs share (ordering, Clean up, how board cards move…) | `harness-core` unit tests | Put the rule in `harness-core` (e.g. `listing.rs`, `todo.rs`) so the app and the dashboard can't disagree, and test it there with plain values |
 | Storage | `harness-daemon/src/store.rs` tests | In-memory SQLite; a migration test opens an old-version database |
 | Dashboard screens | `harness-tui` tests | Render `App` with ratatui's `TestBackend`, snapshot with `insta` (`crates/harness-tui/src/snapshots/`). Key handling: call `App::on_key` and assert the `Action` |
-| Mac app logic | `harness-app/src/model.rs` tests | The page only draws the model; every rule (grouping, selection, to-do rows) is Rust and tested here |
+| Mac app logic | `harness-app/src/model.rs` tests | The page only draws the model; every rule (grouping, selection, the board's columns) is Rust and tested here |
 | Mac app against the daemon | `crates/harness-app/tests/daemon.rs` | Real daemon + fake agent: the list model, the attach bridge, notifications, create/kill… |
 | End to end | `crates/harness/tests/*.rs` | The real `harness` binary and daemon in a temp `HARNESS_HOME`; the dashboard runs in a pseudo-terminal (`TestEnv::terminal_sized`) and the test types keys and waits for text on screen (`wait_for`); git repos are made in temp folders |
 
@@ -64,8 +64,8 @@ saves screenshots of it. The script wraps it all:
 scripts/appcheck.sh start             # build, sandboxed daemon in target/appcheck, open the app
 eval "$(scripts/appcheck.sh env)"     # this shell now runs `harness` in the sandbox
 cd "$(mktemp -d)" && git init -q && harness new claude --detach -p "work 30"
-echo "document.querySelector('.todo-head .tlabel').click();" | scripts/appcheck.sh js
-scripts/appcheck.sh shot todo-page    # → target/appcheck/shots/todo-page.png; open it and look
+echo "document.querySelector('.tab[data-tab=board]').click();" | scripts/appcheck.sh js
+scripts/appcheck.sh shot board        # → target/appcheck/shots/board.png; open it and look
 scripts/appcheck.sh stop
 ```
 
@@ -73,6 +73,8 @@ scripts/appcheck.sh stop
   things up with the command line (`harness new …`, `harness todo add …`), then act in the
   page the way a person would: `.click()` on the real buttons, set an input's value and
   dispatch a `keydown` Enter, `dblclick` events, `DragEvent`s with a `new DataTransfer()`.
+- Right after `start`, wait a second or two before the first script: one sent while the
+  page is still loading is lost.
 - Look at every screenshot (read the PNG). Check what the acceptance criteria say *and*
   that nothing else looks off (alignment, cut-off text, a state that doesn't update).
 - Confirm effects from the outside too: `harness ls`, `harness todo ls` in the sandbox.

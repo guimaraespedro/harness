@@ -86,8 +86,8 @@ enum Cmd {
         #[arg(short, long)]
         tools: bool,
     },
-    /// The current folder's project's to-do list (the same list as in the dashboard's `T`
-    /// and the app).
+    /// The board: cards to do, in progress, to review and done (the same board as the
+    /// dashboard's `T` and the app's Board tab).
     Todo {
         #[command(subcommand)]
         cmd: todo_cmd::TodoCmd,

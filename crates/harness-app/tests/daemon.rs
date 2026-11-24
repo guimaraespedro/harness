@@ -5,12 +5,12 @@
 
 use harness_app::app::{new_request, CreateSpec};
 use harness_app::bridge::Bridge;
-use harness_app::model::ListState;
+use harness_app::model::{board_view, ListState};
 use harness_app::notify;
 use harness_client::Client;
 use harness_core::paths::Paths;
 use harness_core::protocol::Event;
-use harness_core::{SessionInfo, SessionState, Status, TodoOp, TodoState};
+use harness_core::{BoardFilter, Column, SessionInfo, SessionState, Status, TodoOp};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -507,32 +507,51 @@ fn ended_session_reports_the_end_and_can_be_restarted() {
 }
 
 #[test]
-fn a_todo_started_from_the_app_goes_in_progress_then_to_review() {
+fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
     let env = Env::new();
     env.client.connect_or_start().unwrap();
     let project = env.work.path().canonicalize().unwrap();
-    let add = |text: &str| {
+    let add = |text: &str, notes: &str| {
         env.client
             .todo(TodoOp::Add {
-                project: project.clone(),
+                project: Some(project.clone()),
                 text: text.into(),
+                notes: notes.into(),
+                column: Column::Todo,
             })
             .unwrap()
             .unwrap()
     };
-    let todo = add("work 2");
-    let other = add("not started");
-    // ▶ Start: the dialog's spec, with the to-do's text as the first prompt.
+    let card = add("work 2", "then stop");
+    let other = add("not started", "");
+    let board = || {
+        board_view(
+            &env.client.todos().unwrap(),
+            &env.client.sessions().unwrap(),
+            &BoardFilter::All,
+        )
+    };
+    let find = |id: i64| {
+        board()
+            .columns
+            .into_iter()
+            .flat_map(|c| c.cards)
+            .find(|t| t.id == id)
+            .unwrap()
+    };
+    // ▶ Start: the dialog's spec, with the card's title and notes as the first prompt.
+    let c = find(card.id);
+    assert_eq!(c.prompt, "work 2\n\nthen stop");
     let spec = CreateSpec {
         tool: "claude".into(),
-        name: Some("work 2".into()),
+        name: Some(c.title.clone()),
         model: None,
-        prompt: Some(todo.text.clone()),
+        prompt: Some(c.prompt.clone()),
         folder: project.display().to_string(),
         worktree: false,
         cols: 100,
         rows: 30,
-        todo: Some(todo.id),
+        todo: Some(card.id),
     };
     let s = env
         .client
@@ -540,39 +559,25 @@ fn a_todo_started_from_the_app_goes_in_progress_then_to_review() {
         .unwrap();
     // The app shows the new session right away (so it's watching when it finishes).
     let _view = View::open(&env, &s.id, 100, 30);
-    let state = |id: i64| {
-        let mut l = ListState::new("/home/u");
-        let v = l.view_with(
-            &env.client.sessions().unwrap(),
-            &env.client.todos().unwrap(),
-            100,
-        );
-        let p = v
-            .projects
-            .iter()
-            .find(|p| Path::new(&p.root) == project)
-            .unwrap();
-        p.todos
-            .iter()
-            .chain(&p.done)
-            .find(|t| t.id == id)
-            .map(|t| (t.state, t.session_name.clone()))
-            .unwrap()
-    };
-    wait_until("in progress", || state(todo.id).0 == TodoState::InProgress);
-    assert_eq!(state(todo.id).1.as_deref(), Some("work 2"));
-    assert_eq!(state(other.id), (TodoState::Open, None));
-    wait_until("to review", || state(todo.id).0 == TodoState::ToReview);
-    // Watched while it finished: seen, so idle rather than unread, and still to review.
+    let c = find(card.id);
+    assert_eq!(c.column, Column::Doing);
+    assert_eq!(c.session_name.as_deref(), Some("work 2"));
+    assert!(!c.can_start);
+    let o = find(other.id);
+    assert_eq!((o.column, o.session), (Column::Todo, None));
+    // The agent finishes: the daemon moves the card to "To review".
+    wait_until("to review", || find(card.id).column == Column::Review);
+    assert_eq!(find(card.id).agent, Some("finished"));
+    // Watched while it finished: seen, so idle rather than unread.
     assert_eq!(env.session(&s.id).status, Status::Idle);
-    // Ticked: done. A done to-do can't be started again.
+    // Done: it stays done, and can't be started again.
     env.client
         .todo(TodoOp::Done {
-            id: todo.id,
+            id: card.id,
             done: true,
         })
         .unwrap();
-    assert_eq!(state(todo.id).0, TodoState::Done);
+    assert_eq!(find(card.id).column, Column::Done);
     let again = CreateSpec {
         tool: "claude".into(),
         name: None,
@@ -582,7 +587,7 @@ fn a_todo_started_from_the_app_goes_in_progress_then_to_review() {
         worktree: false,
         cols: 100,
         rows: 30,
-        todo: Some(todo.id),
+        todo: Some(card.id),
     };
     let err = env
         .client

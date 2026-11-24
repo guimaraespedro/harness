@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let model = null;
-let page = 'sessions'; // or 'mcp', 'todo'
+let page = 'sessions'; // or 'mcp', 'board'
 let renaming = null; // { id, where: 'list' | 'header' } while a name is being edited
 
 // ---------------------------------------------------------------------------------------
@@ -164,7 +164,8 @@ function render(m) {
   renderMarks();
   renderHeader();
   renderMcpBar();
-  if (page === 'todo') renderTodoPage();
+  renderTabs();
+  if (page === 'board') renderBoard();
   syncView(false, prev);
 }
 
@@ -199,7 +200,6 @@ function renderList() {
       ${p.cleanable ? `<button class="cleanup" data-root="${esc(p.root)}" title="Remove ended and idle sessions">Clean up</button>` : ''}
       ${p.collapsed ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
     if (!p.collapsed) {
-      html += todoSidebarHtml(p);
       for (const r of p.agents) html += rowHtml(r, m.list.selected);
       if (p.terminals.length) {
         html += '<div class="subhead">TERMINALS</div>';
@@ -209,22 +209,6 @@ function renderList() {
     html += '</div>';
   }
   list.innerHTML = html;
-}
-
-// A project's "To do" heading (click: the list on the right; caret: fold) and the to-dos
-// not done yet, each with its state and the session started for it.
-function todoSidebarHtml(p) {
-  const n = p.todos.length;
-  let html = `<div class="todo-head" data-root="${esc(p.root)}" title="Open ${esc(p.name)}'s to-do list">
-    <span class="tcaret">${n ? (p.todos_collapsed ? '▸' : '▾') : ''}</span><span class="tlabel">TO DO</span>
-    <span class="tcount">${n || ''}</span></div>`;
-  if (p.todos_collapsed) return html;
-  for (const t of p.todos) {
-    html += `<div class="todo-row" data-root="${esc(p.root)}" data-id="${t.id}" title="${esc(t.text)} · ${esc(t.label)}">
-      <span class="glyph t-${t.state}">${esc(t.glyph)}</span><span class="ttext">${esc(t.text)}</span>
-      ${t.session ? `<span class="tsess" data-sid="${esc(t.session)}" title="Go to ${esc(t.session_name)}">▸ ${esc(t.session_name)}</span>` : ''}</div>`;
-  }
-  return html;
 }
 
 function renderMarks() {
@@ -302,16 +286,6 @@ function syncView(force, prev) {
 $('list').addEventListener('click', (e) => {
   const clean = e.target.closest('.cleanup');
   if (clean) { askCleanup(clean.dataset.root); return; }
-  const sess = e.target.closest('.tsess');
-  if (sess) { goToSession(sess.dataset.sid); return; }
-  const thead = e.target.closest('.todo-head');
-  if (thead) {
-    if (e.target.closest('.tcaret') && thead.querySelector('.tcaret').textContent) invoke('toggle_todos', { root: thead.dataset.root });
-    else openTodos(thead.dataset.root);
-    return;
-  }
-  const trow = e.target.closest('.todo-row');
-  if (trow) { openTodos(trow.dataset.root, +trow.dataset.id); return; }
   const head = e.target.closest('.project-head');
   if (head) { invoke('toggle_project', { root: head.dataset.root }); return; }
   const row = e.target.closest('.row');
@@ -493,10 +467,10 @@ $('kill-cancel').onclick = () => { $('kill-dialog').close(); term.focus(); };
 // New session
 
 let toolsCache = null;
-let newTodo = null; // the to-do being started ("▶ Start"), if any
+let newTodo = null; // the card being started ("▶ Start"), if any: { id, text, title, root }
 async function openNew(todo) {
   newTodo = todo && todo.id != null ? todo : null;
-  $('new-title').textContent = newTodo ? 'Start the to-do' : 'New session';
+  $('new-title').textContent = newTodo ? 'Start an agent on the card' : 'New session';
   $('new-error').textContent = '';
   $('new-start').disabled = false;
   $('new-start').textContent = 'Start';
@@ -557,8 +531,8 @@ $('new-form').addEventListener('submit', async (e) => {
   try {
     await invoke('create', { spec });
     $('new-dialog').close();
-    // Started from the to-do list: stay there and watch it go.
-    if (spec.todo != null && page === 'todo') { renderTodoPage(); $('todo-list').focus(); return; }
+    // Started from the board: stay there and watch the card go.
+    if (spec.todo != null && page === 'board') { renderBoard(true); $('board-cols').focus(); return; }
     showPage('sessions');
     term.focus();
   } catch (err) {
@@ -590,10 +564,11 @@ let mcpData = null;
 function showPage(p) {
   page = p;
   $('mcp-page').hidden = p !== 'mcp';
-  $('todo-page').hidden = p !== 'todo';
+  $('board-page').hidden = p !== 'board';
+  renderTabs();
   clearTimeout(mcpTimer);
   if (p === 'mcp') loadMcp(false);
-  else if (p === 'todo') renderTodoPage();
+  else if (p === 'board') { renderBoard(true); $('board-cols').focus(); }
   else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming) term.focus(); }, 0); }
 }
 async function loadMcp(refresh) {
@@ -647,216 +622,330 @@ $('mcp-recheck').onclick = () => loadMcp(true);
 $('mcp-close').onclick = () => showPage('sessions');
 
 // ---------------------------------------------------------------------------------------
-// To-do page: one project's list. Add, edit (double-click), reorder (drag), tick, delete
-// (⌫ or ×), start (▶: the new-session dialog with the to-do as its first prompt), and
-// jump to the session started for it.
+// Board: cards in four columns (to do, in progress, to review, done), each optionally
+// tagged with a project. A card can start an agent; the daemon then moves it along as the
+// agent works and finishes. What's shown comes from Rust (`board_view`); this draws it and
+// turns clicks, keys and drags into `todo_op`s.
 
-let todoRoot = null;     // project whose list is shown
-let todoSel = null;      // selected to-do id
-let todoEditing = null;  // id being edited in place
-let todoDrag = null;     // id being dragged
-const doneOpen = new Set(); // projects whose "Done" section is unfolded
+let boardSel = null;    // selected card id
+let boardDrag = null;   // id of the card being dragged
+let composing = null;   // column whose "Add a card" box is open
+let boardChips = [];    // the filter buttons, in order
+let cardEditing = null; // the card in the dialog (null: a new one)
+let newCardColumn = 'todo';
 
-function openTodos(root, id) {
-  todoRoot = root;
-  if (id != null) todoSel = id;
-  showPage('todo');
-  if (id != null) $('todo-list').focus(); else $('todo-add').focus();
+function renderTabs() {
+  const b = model?.board;
+  document.querySelectorAll('.tab-count').forEach((el) => {
+    el.textContent = b && b.open ? String(b.open) : '';
+    el.classList.toggle('review', !!(b && b.review));
+  });
+  document.querySelectorAll('.tab[data-tab="board"]').forEach((el) => {
+    el.title = b && b.review ? `Board (⌘B) · ${b.review} to review` : 'Board (⌘B)';
+  });
+  const on = page === 'board' ? 'board' : 'sessions';
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === on));
 }
-function todoProject() {
-  return model?.list.projects.find((p) => p.root === todoRoot) || null;
+document.querySelectorAll('.tab').forEach((t) => {
+  t.onclick = () => showPage(t.dataset.tab === 'board' ? 'board' : 'sessions');
+});
+
+function boardColumns() { return model ? model.board.columns : []; }
+function cardById(id) {
+  for (const c of boardColumns()) { const t = c.cards.find((x) => x.id === id); if (t) return t; }
+  return null;
 }
-function todoById(id) {
-  const p = todoProject();
-  return p && [...p.todos, ...p.done].find((t) => t.id === id);
+function sameFilter(a, b) { return a.kind === b.kind && (a.project || null) === (b.project || null); }
+function filterProject() { const f = model?.board.filter; return f && f.kind === 'project' ? f.project : null; }
+
+function renderBoard(force) {
+  if (page !== 'board' || !model || boardDrag != null) return;
+  const b = model.board;
+  boardChips = [{ f: { kind: 'all' }, label: 'All', n: b.open }];
+  for (const t of b.tags) boardChips.push({ f: { kind: 'project', project: t.root }, label: t.name, n: t.count, color: t.color, title: t.root });
+  if (b.personal != null) boardChips.push({ f: { kind: 'no_project' }, label: 'No project', n: b.personal, title: 'Cards without a project' });
+  $('board-filters').innerHTML = boardChips.map((c, i) => `<button class="chip${sameFilter(c.f, b.filter) ? ' on' : ''}" data-i="${i}" title="${esc(c.title || '')}">${c.color != null ? `<span class="dot tag-${c.color}"></span>` : ''}${esc(c.label)}${c.n ? ` <span class="n">${c.n}</span>` : ''}</button>`).join('');
+  // Not while a card is being typed in the "Add a card" box (unless asked to).
+  const box = document.querySelector('.bcol-add textarea');
+  const typing = box && document.activeElement === box;
+  if (typing && !force) return;
+  const draft = box ? box.value : '';
+  if (boardSel != null && !cardById(boardSel)) boardSel = null;
+  $('board-cols').innerHTML = b.columns.map(columnHtml).join('');
+  const again = document.querySelector('.bcol-add textarea');
+  if (again) { again.value = draft; if (typing || force) again.focus(); }
+}
+
+const emptyColumn = {
+  todo: 'Nothing to do.',
+  doing: 'Cards whose agent is working show up here.',
+  review: 'Cards whose agent finished show up here.',
+  done: 'Nothing done yet.',
+};
+function columnHtml(c) {
+  const clear = c.key === 'done' && c.cards.length ? '<button class="bclear" title="Delete the done cards shown">Clear</button>' : '';
+  const cards = c.cards.length ? c.cards.map(cardHtml).join('') : `<div class="bcol-empty">${emptyColumn[c.key]}</div>`;
+  const add = c.key === 'done' ? '' : composing === c.key
+    ? '<div class="bcol-add"><textarea rows="2" placeholder="Title for the card…" spellcheck="false"></textarea><div class="hint">Return adds it · Esc closes</div></div>'
+    : '<div class="bcol-add"><button class="badd">+ Add a card</button></div>';
+  return `<div class="bcol" data-col="${c.key}"><div class="bcol-head"><span>${esc(c.label)}</span><span class="n">${c.cards.length}</span><span class="spacer"></span>${clear}</div>
+    <div class="bcol-cards">${cards}</div>${add}</div>`;
+}
+function cardHtml(t) {
+  const cls = ['card'];
+  if (t.id === boardSel) cls.push('selected');
+  if (t.done) cls.push('is-done');
+  const notes = t.notes ? `<div class="cnotes">${esc(t.notes)}</div>` : '';
+  const tag = t.tag ? `<span class="ctag tag-${t.color}" title="${esc(t.project)}">${esc(t.tag)}</span>` : '';
+  const agent = t.session ? `<span class="cagent" data-sid="${esc(t.session)}" title="Go to the agent"><span class="glyph ${t.class}">${esc(t.glyph)}</span>${esc(t.session_name)} <span class="what">· ${esc(t.agent)}</span></span>` : '';
+  const start = t.can_start ? '<button class="cstart" title="Start an agent on this card">▶ Start</button>' : '';
+  return `<div class="${cls.join(' ')}" data-id="${t.id}" draggable="true">${start}<div class="ctitle">${esc(t.text)}</div>${notes}<div class="cmeta">${tag}${agent}</div></div>`;
+}
+
+async function todoOp(op) {
+  try { return await invoke('todo_op', { op }); } catch (e) { setBanner(`Board: ${e}`, [], true); return null; }
+}
+// The model right now (after a change), so the board shows it at once.
+async function refreshModel() {
+  try { render(await invoke('model')); } catch (e) { /* the next model event will do */ }
 }
 function goToSession(id) {
   invoke('select', { id });
   showPage('sessions');
 }
-
-function todoItemHtml(t, draggable) {
-  const cls = ['todo-item', `t-row-${t.state}`];
-  if (t.id === todoSel) cls.push('selected');
-  if (t.done) cls.push('is-done');
-  const state = t.state === 'open' || t.state === 'done' ? '' : t.label;
-  return `<div class="${cls.join(' ')}" data-id="${t.id}" ${draggable ? 'draggable="true"' : ''}>
-    <input type="checkbox" class="tick" ${t.done ? 'checked' : ''} title="${t.done ? 'Not done' : 'Done'}">
-    <span class="glyph t-${t.state}" title="${esc(t.label)}">${esc(t.glyph)}</span>
-    <span class="ttext" title="${esc(t.text)}">${esc(t.text)}</span>
-    ${t.session ? `<span class="tsess" data-sid="${esc(t.session)}" title="Go to the session">▸ ${esc(t.session_name)}</span>` : ''}
-    <span class="tstate t-${t.state}">${esc(state)}</span>
-    ${t.can_start ? '<button class="tstart" title="Start a session on it">▶ Start</button>' : ''}
-    <button class="tdel" title="Delete (⌫)">×</button>
-  </div>`;
+function startCard(t) {
+  boardSel = t.id;
+  openNew({ id: t.id, text: t.prompt, title: t.title, root: t.project || model?.list.folder || '' });
 }
-
-function renderTodoPage() {
-  if (page !== 'todo' || todoEditing != null || todoDrag != null) return;
-  const p = todoProject();
-  const name = p ? p.name : (model?.list.all_projects.find((x) => x.root === todoRoot)?.name || '');
-  $('todo-title').textContent = `${name} — To do`;
-  if (!p) { $('todo-summary').textContent = ''; $('todo-list').innerHTML = '<div class="todo-empty">No to-dos match the filter.</div>'; return; }
-  const count = (s) => p.todos.filter((t) => t.state === s).length;
-  $('todo-summary').textContent = `${p.todos.length} to do · ${count('in_progress')} in progress · ${count('to_review')} to review · ${p.done.length} done`;
-  const filtering = !!model.filter.trim();
-  let html = p.todos.length ? p.todos.map((t) => todoItemHtml(t, !filtering)).join('')
-    : `<div class="todo-empty">${p.done.length ? 'All done.' : 'Nothing to do yet.'} Type one above and press Return.</div>`;
-  if (p.done.length) {
-    const open = doneOpen.has(p.root);
-    html += `<div class="todo-section foldable" id="done-head"><span class="caret">${open ? '▾' : '▸'}</span>DONE (${p.done.length})
-      <span class="spacer"></span><button id="todo-clear" title="Delete the done to-dos">Clear</button></div>`;
-    if (open) html += p.done.map((t) => todoItemHtml(t, false)).join('');
+// The card at `id` goes away from where it is: select its neighbour in the column.
+function selectNeighbour(id) {
+  for (const c of boardColumns()) {
+    const i = c.cards.findIndex((x) => x.id === id);
+    if (i >= 0) { boardSel = (c.cards[i + 1] || c.cards[i - 1] || {}).id ?? null; return; }
   }
-  $('todo-list').innerHTML = html;
 }
 
-async function todoOp(op) {
-  try { return await invoke('todo_op', { op }); } catch (e) { setBanner(`To-do: ${e}`, [], true); return null; }
-}
-function startTodo(t) {
-  openNew({ id: t.id, text: t.text, title: t.title, root: todoRoot });
-}
-function deleteTodo(id) {
-  const p = todoProject();
-  const all = p ? [...p.todos, ...(doneOpen.has(p.root) ? p.done : [])] : [];
-  const i = all.findIndex((t) => t.id === id);
-  todoSel = (all[i + 1] || all[i - 1] || {}).id ?? null;
-  todoOp({ op: 'delete', id });
-}
+$('board-filters').addEventListener('click', (e) => {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  invoke('board_filter', { filter: boardChips[+chip.dataset.i].f });
+  $('board-cols').focus();
+});
 
-$('todo-add').addEventListener('keydown', async (e) => {
-  if (e.key === 'Enter') {
+$('board-cols').addEventListener('click', (e) => {
+  if (e.target.closest('textarea')) return;
+  if (e.target.closest('.bclear')) {
+    const done = boardColumns().find((c) => c.key === 'done');
+    todoOp({ op: 'clear_done', ids: done ? done.cards.map((t) => t.id) : [] }).then(refreshModel);
+    return;
+  }
+  const add = e.target.closest('.badd');
+  if (add) { composing = add.closest('.bcol').dataset.col; renderBoard(true); return; }
+  const agent = e.target.closest('.cagent');
+  if (agent) { goToSession(agent.dataset.sid); return; }
+  const el = e.target.closest('.card');
+  if (!el) return;
+  const t = cardById(+el.dataset.id);
+  if (!t) return;
+  boardSel = t.id;
+  renderBoard(true);
+  if (e.target.closest('.cstart')) { startCard(t); return; }
+  openCard(t);
+});
+
+// "Add a card": Return adds it (tagged with the project being shown) and keeps the box
+// open for the next one; Esc (or leaving it empty) closes it.
+$('board-cols').addEventListener('keydown', async (e) => {
+  const box = e.target.closest('.bcol-add textarea');
+  if (!box) return;
+  e.stopPropagation();
+  if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    const text = $('todo-add').value.trim();
-    if (!text || !todoRoot) return;
-    $('todo-add').value = '';
-    const t = await todoOp({ op: 'add', project: todoRoot, text });
-    if (t) { todoSel = t.id; renderTodoPage(); }
+    const text = box.value.trim();
+    if (!text) { composing = null; renderBoard(true); $('board-cols').focus(); return; }
+    box.value = '';
+    const t = await todoOp({ op: 'add', project: filterProject(), text, column: box.closest('.bcol').dataset.col });
+    if (t) boardSel = t.id;
+    await refreshModel();
+    renderBoard(true);
   } else if (e.key === 'Escape') {
     e.preventDefault();
-    if ($('todo-add').value) $('todo-add').value = ''; else showPage('sessions');
-  } else if (e.key === 'ArrowDown') {
-    e.preventDefault();
-    $('todo-list').focus();
+    composing = null;
+    renderBoard(true);
+    $('board-cols').focus();
   }
 });
-$('todo-close').onclick = () => showPage('sessions');
+$('board-cols').addEventListener('focusout', (e) => {
+  const box = e.target.closest?.('.bcol-add textarea');
+  if (box && !box.value.trim()) setTimeout(() => {
+    if (document.activeElement !== document.querySelector('.bcol-add textarea')) { composing = null; renderBoard(); }
+  }, 150);
+});
 
-$('todo-list').addEventListener('click', (e) => {
-  if (e.target.closest('#todo-clear')) { todoOp({ op: 'clear_done', project: todoRoot }); return; }
-  if (e.target.closest('#done-head')) {
-    if (doneOpen.has(todoRoot)) doneOpen.delete(todoRoot); else doneOpen.add(todoRoot);
-    renderTodoPage();
-    return;
-  }
-  const item = e.target.closest('.todo-item');
-  if (!item || e.target.closest('input.edit')) return;
-  const id = +item.dataset.id;
-  const t = todoById(id);
-  if (!t) return;
-  if (e.target.closest('.tick')) { todoOp({ op: 'done', id, done: !t.done }); return; }
-  if (e.target.closest('.tsess')) { goToSession(t.session); return; }
-  if (e.target.closest('.tstart')) { todoSel = id; startTodo(t); return; }
-  if (e.target.closest('.tdel')) { deleteTodo(id); return; }
-  todoSel = id;
-  renderTodoPage();
-  $('todo-list').focus();
-});
-$('todo-list').addEventListener('dblclick', (e) => {
-  const item = e.target.closest('.todo-item');
-  if (item && e.target.closest('.ttext')) editTodo(+item.dataset.id);
-});
-$('todo-list').addEventListener('keydown', (e) => {
-  if (e.target !== $('todo-list')) return; // not while editing
-  const p = todoProject();
-  if (!p) return;
-  const all = [...p.todos, ...(doneOpen.has(p.root) ? p.done : [])];
-  const i = all.findIndex((t) => t.id === todoSel);
-  const t = all[i];
+// Keys on the board: arrows select, Return opens, Space done / not done, ⌫ deletes.
+$('board-cols').addEventListener('keydown', (e) => {
+  if (e.target !== $('board-cols') || document.querySelector('dialog[open]')) return;
+  const cols = boardColumns();
+  let ci = cols.findIndex((c) => c.cards.some((t) => t.id === boardSel));
+  let i = ci >= 0 ? cols[ci].cards.findIndex((t) => t.id === boardSel) : -1;
+  const t = ci >= 0 ? cols[ci].cards[i] : null;
+  const select = (c, j) => {
+    const col = cols[c];
+    if (!col || !col.cards.length) return false;
+    boardSel = col.cards[Math.max(0, Math.min(col.cards.length - 1, j))].id;
+    renderBoard(true);
+    return true;
+  };
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
-    const next = all[Math.max(0, Math.min(all.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
-    if (next) { todoSel = next.id; renderTodoPage(); }
+    if (!t) { select(cols.findIndex((c) => c.cards.length), 0); return; }
+    select(ci, i + (e.key === 'ArrowDown' ? 1 : -1));
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    const d = e.key === 'ArrowRight' ? 1 : -1;
+    for (let c = (ci < 0 ? 0 : ci + d); c >= 0 && c < cols.length; c += d) if (select(c, Math.max(i, 0))) return;
   } else if (!t) {
     return;
-  } else if (e.key === 'Backspace' || e.key === 'Delete') {
-    e.preventDefault();
-    deleteTodo(t.id);
-  } else if (e.key === ' ') {
-    e.preventDefault();
-    todoOp({ op: 'done', id: t.id, done: !t.done });
   } else if (e.key === 'Enter') {
     e.preventDefault();
-    if (t.can_start) startTodo(t); else if (t.session) goToSession(t.session); else editTodo(t.id);
+    openCard(t);
+  } else if (e.key === ' ') {
+    e.preventDefault();
+    selectNeighbour(t.id);
+    todoOp({ op: 'done', id: t.id, done: !t.done }).then(refreshModel);
+  } else if (e.key === 'Backspace' || e.key === 'Delete') {
+    e.preventDefault();
+    selectNeighbour(t.id);
+    todoOp({ op: 'delete', id: t.id }).then(refreshModel);
   }
 });
 
-// Edit a to-do's text in place.
-function editTodo(id) {
-  const el = document.querySelector(`.todo-item[data-id="${id}"] .ttext`);
-  const t = todoById(id);
-  if (!el || !t || todoEditing != null) return;
-  todoEditing = id;
-  const input = document.createElement('input');
-  input.className = 'edit';
-  input.value = t.text;
-  input.spellcheck = false;
-  el.replaceWith(input);
-  input.focus();
-  input.select();
-  const finish = async (save) => {
-    if (todoEditing !== id) return;
-    todoEditing = null;
-    const text = input.value.trim();
-    if (save && text && text !== t.text) await todoOp({ op: 'edit', id, text });
-    renderTodoPage();
-    $('todo-list').focus();
-  };
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
-    if (e.key === 'Escape') { e.preventDefault(); finish(false); }
-    e.stopPropagation();
-  });
-  input.addEventListener('blur', () => finish(true));
-}
-
-// Drag to reorder (to-dos not done yet).
+// Drag a card to another place or column.
 function clearDropMarks() {
-  document.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  document.querySelectorAll('.drop-before, .drop-end').forEach((el) => el.classList.remove('drop-before', 'drop-end'));
 }
-$('todo-list').addEventListener('dragstart', (e) => {
-  const item = e.target.closest('.todo-item[draggable="true"]');
-  if (!item) return;
-  todoDrag = +item.dataset.id;
-  item.classList.add('dragging');
+$('board-cols').addEventListener('dragstart', (e) => {
+  const el = e.target.closest?.('.card');
+  if (!el) return;
+  boardDrag = +el.dataset.id;
+  el.classList.add('dragging');
   e.dataTransfer.effectAllowed = 'move';
-  e.dataTransfer.setData('text/plain', String(todoDrag));
+  e.dataTransfer.setData('text/plain', String(boardDrag));
 });
-$('todo-list').addEventListener('dragover', (e) => {
-  const item = e.target.closest('.todo-item[draggable="true"]');
-  if (todoDrag == null || !item) return;
+$('board-cols').addEventListener('dragover', (e) => {
+  const col = e.target.closest?.('.bcol');
+  if (boardDrag == null || !col) return;
   e.preventDefault();
   clearDropMarks();
-  const r = item.getBoundingClientRect();
-  item.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after');
+  const cards = [...col.querySelectorAll('.card')].filter((c) => +c.dataset.id !== boardDrag);
+  const before = cards.find((c) => { const r = c.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; });
+  if (before) before.classList.add('drop-before'); else col.classList.add('drop-end');
 });
-$('todo-list').addEventListener('drop', (e) => {
+$('board-cols').addEventListener('drop', (e) => {
   e.preventDefault();
-  const target = document.querySelector('.drop-before, .drop-after');
-  const id = todoDrag;
-  if (target && id != null) {
-    const ids = [...document.querySelectorAll('.todo-item[draggable="true"]')].map((el) => +el.dataset.id);
-    let to = ids.indexOf(+target.dataset.id) + (target.classList.contains('drop-after') ? 1 : 0);
-    if (ids.indexOf(id) < to) to -= 1;
-    if (to !== ids.indexOf(id)) todoOp({ op: 'move', id, to });
+  const id = boardDrag;
+  const before = document.querySelector('.card.drop-before');
+  const col = (before || document.querySelector('.bcol.drop-end'))?.closest('.bcol');
+  clearDropMarks();
+  if (id == null || !col) return;
+  const column = col.dataset.col;
+  const beforeId = before ? +before.dataset.id : null;
+  // Dropped where it already is: nothing to do.
+  const ids = [...col.querySelectorAll('.card')].map((c) => +c.dataset.id);
+  const at = ids.indexOf(id);
+  if (at >= 0 && (beforeId === null ? at === ids.length - 1 : ids[at + 1] === beforeId)) return;
+  boardSel = id;
+  todoOp({ op: 'move', id, column, before: beforeId }).then(refreshModel);
+});
+$('board-cols').addEventListener('dragend', () => {
+  boardDrag = null;
+  clearDropMarks();
+  renderBoard(true);
+});
+
+// The card dialog: title, notes, project; Delete; Start agent.
+let cardProject = '';
+function openCard(t, column) {
+  cardEditing = t || null;
+  newCardColumn = column || 'todo';
+  $('card-heading').textContent = t ? 'Card' : 'New card';
+  $('card-title').value = t ? t.text : '';
+  $('card-notes').value = t ? t.notes : '';
+  const projects = model?.list.all_projects || [];
+  cardProject = t ? (t.project || '') : (filterProject() || '');
+  let opts = '<option value="">No project</option>' + projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name)}</option>`).join('');
+  if (cardProject && !projects.some((p) => p.root === cardProject)) opts += `<option value="${esc(cardProject)}">${esc(cardProject.split('/').pop())}</option>`;
+  opts += '<option value="__pick">Choose a folder…</option>';
+  $('card-project').innerHTML = opts;
+  $('card-project').value = cardProject;
+  $('card-agent').textContent = t && t.session ? `Agent: ${t.session_name} · ${t.agent}` : '';
+  $('card-agent').hidden = !(t && t.session);
+  $('card-delete').hidden = !t;
+  $('card-start').hidden = t ? !t.can_start : false;
+  $('card-error').textContent = '';
+  $('card-dialog').showModal();
+  $('card-title').focus();
+}
+$('card-project').onchange = async () => {
+  const sel = $('card-project');
+  if (sel.value !== '__pick') { cardProject = sel.value; return; }
+  const picked = await invoke('pick_folder', { start: cardProject || model?.list.folder || '' }).catch(() => null);
+  if (picked) {
+    if (![...sel.options].some((o) => o.value === picked)) {
+      const o = document.createElement('option');
+      o.value = picked;
+      o.textContent = picked.split('/').pop();
+      sel.insertBefore(o, sel.lastElementChild);
+    }
+    cardProject = picked;
   }
-  clearDropMarks();
+  sel.value = cardProject;
+};
+// Save the dialog's card; returns its id (null if it couldn't).
+async function saveCard() {
+  const text = $('card-title').value.trim();
+  if (!text) { $('card-error').textContent = 'A card needs a title.'; $('card-title').focus(); return null; }
+  const notes = $('card-notes').value;
+  const project = cardProject || null;
+  const t = cardEditing;
+  if (!t) {
+    const added = await todoOp({ op: 'add', project, text, notes, column: newCardColumn });
+    return added ? added.id : null;
+  }
+  if (text !== t.text || notes !== t.notes) if (!await todoOp({ op: 'edit', id: t.id, text, notes })) return null;
+  if (project !== (t.project || null)) if (!await todoOp({ op: 'tag', id: t.id, project })) return null;
+  return t.id;
+}
+$('card-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = await saveCard();
+  if (id == null) return;
+  boardSel = id;
+  $('card-dialog').close();
+  await refreshModel();
+  $('board-cols').focus();
 });
-$('todo-list').addEventListener('dragend', () => {
-  todoDrag = null;
-  clearDropMarks();
-  renderTodoPage();
+$('card-start').onclick = async () => {
+  const id = await saveCard();
+  if (id == null) return;
+  $('card-dialog').close();
+  await refreshModel();
+  const t = cardById(id);
+  if (t && t.can_start) startCard(t);
+};
+$('card-delete').onclick = async () => {
+  const t = cardEditing;
+  $('card-dialog').close();
+  if (!t) return;
+  selectNeighbour(t.id);
+  await todoOp({ op: 'delete', id: t.id });
+  await refreshModel();
+  $('board-cols').focus();
+};
+$('card-cancel').onclick = () => { $('card-dialog').close(); $('board-cols').focus(); };
+// ⌘Return saves from anywhere in the dialog (Return in the notes is a new line).
+$('card-dialog').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.metaKey) { e.preventDefault(); $('card-form').requestSubmit(); }
 });
 
 // ---------------------------------------------------------------------------------------
@@ -889,6 +978,7 @@ const actions = {
   new_terminal: newTerminal,
   filter: () => { $('filter').focus(); $('filter').select(); },
   mcp: () => showPage('mcp'),
+  board: () => showPage(page === 'board' ? 'sessions' : 'board'),
   sessions: () => showPage('sessions'),
   prev: () => invoke('step', { delta: -1 }),
   next: () => invoke('step', { delta: 1 }),
@@ -914,7 +1004,8 @@ document.addEventListener('keydown', (e) => {
     invoke('nth', { n: +e.key });
     if (page !== 'sessions') showPage('sessions');
     term.focus();
-  } else if (e.key === 'Escape' && (page === 'mcp' || page === 'todo') && !document.querySelector('dialog[open]') && !todoEditing) {
+  } else if (e.key === 'Escape' && (page === 'mcp' || page === 'board') && !document.querySelector('dialog[open]')
+             && !e.target.closest?.('.bcol-add')) {
     showPage('sessions');
   }
 }, true);

@@ -3,10 +3,11 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
-## How to try it — M9: to-do list
+## How to try it — M9: the board
 
 **Before you start (once):** update the command line and the app (this stops the
-background process; running sessions stay listed and can be resumed).
+background process; running sessions stay listed and can be resumed). To-dos you already
+added are kept: they become cards.
 
 ```sh
 harness daemon --stop
@@ -16,46 +17,55 @@ scripts/build-app.sh --install
 
 **In the app** (`harness app`):
 
-1. **The list.** Each project in the sidebar has a **TO DO** heading at the top, with the
-   to-dos that aren't done under it (the arrow folds them). Click **TO DO** and the
-   project's list opens on the right.
+1. **The tab.** At the top of the sidebar: **Sessions | Board**. Click **Board** (or ⌘B).
+   Four columns: **To do**, **In progress**, **To review**, **Done**. The number on the tab
+   is how many cards aren't done; it turns yellow when one is waiting for review.
 
-2. **Add, edit, reorder, delete.** Type in the box at the top and press Return (it stays
-   ready for the next one). Double-click a to-do's text to edit it. Drag one up or down to
-   reorder. Click one and press ⌫ (or click its **×**) to delete it; no confirm.
+2. **Add cards.** **+ Add a card** at the bottom of a column, type, Return. The box stays
+   open for the next one; Esc closes it. Click a card to edit it: title, **notes** (several
+   lines) and **project** (pick one, choose any folder, or "No project" for your own
+   stuff). Delete is in there too.
 
-3. **Start one.** **▶ Start** opens the usual new-session window, already filled in: the
-   to-do's text is the first prompt and the session is named after it. Tick **In a new git
-   worktree** if you like, then **Start**. You stay on the list: the to-do goes **● in
-   progress** (green) with **▸ its session's name** next to it, then **◐ to review**
-   (yellow) when the agent finishes. Click the session's name to jump to it.
+3. **Filter.** The buttons at the top: **All**, one per project (with its colour), **No
+   project**. A card added while a project is selected gets that project.
 
-4. **Tick it.** The checkbox ticks it off: it moves to **DONE** (click the heading to
-   unfold it). **Clear** deletes the done ones. Untick to bring one back.
+4. **Move cards.** Drag a card up or down, or into another column. Keys: arrows select,
+   Return opens, Space marks done (or not done), ⌫ deletes.
 
-5. **Kill its session before ticking** (right-click the session → Kill): the to-do goes
-   back to **○ open** and can be started again. A ticked to-do stays done.
+5. **Start an agent.** Hover a card and click **▶ Start** (or **▶ Start agent** in its
+   window). The usual new-session window opens, filled in: the title and notes are the
+   first prompt, the session is named after the card, the folder is the card's project.
+   Tick **In a new git worktree** if you like, then **Start**. You stay on the board: the
+   card moves to **In progress** with the agent's name under it (● green = working), then
+   to **To review** by itself when the agent finishes. Click the agent's name to jump to
+   it. Drag the card to **Done** when you're happy.
+
+6. **Kill its agent before it's done** (Sessions tab, right-click → Kill): the card goes
+   back to **To do** and can be started again. A card in Done stays there.
 
 **In the dashboard** (`harness` in iTerm2):
 
-6. The session list's header says **T to do (3)** when the project has open to-dos.
-   **T** opens the list: **a** add, **e** edit, **K**/**J** move up/down, **x** delete,
-   **space** tick/untick, **Enter** start (the new-session window, filled in), **w** start
-   in a worktree, **C** clear the done ones, **←/→** other projects, **Esc** back. On a
-   started to-do, **Enter** jumps to its session.
+7. The session list's header says **T board (5)**. **T** opens the board, full screen.
+   `←→↑↓` select, `a` add, `e` edit (title, notes, project: Tab between them, ←→ picks
+   the project), `H`/`L` move to the column on the left/right, `K`/`J` up/down, `space`
+   done, `x` delete, `Enter` start an agent (on a started card: go to it), `w` start in a
+   worktree, `p` show one project's cards (again for the next), `C` clear done, `Esc` back.
 
-**From the command line** (in any folder of the project):
+**From the command line** (in any folder of a project):
 
 ```sh
-harness todo add "update the changelog"
-harness todo ls          # numbered, with each one's state and session
-harness todo done 2      # tick off number 2 (several numbers work too)
+harness todo add "update the changelog"           # tagged with this project
+harness todo add --personal "call the accountant" # no project
+harness todo ls                                   # the board, with each card's number
+harness todo done 12                              # card #12 to Done
+harness todo move 12 review                       # or: todo, doing, review, done
 ```
 
-7. **Acceptance:** add three to-dos in the app, start one in a worktree, and watch it go
-   *in progress* → *to review* when the agent finishes; tick it off. Run
-   `harness todo add "…"` in the project's folder: it appears in the app and the dashboard
-   within a second. Kill a started to-do's session: the to-do is back to *open*.
+8. **Acceptance:** add a few cards in the app, some with a project and some without. Start
+   one in a worktree and watch it go to *In progress*, then *To review* when the agent
+   finishes; drag it to *Done*. Run `harness todo add "…"` in a project folder: it appears
+   in the app and the dashboard within a second. Kill a started card's agent: the card is
+   back in *To do*.
 
 ## How to try it — M8: tidy up
 

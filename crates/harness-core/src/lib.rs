@@ -23,7 +23,7 @@ pub use protocol::{Request, Response};
 pub use session::{
     format_age, ScreenSnapshot, SessionInfo, SessionKind, SessionState, Status, WorktreeInfo,
 };
-pub use todo::{Todo, TodoOp, TodoState};
+pub use todo::{BoardFilter, Column, Todo, TodoOp};
 
 /// Environment variables harness sets for every agent process.
 pub const SESSION_ID_ENV: &str = "HARNESS_SESSION_ID";

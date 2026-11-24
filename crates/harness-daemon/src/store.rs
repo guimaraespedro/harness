@@ -1,14 +1,14 @@
 //! SQLite storage (`~/.harness/harness.db`): sessions, so they survive a daemon restart,
 //! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up, and
-//! each project's to-do list.
+//! the board's cards.
 
-use harness_core::todo::{clean_text, reorder};
+use harness_core::todo::{clean_notes, clean_text, reorder, AgentStep, Column};
 use harness_core::{SessionInfo, SessionKind, SessionState, Status, Todo, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -69,7 +69,8 @@ impl Store {
                 cwd  TEXT NOT NULL,
                 PRIMARY KEY (tool, cwd)
             );
-            -- M9: to-do lists, per project (its root folder).
+            -- M9: to-do lists, per project (its root folder). Version 5 makes it the
+            -- board (see below).
             CREATE TABLE IF NOT EXISTS todos (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 project    TEXT NOT NULL,
@@ -96,6 +97,35 @@ impl Store {
             // M6: agent or plain terminal. Older sessions are all agents.
             conn.execute_batch(
                 "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent';",
+            )?;
+        }
+        if version < 5 {
+            // The to-do list became a board: cards in columns, optionally tagged with a
+            // project, with notes. Done to-dos go to "Done", started ones to "In progress".
+            conn.execute_batch(
+                "CREATE TABLE todos_v5 (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project    TEXT,
+                    text       TEXT NOT NULL,
+                    notes      TEXT NOT NULL DEFAULT '',
+                    col        TEXT NOT NULL DEFAULT 'todo',
+                    position   INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    done_at    INTEGER,
+                    session    TEXT,
+                    agent      TEXT
+                 );
+                 INSERT INTO todos_v5 (id, project, text, col, position, created_at, done_at,
+                                       session, agent)
+                    SELECT id, project, text,
+                           CASE WHEN done = 1 THEN 'done'
+                                WHEN session IS NOT NULL THEN 'doing'
+                                ELSE 'todo' END,
+                           position, created_at, done_at, session,
+                           CASE WHEN done = 0 AND session IS NOT NULL THEN 'working' END
+                    FROM todos;
+                 DROP TABLE todos;
+                 ALTER TABLE todos_v5 RENAME TO todos;",
             )?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -248,19 +278,24 @@ impl Store {
     }
 }
 
-/// The columns of a to-do, in `todo_row`'s order.
-const TODO_COLS: &str = "id, project, text, position, done, created_at, done_at, session";
+/// The columns of a card, in `todo_row`'s order.
+const TODO_COLS: &str =
+    "id, project, text, notes, col, position, created_at, done_at, session, agent";
 
 fn todo_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
     Ok(Todo {
         id: r.get(0)?,
-        project: PathBuf::from(r.get::<_, String>(1)?),
+        project: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
         text: r.get(2)?,
-        position: r.get(3)?,
-        done: r.get(4)?,
-        created_at: r.get::<_, i64>(5)?.max(0) as u64,
-        done_at: r.get::<_, Option<i64>>(6)?.map(|t| t.max(0) as u64),
-        session: r.get(7)?,
+        notes: r.get(3)?,
+        column: Column::parse(&r.get::<_, String>(4)?).unwrap_or_default(),
+        position: r.get(5)?,
+        created_at: r.get::<_, i64>(6)?.max(0) as u64,
+        done_at: r.get::<_, Option<i64>>(7)?.map(|t| t.max(0) as u64),
+        session: r.get(8)?,
+        agent: r
+            .get::<_, Option<String>>(9)?
+            .and_then(|a| AgentStep::parse(&a)),
     })
 }
 
@@ -271,12 +306,12 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// To-do lists.
+/// The board's cards.
 impl Store {
     pub fn todos(&self) -> anyhow::Result<Vec<Todo>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TODO_COLS} FROM todos ORDER BY project, position, id"
+            "SELECT {TODO_COLS} FROM todos ORDER BY col, position, id"
         ))?;
         let rows = stmt.query_map([], todo_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -290,99 +325,118 @@ impl Store {
                 todo_row,
             )
             .optional()?
-            .ok_or_else(|| anyhow::anyhow!("that to-do no longer exists"))
+            .ok_or_else(|| anyhow::anyhow!("that card no longer exists"))
     }
 
-    /// Add a to-do at the end of `project`'s list.
-    pub fn add_todo(&self, project: &Path, text: &str) -> anyhow::Result<Todo> {
-        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a to-do can't be empty"))?;
+    /// Add a card at the end of `column`.
+    pub fn add_todo(
+        &self,
+        project: Option<&Path>,
+        text: &str,
+        notes: &str,
+        column: Column,
+    ) -> anyhow::Result<Todo> {
+        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a card needs a title"))?;
         let id = {
             let conn = self.conn();
-            let project = project.to_string_lossy();
             let next: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(position) + 1, 0) FROM todos WHERE project = ?1",
-                [&project],
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM todos WHERE col = ?1",
+                [column.key()],
                 |r| r.get(0),
             )?;
+            let done_at = (column == Column::Done).then(|| now_secs() as i64);
             conn.execute(
-                "INSERT INTO todos (project, text, position, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![project, text, next, now_secs() as i64],
+                "INSERT INTO todos (project, text, notes, col, position, created_at, done_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    project.map(|p| p.to_string_lossy().into_owned()),
+                    text,
+                    clean_notes(notes),
+                    column.key(),
+                    next,
+                    now_secs() as i64,
+                    done_at
+                ],
             )?;
             conn.last_insert_rowid()
         };
         self.todo(id)
     }
 
-    pub fn edit_todo(&self, id: i64, text: &str) -> anyhow::Result<Todo> {
-        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a to-do can't be empty"))?;
+    /// Change a card's title and notes.
+    pub fn edit_todo(&self, id: i64, text: &str, notes: &str) -> anyhow::Result<Todo> {
+        let text = clean_text(text).ok_or_else(|| anyhow::anyhow!("a card needs a title"))?;
         self.todo(id)?;
         self.conn().execute(
-            "UPDATE todos SET text = ?2 WHERE id = ?1",
-            params![id, text],
+            "UPDATE todos SET text = ?2, notes = ?3 WHERE id = ?1",
+            params![id, text, clean_notes(notes)],
         )?;
         self.todo(id)
     }
 
-    /// Tick (or untick) a to-do. Unticked, it goes back to its place in the list.
-    pub fn set_todo_done(&self, id: i64, done: bool) -> anyhow::Result<Todo> {
-        let t = self.todo(id)?;
-        if t.done != done {
-            let at = done.then(|| now_secs() as i64);
-            self.conn().execute(
-                "UPDATE todos SET done = ?2, done_at = ?3 WHERE id = ?1",
-                params![id, done, at],
-            )?;
-        }
+    /// Tag a card with a project (`None`: no project).
+    pub fn tag_todo(&self, id: i64, project: Option<&Path>) -> anyhow::Result<Todo> {
+        self.todo(id)?;
+        self.conn().execute(
+            "UPDATE todos SET project = ?2 WHERE id = ?1",
+            params![id, project.map(|p| p.to_string_lossy().into_owned())],
+        )?;
         self.todo(id)
     }
 
-    /// Move a to-do to index `to` among its project's to-dos that aren't done.
-    pub fn move_todo(&self, id: i64, to: usize) -> anyhow::Result<Todo> {
+    /// Move a card into `column`, before card `before` (`None`: at the end). Going into
+    /// "Done" records when; leaving it forgets that.
+    pub fn move_todo(&self, id: i64, column: Column, before: Option<i64>) -> anyhow::Result<Todo> {
         let t = self.todo(id)?;
-        if t.done {
-            anyhow::bail!("a done to-do can't be moved");
-        }
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
             let ids: Vec<i64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM todos WHERE project = ?1 AND done = 0 ORDER BY position, id",
-                )?;
-                let rows = stmt.query_map([t.project.to_string_lossy()], |r| r.get(0))?;
+                let mut stmt =
+                    tx.prepare("SELECT id FROM todos WHERE col = ?1 ORDER BY position, id")?;
+                let rows = stmt.query_map([column.key()], |r| r.get(0))?;
                 rows.collect::<Result<_, _>>()?
             };
-            // Done ones keep their old positions; these get 0..n before them.
-            for (pos, id) in reorder(&ids, id, to).into_iter().enumerate() {
+            for (pos, x) in reorder(&ids, id, before).into_iter().enumerate() {
                 tx.execute(
                     "UPDATE todos SET position = ?2 WHERE id = ?1",
-                    params![id, pos as i64 - ids.len() as i64],
+                    params![x, pos as i64],
+                )?;
+            }
+            if t.column != column {
+                let done_at = match (t.done(), column == Column::Done) {
+                    (false, true) => Some(now_secs() as i64),
+                    (true, true) => t.done_at.map(|d| d as i64),
+                    _ => None,
+                };
+                tx.execute(
+                    "UPDATE todos SET col = ?2, done_at = ?3 WHERE id = ?1",
+                    params![id, column.key(), done_at],
                 )?;
             }
             tx.commit()?;
         }
-        self.normalize_positions(&t.project)?;
         self.todo(id)
     }
 
-    /// Positions 0, 1, 2… again (keeps them small and in order).
-    fn normalize_positions(&self, project: &Path) -> anyhow::Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let ids: Vec<i64> = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM todos WHERE project = ?1 ORDER BY position, id")?;
-            let rows = stmt.query_map([project.to_string_lossy()], |r| r.get(0))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        for (pos, id) in ids.into_iter().enumerate() {
-            tx.execute(
-                "UPDATE todos SET position = ?2 WHERE id = ?1",
-                params![id, pos as i64],
-            )?;
+    /// Done: to the top of "Done". Not done: back to the end of "To do".
+    pub fn set_todo_done(&self, id: i64, done: bool) -> anyhow::Result<Todo> {
+        let t = self.todo(id)?;
+        match (t.done(), done) {
+            (false, true) => {
+                let first: Option<i64> = self
+                    .conn()
+                    .query_row(
+                        "SELECT id FROM todos WHERE col = 'done' ORDER BY position, id LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                self.move_todo(id, Column::Done, first)
+            }
+            (true, false) => self.move_todo(id, Column::Todo, None),
+            _ => Ok(t),
         }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn delete_todo(&self, id: i64) -> anyhow::Result<()> {
@@ -392,29 +446,52 @@ impl Store {
         Ok(())
     }
 
-    /// Delete every done to-do of `project`. Returns how many went.
-    pub fn clear_done_todos(&self, project: &Path) -> anyhow::Result<usize> {
-        Ok(self.conn().execute(
-            "DELETE FROM todos WHERE project = ?1 AND done = 1",
-            [project.to_string_lossy()],
-        )?)
+    /// Delete those of `ids` that are done. Returns how many went.
+    pub fn clear_done_todos(&self, ids: &[i64]) -> anyhow::Result<usize> {
+        let conn = self.conn();
+        let mut n = 0;
+        for id in ids {
+            n += conn.execute("DELETE FROM todos WHERE id = ?1 AND col = 'done'", [id])?;
+        }
+        Ok(n)
     }
 
-    /// A session was started for the to-do.
-    pub fn link_todo(&self, id: i64, session: &str) -> anyhow::Result<()> {
+    /// A session was started for the card: it's in progress, its agent working.
+    pub fn link_todo(&self, id: i64, session: &str) -> anyhow::Result<Todo> {
+        self.move_todo(id, Column::Doing, None)?;
         self.conn().execute(
-            "UPDATE todos SET session = ?2 WHERE id = ?1",
+            "UPDATE todos SET session = ?2, agent = 'working' WHERE id = ?1",
             params![id, session],
+        )?;
+        self.todo(id)
+    }
+
+    /// The card's agent moved on (see [`harness_core::todo::auto_move`]).
+    pub fn auto_move_todo(&self, id: i64, column: Column, step: AgentStep) -> anyhow::Result<()> {
+        self.move_todo(id, column, None)?;
+        self.conn().execute(
+            "UPDATE todos SET agent = ?2 WHERE id = ?1",
+            params![id, step.key()],
         )?;
         Ok(())
     }
 
-    /// The session was killed: to-dos it was working on (not ticked yet) are open again.
+    /// The session was killed: cards it was working on (not done yet) go back to "To do".
     pub fn unlink_todos(&self, session: &str) -> anyhow::Result<()> {
-        self.conn().execute(
-            "UPDATE todos SET session = NULL WHERE session = ?1 AND done = 0",
-            [session],
-        )?;
+        let ids: Vec<i64> = {
+            let conn = self.conn();
+            let mut stmt =
+                conn.prepare("SELECT id FROM todos WHERE session = ?1 AND col != 'done'")?;
+            let rows = stmt.query_map([session], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for id in ids {
+            self.move_todo(id, Column::Todo, None)?;
+            self.conn().execute(
+                "UPDATE todos SET session = NULL, agent = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
         Ok(())
     }
 }
@@ -542,53 +619,120 @@ mod tests {
     }
 
     #[test]
-    fn todo_list_add_edit_move_tick_delete() {
+    fn board_add_edit_tag_move_done_delete() {
+        use harness_core::BoardFilter;
         let store = Store::in_memory().unwrap();
         let p = Path::new("/repo");
-        let a = store.add_todo(p, "  first\n thing ").unwrap();
+        let a = store
+            .add_todo(
+                Some(p),
+                "  first\n thing ",
+                "  line one  \nline two\n\n",
+                Column::Todo,
+            )
+            .unwrap();
         assert_eq!(a.text, "first thing");
-        let b = store.add_todo(p, "second").unwrap();
-        let c = store.add_todo(p, "third").unwrap();
-        store.add_todo(Path::new("/other"), "elsewhere").unwrap();
-        assert!(store.add_todo(p, "  ").is_err());
-        let order = |s: &Store| {
+        assert_eq!(a.notes, "  line one\nline two");
+        assert_eq!(a.project.as_deref(), Some(p));
+        let b = store.add_todo(None, "personal", "", Column::Todo).unwrap();
+        let c = store.add_todo(Some(p), "third", "", Column::Todo).unwrap();
+        assert!(store.add_todo(None, "  ", "", Column::Todo).is_err());
+        let col = |s: &Store, c: Column| {
             let all = s.todos().unwrap();
-            let (open, _) = harness_core::todo::project_todos(&all, p);
-            open.iter().map(|t| t.text.clone()).collect::<Vec<_>>()
+            harness_core::todo::column_cards(&all, c, &BoardFilter::All)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(order(&store), ["first thing", "second", "third"]);
-        store.move_todo(c.id, 0).unwrap();
-        assert_eq!(order(&store), ["third", "first thing", "second"]);
-        store.edit_todo(b.id, "2nd").unwrap();
-        // Ticked: out of the list; unticked: back in its place.
-        let done = store.set_todo_done(a.id, true).unwrap();
-        assert!(done.done && done.done_at.is_some());
-        assert_eq!(order(&store), ["third", "2nd"]);
-        store.move_todo(b.id, 0).unwrap();
-        assert!(store.move_todo(a.id, 0).is_err());
-        assert_eq!(order(&store), ["2nd", "third"]);
-        store.set_todo_done(a.id, false).unwrap();
-        assert_eq!(order(&store).len(), 3);
-        store.set_todo_done(a.id, true).unwrap();
-        assert_eq!(store.clear_done_todos(p).unwrap(), 1);
+        assert_eq!(col(&store, Column::Todo), [a.id, b.id, c.id]);
+        // Reorder within the column, and across columns.
+        store.move_todo(c.id, Column::Todo, Some(a.id)).unwrap();
+        assert_eq!(col(&store, Column::Todo), [c.id, a.id, b.id]);
+        store.move_todo(a.id, Column::Review, None).unwrap();
+        assert_eq!(col(&store, Column::Todo), [c.id, b.id]);
+        assert_eq!(col(&store, Column::Review), [a.id]);
+        // Edit and tag.
+        let e = store.edit_todo(b.id, "mine", "notes").unwrap();
+        assert_eq!((e.text.as_str(), e.notes.as_str()), ("mine", "notes"));
+        assert!(store.edit_todo(b.id, " ", "").is_err());
+        assert_eq!(
+            store.tag_todo(b.id, Some(p)).unwrap().project.as_deref(),
+            Some(p)
+        );
+        assert_eq!(store.tag_todo(b.id, None).unwrap().project, None);
+        // Done goes to the top of "Done", with the time; undone back to "To do".
+        let d = store.set_todo_done(a.id, true).unwrap();
+        assert!(d.done() && d.done_at.is_some());
+        store.set_todo_done(c.id, true).unwrap();
+        assert_eq!(col(&store, Column::Done), [c.id, a.id]);
+        let u = store.set_todo_done(c.id, false).unwrap();
+        assert_eq!((u.column, u.done_at), (Column::Todo, None));
+        assert_eq!(col(&store, Column::Todo), [b.id, c.id]);
+        // Clear only deletes done cards.
+        assert_eq!(store.clear_done_todos(&[a.id, b.id]).unwrap(), 1);
         assert!(store.todo(a.id).is_err());
         store.delete_todo(c.id).unwrap();
-        assert_eq!(order(&store), ["2nd"]);
-        assert_eq!(store.todos().unwrap().len(), 2);
+        assert_eq!(store.todos().unwrap().len(), 1);
     }
 
     #[test]
-    fn killing_its_session_reopens_a_todo_unless_ticked() {
+    fn a_started_card_follows_its_agent_and_goes_back_when_killed() {
         let store = Store::in_memory().unwrap();
-        let p = Path::new("/repo");
-        let a = store.add_todo(p, "a").unwrap();
-        let b = store.add_todo(p, "b").unwrap();
-        store.link_todo(a.id, "s1").unwrap();
+        let a = store.add_todo(None, "a", "", Column::Todo).unwrap();
+        let b = store.add_todo(None, "b", "", Column::Todo).unwrap();
+        let t = store.link_todo(a.id, "s1").unwrap();
+        assert_eq!(t.column, Column::Doing);
+        assert_eq!(t.agent, Some(AgentStep::Working));
+        assert_eq!(t.session.as_deref(), Some("s1"));
+        store
+            .auto_move_todo(a.id, Column::Review, AgentStep::Finished)
+            .unwrap();
+        let t = store.todo(a.id).unwrap();
+        assert_eq!(
+            (t.column, t.agent),
+            (Column::Review, Some(AgentStep::Finished))
+        );
+        // Killed: back to "To do", unless it's done.
         store.link_todo(b.id, "s1").unwrap();
         store.set_todo_done(b.id, true).unwrap();
         store.unlink_todos("s1").unwrap();
-        assert_eq!(store.todo(a.id).unwrap().session, None);
-        assert_eq!(store.todo(b.id).unwrap().session.as_deref(), Some("s1"));
+        let t = store.todo(a.id).unwrap();
+        assert_eq!((t.column, t.session, t.agent), (Column::Todo, None, None));
+        let t = store.todo(b.id).unwrap();
+        assert_eq!((t.column, t.session.as_deref()), (Column::Done, Some("s1")));
+    }
+
+    #[test]
+    fn version_4_todos_become_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+                    text TEXT NOT NULL, position INTEGER NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+                    done_at INTEGER, session TEXT);
+                 INSERT INTO todos VALUES (1, '/p', 'open one', 0, 0, 1, NULL, NULL);
+                 INSERT INTO todos VALUES (2, '/p', 'started', 1, 0, 2, NULL, 's1');
+                 INSERT INTO todos VALUES (3, '/p', 'ticked', 2, 1, 3, 9, 's2');
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let t = |id| store.todo(id).unwrap();
+        assert_eq!(t(1).column, Column::Todo);
+        assert_eq!(t(1).project.as_deref(), Some(Path::new("/p")));
+        assert_eq!(
+            (t(2).column, t(2).agent),
+            (Column::Doing, Some(AgentStep::Working))
+        );
+        assert_eq!((t(3).column, t(3).done_at), (Column::Done, Some(9)));
+        // New cards don't reuse ids, and a project is optional now.
+        assert_eq!(store.add_todo(None, "x", "", Column::Todo).unwrap().id, 4);
+        drop(store);
+        Store::open(&path).unwrap();
     }
 
     #[test]

@@ -5,20 +5,21 @@
 //! Rendering is a pure function of [`App`] (see [`render`]) so it can be snapshot-tested
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
+use crate::board::{self as board_screen, BoardView};
 use crate::dialog::{
-    tilde, Dialog, DialogResult, KillItem, NewDialog, NewSessionSpec, ProjectChoice, TextField,
+    tilde, CardDialog, Dialog, DialogResult, KillItem, NewDialog, NewSessionSpec, ProjectChoice,
+    TextField,
 };
 use crate::keys::{Input, KeyParser, Mouse, PaneChunk, PaneInput};
 use crate::mcp::{self, McpView};
 use crate::pane::{PaneTerm, DASHBOARD_MODES};
 use crate::terminal;
-use crate::todo::{self as todo_screen, TodoView};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use harness_core::config::EnterOpens;
-use harness_core::todo::{can_start, linked_session, todo_projects};
+use harness_core::todo::{board_projects, can_start, linked_session};
 use harness_core::{
-    format_age, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status, Todo, TodoOp,
-    TERMINAL_TOOL,
+    format_age, BoardFilter, Column, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status,
+    Todo, TodoOp, TERMINAL_TOOL,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -73,9 +74,9 @@ pub trait DaemonApi {
     fn rename(&self, id: &str, name: &str) -> anyhow::Result<()>;
     /// Kill (if running) and remove from the list.
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()>;
-    /// Every project's to-dos.
+    /// Every card on the board.
     fn todos(&self) -> anyhow::Result<Vec<Todo>>;
-    /// Change the to-do list; returns the to-do added or changed.
+    /// Change the board; returns the card added or changed.
     fn todo(&self, op: TodoOp) -> anyhow::Result<Option<Todo>>;
 }
 
@@ -95,14 +96,16 @@ pub struct Project {
 pub enum View {
     Sessions,
     Mcp(McpView),
-    /// `T`: the current project's to-do list.
-    Todos(TodoView),
+    /// `T`: the board (where on it: [`App::board`]).
+    Board,
 }
 
 pub struct App {
     pub sessions: Vec<SessionInfo>,
-    /// Every project's to-dos.
+    /// Every card on the board.
     pub todos: Vec<Todo>,
+    /// Where the user is on the board (kept when leaving it).
+    pub board: BoardView,
     /// Root of the selected project tab.
     pub project: Option<PathBuf>,
     pub selected: Option<String>,
@@ -170,10 +173,10 @@ pub enum Action {
         ids: Vec<String>,
         delete_worktrees: bool,
     },
-    /// Open the new-session dialog for a to-do (`true` = in a worktree); needs the tools.
+    /// Open the new-session dialog for a card (`true` = in a worktree); needs the tools.
     StartTodo(i64, bool),
-    /// Change the to-do list.
-    Todo(TodoOp),
+    /// Change the board.
+    Todo(Vec<TodoOp>),
 }
 
 impl App {
@@ -183,6 +186,7 @@ impl App {
         Self {
             sessions: Vec::new(),
             todos: Vec::new(),
+            board: BoardView::default(),
             project: Some(project_root(start_dir)),
             selected: None,
             preview: None,
@@ -385,8 +389,7 @@ impl App {
         }
     }
 
-    /// Project tabs, in order of their oldest session, then projects that only have
-    /// to-dos.
+    /// Project tabs, in order of their oldest session.
     pub fn projects(&self) -> Vec<Project> {
         let mut by_age: Vec<&SessionInfo> = self.sessions.iter().collect();
         by_age.sort_by_key(|s| (s.created_at, s.id.clone()));
@@ -404,17 +407,6 @@ impl App {
                 name,
                 waiting,
             });
-        }
-        // Projects with to-dos but no sessions (e.g. `harness todo add` in a new folder).
-        for root in todo_projects(&self.todos) {
-            if !out.iter().any(|p| p.root == root) {
-                let name = project_name(&root);
-                out.push(Project {
-                    root,
-                    name,
-                    waiting: false,
-                });
-            }
         }
         out
     }
@@ -532,18 +524,16 @@ impl App {
                         delete_worktrees,
                     }
                 }
-                DialogResult::Todo(op) => {
+                DialogResult::Todo(ops) => {
                     self.dialog = None;
-                    Action::Todo(op)
+                    Action::Todo(ops)
                 }
             };
         }
-        if let View::Todos(view) = &self.view {
-            let mut view = view.clone();
-            let action = self.on_todo_key(&mut view, key);
-            if let View::Todos(v) = &mut self.view {
-                *v = view;
-            }
+        if self.view == View::Board {
+            let mut view = self.board.clone();
+            let action = self.on_board_key(&mut view, key);
+            self.board = view;
             return action;
         }
         if let View::Mcp(view) = &self.view {
@@ -681,7 +671,7 @@ impl App {
                 Action::None
             }
             KeyCode::Char('T') => {
-                self.open_todos();
+                self.open_board();
                 Action::None
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -753,21 +743,13 @@ impl App {
         }
     }
 
-    /// The current project's to-dos, in the order they're shown (open, then done).
-    pub fn project_todos(&self) -> Vec<&Todo> {
-        match &self.project {
-            Some(p) => todo_screen::items(&self.todos, p),
-            None => Vec::new(),
-        }
+    /// `T`: the board.
+    pub fn open_board(&mut self) {
+        self.board.fix_selection(&self.todos, 0);
+        self.view = View::Board;
     }
 
-    /// `T`: the to-do screen, on the first to-do of the current project.
-    pub fn open_todos(&mut self) {
-        let selected = self.project_todos().first().map(|t| t.id);
-        self.view = View::Todos(TodoView { selected });
-    }
-
-    /// Show session `id` in the session list (from its to-do).
+    /// Show session `id` in the session list (from its card).
     fn go_to_session(&mut self, id: &str) {
         let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
             return;
@@ -781,106 +763,166 @@ impl App {
         self.view = View::Sessions;
     }
 
-    /// Keys on the to-do screen.
-    fn on_todo_key(&mut self, view: &mut TodoView, key: KeyEvent) -> Action {
-        let items: Vec<Todo> = self.project_todos().into_iter().cloned().collect();
+    /// Projects a card can be tagged with: the ones with sessions, then the ones only on
+    /// the board.
+    fn tag_choices(&self) -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = self
+            .projects()
+            .into_iter()
+            .map(|p| (p.name, p.root))
+            .collect();
+        for root in board_projects(&self.todos) {
+            if !out.iter().any(|(_, r)| *r == root) {
+                out.push((project_name(&root), root));
+            }
+        }
+        out
+    }
+
+    /// Keys on the board.
+    fn on_board_key(&mut self, view: &mut BoardView, key: KeyEvent) -> Action {
+        let cards: Vec<Todo> = view.cards(&self.todos).into_iter().cloned().collect();
         let cur = view
             .selected
-            .and_then(|id| items.iter().position(|t| t.id == id));
-        let selected = cur.map(|i| items[i].clone());
-        let select = |view: &mut TodoView, delta: isize| {
-            if items.is_empty() {
-                return;
-            }
-            let i = match cur {
-                Some(c) => (c as isize + delta).clamp(0, items.len() as isize - 1) as usize,
-                None => 0,
-            };
-            view.selected = Some(items[i].id);
+            .and_then(|id| cards.iter().position(|t| t.id == id));
+        let selected = cur.map(|i| cards[i].clone());
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let col = view.column.index();
+        let column_at = |i: usize| Column::ALL[i.min(Column::ALL.len() - 1)];
+        // The card at `i` goes away from this column: select its neighbour.
+        let select_neighbour = |view: &mut BoardView, i: usize| {
+            view.selected = cards
+                .get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|j| cards.get(j)))
+                .map(|t| t.id);
         };
-        // Open to-dos (the ones that can be moved), in order.
-        let open: Vec<i64> = items.iter().filter(|t| !t.done).map(|t| t.id).collect();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
                 self.view = View::Sessions;
             }
-            KeyCode::Up | KeyCode::Char('k') => select(view, -1),
-            KeyCode::Down | KeyCode::Char('j') => select(view, 1),
-            KeyCode::Right | KeyCode::Tab | KeyCode::Left | KeyCode::BackTab => {
-                let delta = if matches!(key.code, KeyCode::Right | KeyCode::Tab) {
+            // Move the card: H/L (or Shift-←/→) to another column, K/J (Shift-↑/↓) within.
+            KeyCode::Char('H') | KeyCode::Char('L') | KeyCode::Left | KeyCode::Right
+                if shift || matches!(key.code, KeyCode::Char(_)) =>
+            {
+                let left = matches!(key.code, KeyCode::Char('H') | KeyCode::Left);
+                let to = if left {
+                    col.checked_sub(1)
+                } else {
+                    (col + 1 < Column::ALL.len()).then_some(col + 1)
+                };
+                if let (Some(t), Some(to)) = (&selected, to) {
+                    view.column = column_at(to);
+                    return Action::Todo(vec![TodoOp::Move {
+                        id: t.id,
+                        column: view.column,
+                        before: None,
+                    }]);
+                }
+            }
+            KeyCode::Char('K') | KeyCode::Char('J') | KeyCode::Up | KeyCode::Down
+                if shift || matches!(key.code, KeyCode::Char(_)) =>
+            {
+                let (Some(t), Some(i)) = (&selected, cur) else {
+                    return Action::None;
+                };
+                let up = matches!(key.code, KeyCode::Char('K') | KeyCode::Up);
+                let before = if up {
+                    match i.checked_sub(1) {
+                        Some(j) => Some(cards[j].id),
+                        None => return Action::None,
+                    }
+                } else if i + 1 < cards.len() {
+                    cards.get(i + 2).map(|c| c.id)
+                } else {
+                    return Action::None;
+                };
+                return Action::Todo(vec![TodoOp::Move {
+                    id: t.id,
+                    column: view.column,
+                    before,
+                }]);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(i) = cur {
+                    view.selected = cards.get(i.saturating_sub(1)).map(|t| t.id);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.selected = match cur {
+                    Some(i) => cards.get((i + 1).min(cards.len() - 1)).map(|t| t.id),
+                    None => cards.first().map(|t| t.id),
+                };
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
+                let left = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+                let to = if left {
+                    col.saturating_sub(1)
+                } else {
+                    (col + 1).min(Column::ALL.len() - 1)
+                };
+                if to != col {
+                    view.column = column_at(to);
+                    view.selected = None;
+                    view.fix_selection(&self.todos, cur.unwrap_or(0));
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                let delta = if key.code == KeyCode::Char('p') {
                     1
                 } else {
                     -1
                 };
-                self.switch_tab(delta);
-                view.selected = self.project_todos().first().map(|t| t.id);
+                view.filter = view.filter.step(&board_projects(&self.todos), delta);
+                view.selected = None;
+                view.fix_selection(&self.todos, 0);
             }
             KeyCode::Char('a') => {
-                if let Some(project) = self.project.clone() {
-                    self.dialog = Some(Dialog::TodoText {
-                        id: None,
-                        project,
-                        field: TextField::default(),
-                    });
-                }
+                self.dialog = Some(Dialog::Card(Box::new(CardDialog::new(
+                    None,
+                    view.column,
+                    "",
+                    "",
+                    view.filter.project(),
+                    self.tag_choices(),
+                ))));
             }
             KeyCode::Char('e') => {
-                if let (Some(t), Some(project)) = (&selected, self.project.clone()) {
-                    self.dialog = Some(Dialog::TodoText {
-                        id: Some(t.id),
-                        project,
-                        field: TextField::new(&t.text),
-                    });
+                if let Some(t) = &selected {
+                    self.dialog = Some(Dialog::Card(Box::new(CardDialog::new(
+                        Some(t.id),
+                        t.column,
+                        &t.text,
+                        &t.notes,
+                        t.project.clone(),
+                        self.tag_choices(),
+                    ))));
                 }
             }
             KeyCode::Char(' ') => {
-                if let Some(t) = &selected {
-                    if !t.done {
-                        // It moves to "done": stay on the open list, at the next one.
-                        let pos = open.iter().position(|x| *x == t.id).unwrap_or(0);
-                        if let Some(next) = open
-                            .get(pos + 1)
-                            .or_else(|| pos.checked_sub(1).and_then(|p| open.get(p)))
-                        {
-                            view.selected = Some(*next);
-                        }
-                    }
-                    return Action::Todo(TodoOp::Done {
+                if let (Some(t), Some(i)) = (&selected, cur) {
+                    select_neighbour(view, i);
+                    return Action::Todo(vec![TodoOp::Done {
                         id: t.id,
-                        done: !t.done,
-                    });
+                        done: !t.done(),
+                    }]);
                 }
             }
             KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
-                if let Some(t) = &selected {
-                    // The selection moves to the next one (or the one before).
-                    let i = cur.unwrap_or(0);
-                    view.selected = items
-                        .get(i + 1)
-                        .or_else(|| i.checked_sub(1).and_then(|j| items.get(j)))
-                        .map(|n| n.id);
-                    return Action::Todo(TodoOp::Delete { id: t.id });
-                }
-            }
-            KeyCode::Char('K') | KeyCode::Char('J') => {
-                if let Some(t) = selected.as_ref().filter(|t| !t.done) {
-                    let pos = open.iter().position(|x| *x == t.id).unwrap_or(0);
-                    let to = if key.code == KeyCode::Char('K') {
-                        pos.saturating_sub(1)
-                    } else {
-                        pos + 1
-                    };
-                    if to != pos && to < open.len() {
-                        return Action::Todo(TodoOp::Move { id: t.id, to });
-                    }
+                if let (Some(t), Some(i)) = (&selected, cur) {
+                    select_neighbour(view, i);
+                    return Action::Todo(vec![TodoOp::Delete { id: t.id }]);
                 }
             }
             KeyCode::Char('C') => {
-                if let Some(project) = self.project.clone() {
-                    if items.iter().any(|t| t.done) {
-                        return Action::Todo(TodoOp::ClearDone { project });
-                    }
-                    self.show_message("no done to-dos to clear");
+                let ids: Vec<i64> =
+                    harness_core::todo::column_cards(&self.todos, Column::Done, &view.filter)
+                        .iter()
+                        .map(|t| t.id)
+                        .collect();
+                if ids.is_empty() {
+                    self.show_message("no done cards to clear");
+                } else {
+                    return Action::Todo(vec![TodoOp::ClearDone { ids }]);
                 }
             }
             KeyCode::Enter | KeyCode::Char('w') => {
@@ -896,7 +938,7 @@ impl App {
                             let id = s.id.clone();
                             self.go_to_session(&id);
                         }
-                        None => self.show_message("this to-do is done"),
+                        None => self.show_message("this card is done"),
                     }
                 }
             }
@@ -905,11 +947,11 @@ impl App {
         Action::None
     }
 
-    /// The new-session dialog for to-do `id` (its text as the first prompt, named after
-    /// it, in its project's folder).
+    /// The new-session dialog for card `id` (its title and notes as the first prompt,
+    /// named after it, in its project's folder).
     pub fn open_todo_dialog(&mut self, id: i64, worktree: bool, tools: Vec<String>) {
         let Some(t) = self.todos.iter().find(|t| t.id == id).cloned() else {
-            self.show_message("that to-do no longer exists");
+            self.show_message("that card no longer exists");
             return;
         };
         let projects = self
@@ -920,12 +962,18 @@ impl App {
                 root: p.root,
             })
             .collect();
+        // A card without a project starts in the current project's folder.
+        let folder = t
+            .project
+            .clone()
+            .or_else(|| self.project.clone())
+            .unwrap_or_else(|| PathBuf::from(&self.home));
         self.dialog = Some(Dialog::New(Box::new(
-            NewDialog::new(worktree, tools, &t.project, projects, &self.home).for_todo(&t),
+            NewDialog::new(worktree, tools, &folder, projects, &self.home).for_todo(&t),
         )));
     }
 
-    /// The daemon answered a to-do change: an added one gets selected.
+    /// The daemon answered a board change: an added card gets selected.
     pub fn todo_changed(&mut self, op: &TodoOp, result: anyhow::Result<Option<Todo>>) {
         match result {
             Ok(Some(t)) => {
@@ -934,29 +982,37 @@ impl App {
                 } else {
                     self.todos.push(t.clone());
                 }
-                if let (TodoOp::Add { .. }, View::Todos(v)) = (op, &mut self.view) {
-                    v.selected = Some(t.id);
+                if let TodoOp::Add { .. } = op {
+                    self.board.column = t.column;
+                    self.board.selected = Some(t.id);
+                    if !self.board.filter.matches(&t) {
+                        self.board.filter = BoardFilter::All;
+                    }
                 }
             }
             Ok(None) => {
                 if let TodoOp::ClearDone { .. } = op {
-                    self.show_message("cleared the done to-dos");
+                    self.show_message("cleared the done cards");
                 }
             }
             Err(e) => self.show_message(format!("{e:#}")),
         }
     }
 
-    /// Replace the to-do list, keeping the to-do screen's selection on one that exists.
+    /// Replace the board's cards, keeping the selection on one that's shown.
     pub fn set_todos(&mut self, todos: Vec<Todo>) {
+        let at = self
+            .board
+            .selected
+            .and_then(|id| {
+                self.board
+                    .cards(&self.todos)
+                    .iter()
+                    .position(|t| t.id == id)
+            })
+            .unwrap_or(0);
         self.todos = todos;
-        let first = self.project_todos().first().map(|t| t.id);
-        let ids: HashSet<i64> = self.project_todos().iter().map(|t| t.id).collect();
-        if let View::Todos(v) = &mut self.view {
-            if !v.selected.is_some_and(|id| ids.contains(&id)) {
-                v.selected = first;
-            }
-        }
+        self.board.fix_selection(&self.todos, at);
     }
 
     /// Keys on the MCP screen. Returns true to go back to the sessions.
@@ -1040,7 +1096,6 @@ impl App {
     /// Fetch sessions and the selected session's screen.
     pub fn refresh(&mut self, api: &dyn DaemonApi) {
         self.refresh_mcp(api);
-        // To-dos first: a project with only to-dos keeps its tab.
         if let Ok(t) = api.todos() {
             self.set_todos(t);
         }
@@ -1113,7 +1168,7 @@ fn kill_items(sessions: &[&SessionInfo]) -> Vec<KillItem> {
         .collect()
 }
 
-fn glyph(s: &SessionInfo) -> (&'static str, Style) {
+pub(crate) fn glyph(s: &SessionInfo) -> (&'static str, Style) {
     if s.is_terminal() {
         return if s.is_running() {
             (TERMINAL_MARK, Style::new().add_modifier(Modifier::BOLD))
@@ -1274,19 +1329,13 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         }
         return;
     }
-    if let View::Todos(view) = &app.view {
-        let data = todo_screen::ScreenData {
+    if app.view == View::Board {
+        let data = board_screen::ScreenData {
             todos: &app.todos,
             sessions: &app.sessions,
-            project: app.project.as_deref(),
-            tabs: app
-                .projects()
-                .into_iter()
-                .map(|p| (p.name, Some(&p.root) == app.project.as_ref()))
-                .collect(),
             error: app.error.as_deref(),
         };
-        todo_screen::render(buf, area, view, &data, app.current_message());
+        board_screen::render(buf, area, &app.board, &data, app.current_message());
         if let Some(d) = &app.dialog {
             d.render(buf, area);
         }
@@ -1465,7 +1514,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
                 ("x", "kill"),
                 ("/", "filter"),
                 ("m", "mcp"),
-                ("T", "to do"),
+                ("T", "board"),
                 ("q", "quit"),
             ] {
                 let w = 1 + k.chars().count() + 1 + what.chars().count() + 1;
@@ -1526,10 +1575,10 @@ fn render_sessions(buf: &mut Buffer, area: Rect, app: &App, now: u64, bold: Styl
         ));
     }
     Line::from(header).render(Rect::new(area.x, area.y, area.width, 1), buf);
-    // How many to-dos are open in this project, on the right (`T` shows them).
-    let open = app.project_todos().iter().filter(|t| !t.done).count();
+    // How many cards on the board aren't done, on the right (`T` shows them).
+    let open = app.todos.iter().filter(|t| !t.done()).count();
     if open > 0 {
-        let hint = format!("T to do ({open}) ");
+        let hint = format!("T board ({open}) ");
         let w = hint.chars().count() as u16;
         if area.width > w + 20 {
             Line::from(vec![
@@ -2228,9 +2277,15 @@ impl Ui<'_> {
                         Action::None
                     }
                 },
-                Action::Todo(op) => {
-                    let res = self.api.todo(op.clone());
-                    self.app.todo_changed(&op, res);
+                Action::Todo(ops) => {
+                    for op in ops {
+                        let res = self.api.todo(op.clone());
+                        let failed = res.is_err();
+                        self.app.todo_changed(&op, res);
+                        if failed {
+                            break;
+                        }
+                    }
                     if let Ok(t) = self.api.todos() {
                         self.app.set_todos(t);
                     }
@@ -3639,145 +3694,204 @@ mod tests {
         assert!(text.contains("a terminal has no MCP servers"));
     }
 
-    fn todo(id: i64, project: &str, text: &str, pos: i64, session: Option<&str>) -> Todo {
+    fn card(
+        id: i64,
+        project: Option<&str>,
+        text: &str,
+        column: Column,
+        pos: i64,
+        session: Option<&str>,
+    ) -> Todo {
         Todo {
             id,
-            project: project.into(),
+            project: project.map(PathBuf::from),
             text: text.into(),
+            notes: String::new(),
+            column,
             position: pos,
-            done: false,
             created_at: NOW - 1000 + id as u64,
-            done_at: None,
+            done_at: (column == Column::Done).then_some(NOW - 60),
             session: session.map(String::from),
+            agent: None,
         }
     }
 
-    /// The sample sessions, and to-dos in "hevy": one open, one in progress (fix-login is
-    /// running), one to review (refactor-api finished), one done; and a project that only
-    /// has a to-do.
-    fn todo_app() -> App {
+    const HEVY: Option<&str> = Some("/nonexistent/hevy");
+
+    /// The sample sessions, and a board: two cards to do (one personal), one in progress
+    /// (fix-login is running), one to review (refactor-api finished), one done, and a card
+    /// for a project without sessions.
+    fn board_app() -> App {
         let mut app = sample_app();
-        let mut done = todo(4, "/nonexistent/hevy", "write release notes", 3, None);
-        done.done = true;
-        done.done_at = Some(NOW - 60);
+        let mut notes = card(1, HEVY, "add expired-token test", Column::Todo, 0, None);
+        notes.notes = "in auth.test.ts\nuse the fake clock".into();
         app.set_todos(vec![
-            todo(1, "/nonexistent/hevy", "add expired-token test", 0, None),
-            todo(2, "/nonexistent/hevy", "fix login redirect", 1, Some("a1")),
-            todo(3, "/nonexistent/hevy", "bump RN to 0.80", 2, Some("b22")),
-            done,
-            todo(5, "/nonexistent/new-proj", "set up CI", 0, None),
+            notes,
+            card(6, None, "buy a birthday present", Column::Todo, 1, None),
+            card(
+                5,
+                Some("/nonexistent/new-proj"),
+                "set up CI",
+                Column::Todo,
+                2,
+                None,
+            ),
+            card(2, HEVY, "fix login redirect", Column::Doing, 0, Some("a1")),
+            card(3, HEVY, "bump RN to 0.80", Column::Review, 0, Some("b22")),
+            card(4, HEVY, "write release notes", Column::Done, 0, None),
         ]);
-        let sessions = app.sessions.clone();
-        app.set_sessions(sessions);
         app
     }
 
-    fn todo_view(app: &App) -> TodoView {
-        match &app.view {
-            View::Todos(v) => v.clone(),
-            _ => panic!("not on the to-do screen"),
-        }
+    fn down() -> KeyEvent {
+        KeyEvent::from(KeyCode::Down)
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::from(KeyCode::Enter)
     }
 
     #[test]
-    fn todo_screen() {
-        let mut app = todo_app();
+    fn board_screen() {
+        let mut app = board_app();
         app.on_key(key('T'));
-        app.on_key(KeyEvent::from(KeyCode::Down));
-        insta::assert_snapshot!(draw(&app, 90, 20));
+        app.on_key(down());
+        insta::assert_snapshot!("board_screen", draw(&app, 110, 20));
+        // Narrow: the columns get narrower, titles are cut.
+        insta::assert_snapshot!("board_screen_narrow", draw(&app, 80, 16));
+        // A card dialog.
+        app.on_key(key('e'));
+        insta::assert_snapshot!("board_edit_card", draw(&app, 110, 20));
     }
 
     #[test]
-    fn todo_count_on_the_session_list() {
-        let app = todo_app();
+    fn board_count_on_the_session_list() {
+        let app = board_app();
         let text = draw(&app, 100, 20);
-        assert!(text.contains("T to do (3)"), "{text}");
-        // A project with only to-dos gets a tab.
-        assert!(text.contains("[new-proj]"), "{text}");
+        assert!(text.contains("T board (5)"), "{text}");
+        // The board doesn't add project tabs.
+        assert!(!text.contains("new-proj"), "{text}");
     }
 
     #[test]
-    fn todo_keys() {
-        let mut app = todo_app();
+    fn board_keys() {
+        let mut app = board_app();
         app.on_key(key('T'));
-        assert_eq!(todo_view(&app).selected, Some(1));
-        // Enter / w on an open to-do: the new-session dialog for it.
-        assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::StartTodo(1, false)
-        ));
+        assert_eq!(app.view, View::Board);
+        assert_eq!(
+            (app.board.column, app.board.selected),
+            (Column::Todo, Some(1))
+        );
+        // Enter / w on a card without an agent: the new-session dialog for it.
+        assert!(matches!(app.on_key(enter()), Action::StartTodo(1, false)));
         assert!(matches!(app.on_key(key('w')), Action::StartTodo(1, true)));
-        // Space ticks (the selection goes on to the next open one), J/K move, x deletes.
+        // Space: done (the selection goes on to the next card).
+        app.on_key(down());
         assert!(matches!(
             app.on_key(key(' ')),
-            Action::Todo(TodoOp::Done { id: 1, done: true })
+            Action::Todo(ref ops) if ops == &[TodoOp::Done { id: 6, done: true }]
         ));
-        assert_eq!(todo_view(&app).selected, Some(2));
-        assert!(matches!(
-            app.on_key(key('J')),
-            Action::Todo(TodoOp::Move { id: 2, to: 2 })
-        ));
+        assert_eq!(app.board.selected, Some(5));
+        // K/J: up and down the column; H/L (or Shift-arrows): to another column.
         assert!(matches!(
             app.on_key(key('K')),
-            Action::Todo(TodoOp::Move { id: 2, to: 0 })
+            Action::Todo(ref ops)
+                if ops == &[TodoOp::Move { id: 5, column: Column::Todo, before: Some(6) }]
         ));
+        assert!(matches!(app.on_key(key('J')), Action::None)); // already last
         app.on_key(KeyEvent::from(KeyCode::Up));
-        assert!(matches!(app.on_key(key('K')), Action::None)); // already first
+        assert!(matches!(
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            Action::Todo(ref ops)
+                if ops == &[TodoOp::Move { id: 6, column: Column::Todo, before: None }]
+        ));
+        assert!(matches!(
+            app.on_key(key('L')),
+            Action::Todo(ref ops)
+                if ops == &[TodoOp::Move { id: 6, column: Column::Doing, before: None }]
+        ));
+        assert_eq!(app.board.column, Column::Doing);
+        // → / ←: other columns.
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        assert_eq!(
+            (app.board.column, app.board.selected),
+            (Column::Review, Some(3))
+        );
+        // Enter on a card with an agent jumps to it.
+        assert!(matches!(app.on_key(enter()), Action::None));
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected.as_deref(), Some("b22"));
+        // T again: back where we were.
+        app.on_key(key('T'));
+        assert_eq!(
+            (app.board.column, app.board.selected),
+            (Column::Review, Some(3))
+        );
+        app.on_key(key('h'));
+        assert_eq!(app.board.selected, Some(2));
         assert!(matches!(
             app.on_key(key('x')),
-            Action::Todo(TodoOp::Delete { id: 1 })
+            Action::Todo(ref ops) if ops == &[TodoOp::Delete { id: 2 }]
         ));
-        assert_eq!(todo_view(&app).selected, Some(2));
-        // a: type a to-do, Enter adds it to this project.
+        // p: only one project's cards; a new card gets that project.
+        app.on_key(key('p'));
+        assert_eq!(
+            app.board.filter,
+            BoardFilter::Project("/nonexistent/hevy".into())
+        );
         app.on_key(key('a'));
         type_str(&mut app, "update the docs");
         assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::Todo(TodoOp::Add { ref project, ref text })
-                if project == Path::new("/nonexistent/hevy") && text == "update the docs"
+            app.on_key(enter()),
+            Action::Todo(ref ops) if ops == &[TodoOp::Add {
+                project: Some("/nonexistent/hevy".into()),
+                text: "update the docs".into(),
+                notes: String::new(),
+                column: Column::Doing,
+            }]
         ));
-        // e edits the selected one.
+        // e: title, notes (several lines), project.
+        app.on_key(KeyEvent::from(KeyCode::Left));
+        assert_eq!(app.board.selected, Some(1));
         app.on_key(key('e'));
         type_str(&mut app, "!");
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        type_str(&mut app, "↵ok");
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        app.on_key(KeyEvent::from(KeyCode::Left)); // hevy → no project
         assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::Todo(TodoOp::Edit { id: 2, ref text }) if text == "fix login redirect!"
+            app.on_key(enter()),
+            Action::Todo(ref ops) if ops == &[
+                TodoOp::Edit {
+                    id: 1,
+                    text: "add expired-token test!".into(),
+                    notes: "in auth.test.ts\nuse the fake clock\nok".into(),
+                },
+                TodoOp::Tag { id: 1, project: None },
+            ]
         ));
-        // C clears the done ones.
+        // C clears the done cards that are shown.
         assert!(matches!(
             app.on_key(key('C')),
-            Action::Todo(TodoOp::ClearDone { .. })
+            Action::Todo(ref ops) if ops == &[TodoOp::ClearDone { ids: vec![4] }]
         ));
-        // Enter on a started to-do jumps to its session.
-        assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::None
-        ));
-        assert_eq!(app.view, View::Sessions);
-        assert_eq!(app.selected.as_deref(), Some("a1"));
-        // Esc goes back; T again shows the list; → goes to the next project's list.
-        app.on_key(key('T'));
-        app.on_key(KeyEvent::from(KeyCode::Right));
-        app.on_key(KeyEvent::from(KeyCode::Right));
-        assert_eq!(
-            app.project.as_deref(),
-            Some(Path::new("/nonexistent/new-proj"))
-        );
-        assert_eq!(todo_view(&app).selected, Some(5));
+        // P back to All, Esc back to the sessions.
+        app.on_key(key('P'));
+        assert_eq!(app.board.filter, BoardFilter::All);
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert_eq!(app.view, View::Sessions);
     }
 
     #[test]
-    fn killing_a_started_todos_session_opens_it_again() {
-        let mut app = todo_app();
-        let state = |app: &App, id: i64| {
-            let t = app.todos.iter().find(|t| t.id == id).unwrap();
-            harness_core::todo::todo_state(t, &app.sessions)
-        };
-        use harness_core::TodoState::*;
-        assert_eq!(state(&app, 2), InProgress);
-        assert_eq!(state(&app, 3), ToReview);
+    fn killing_a_cards_agent_lets_it_start_again() {
+        let mut app = board_app();
+        app.on_key(key('T'));
+        for _ in 0..2 {
+            app.on_key(KeyEvent::from(KeyCode::Right));
+        }
+        assert_eq!(app.board.selected, Some(3));
+        assert!(matches!(app.on_key(enter()), Action::None)); // goes to its agent
+        app.on_key(key('T'));
         let rest: Vec<SessionInfo> = app
             .sessions
             .iter()
@@ -3785,30 +3899,32 @@ mod tests {
             .cloned()
             .collect();
         app.set_sessions(rest);
-        assert_eq!(state(&app, 3), Open);
-        app.on_key(key('T'));
-        app.on_key(KeyEvent::from(KeyCode::Down));
-        app.on_key(KeyEvent::from(KeyCode::Down));
-        assert!(matches!(
-            app.on_key(KeyEvent::from(KeyCode::Enter)),
-            Action::StartTodo(3, false)
-        ));
+        assert!(matches!(app.on_key(enter()), Action::StartTodo(3, false)));
     }
 
     #[test]
     fn start_todo_dialog() {
-        let mut app = todo_app();
+        let mut app = board_app();
         app.on_key(key('T'));
         app.open_todo_dialog(1, true, vec!["claude".into(), "codex".into()]);
         let Some(Dialog::New(d)) = &app.dialog else {
             panic!("no dialog")
         };
         let spec = d.spec().unwrap();
-        assert_eq!(spec.prompt.as_deref(), Some("add expired-token test"));
+        assert_eq!(
+            spec.prompt.as_deref(),
+            Some("add expired-token test\n\nin auth.test.ts\nuse the fake clock")
+        );
         assert_eq!(spec.name.as_deref(), Some("add expired-token test"));
         assert_eq!(spec.cwd, Path::new("/nonexistent/hevy"));
         assert_eq!(spec.todo, Some(1));
         assert!(spec.worktree);
         insta::assert_snapshot!(draw(&app, 90, 24));
+        // A card without a project starts in the current project's folder.
+        app.open_todo_dialog(6, false, vec!["claude".into()]);
+        let Some(Dialog::New(d)) = &app.dialog else {
+            panic!("no dialog")
+        };
+        assert_eq!(d.spec().unwrap().cwd, Path::new("/nonexistent/hevy"));
     }
 }

@@ -310,39 +310,43 @@ with the name I want.
   kill them with one confirm. A worktree with uncommitted changes survives a bulk kill and
   I'm told why.
 
-### M9 — to-do list
-A to-do list per project, and starting an agent on a to-do with one click.
+### M9 — the board
+A Trello-like board in its own tab: cards I can keep for myself or start an agent on.
 
 ```
-│ hevy                    ▾ │
-│  TO DO (3)                │
-│   ○ add expired-token test│
-│   ● fix login redirect  ▸ fix-login     (in progress)
-│   ◐ bump RN to 0.80     ▸ bump-rn       (to review)
-│  ! migrate-db     claude  │
-│  ● fix-login      claude  │
+ [Sessions | Board 6]   All · hevy · website · No project
+ ┌ To do (3) ──────────┐ ┌ In progress (1) ────┐ ┌ To review (1) ──────┐ ┌ Done (2) ──┐
+ │ add expired-token   │ │ fix login redirect  │ │ bump RN to 0.80     │ │ ~~renew~~  │
+ │ test   [hevy]       │ │ [hevy] ● fix-login  │ │ [hevy] ◐ bump-rn    │ │            │
+ │ call the accountant │ │                     │ │                     │ │            │
+ │ + Add a card        │ │ + Add a card        │ │ + Add a card        │ │            │
 ```
 
-- Each project has its own list, stored in harness's database (nothing is written into the
-  repo). In the app it's a collapsible "To do" heading at the top of the project; clicking
-  it opens the list on the right. In the dashboard, `T` opens the current project's list.
-- Add (a text box / `a`), edit (double-click / `e`), reorder (drag / `K`/`J`), delete
-  (⌫ / `x`, no confirm), and tick done (checkbox / `Space`). Done items fold into a "Done"
-  section that can be cleared.
-- **Start:** a ▶ button (dashboard: `Enter`) opens the usual new-session dialog with the
-  to-do's text as the first prompt (tool, model, folder, "in a new worktree" all as usual).
-  The session is named after the to-do and linked to it.
-- **Linked state, shown on the to-do:** *open* → *in progress* (its session is running or
-  waiting for me) → *to review* (its session finished) → *done* (I ticked it). Clicking the
-  linked session's name jumps to it. If the session is killed before I tick the to-do, the
-  to-do goes back to *open* (and can be started again).
-- `harness todo add "<text>"`, `harness todo ls` and `harness todo done <n>` work on the
-  current folder's project, so scripts (and M12's boss) can use the list.
-- The dashboard and the app show the same list live, like sessions.
-- **Accept:** I add three to-dos in the app, start one in a worktree, and watch it go *in
-  progress* → *to review* when the agent finishes; I tick it off. I add one from the command
-  line and it appears in the app and the dashboard within a second. Killing a started to-do's
-  session puts it back to *open*.
+- One board for everything, stored in harness's database (nothing is written into a repo).
+  In the app it's a **Board** tab next to Sessions (⌘B); in the dashboard, `T`.
+- A **card** has a title, optional notes (several lines) and an optional **project tag**
+  (any folder: a project with sessions, or one picked with Choose…). Cards without a tag are
+  just for me. The board can be filtered to one project, or to cards without a project.
+- Four columns: **To do**, **In progress**, **To review**, **Done**. Add a card in any
+  column ("+ Add a card" / `a`), edit it (click / `e`), drag it within or between columns
+  (`K`/`J`, `H`/`L`), mark it done (Space), delete it (⌫ / `x`, no confirm). Done cards
+  can be cleared.
+- **Start:** ▶ on a card (dashboard: `Enter`) opens the usual new-session dialog with the
+  card's title and notes as the first prompt, in its project's folder (tool, model, folder,
+  "in a new worktree" as usual). The session is named after the card and linked to it; the
+  card shows the agent's name and what it's doing, and clicking it jumps to the agent.
+- **A card with an agent moves by itself:** to *In progress* when the agent starts working
+  (or works again), to *To review* when it finishes. I can still drag it anywhere; it moves
+  again only at the agent's next step. Done cards stay done. If the agent is killed before
+  the card is done, the card goes back to *To do* (and can be started again).
+- `harness todo add "<title>"` (tagged with the current folder's project, `--personal` for
+  none), `harness todo ls` and `harness todo done <n>` / `move <n> <column>`, so scripts
+  (and M12's boss) can use the board.
+- The dashboard and the app show the same board live, like sessions.
+- **Accept:** I add cards in the app, some tagged with a project and some not, start one in
+  a worktree and watch it move to *In progress*, then *To review* when the agent finishes;
+  I drag it to *Done*. I add one from the command line and it appears in the app and the
+  dashboard within a second. Killing a started card's agent puts it back in *To do*.
 
 ### M10 — the list as an inbox
 See what each agent did, and answer simple questions, without opening it.
@@ -378,38 +382,38 @@ Finish what a worktree session did: look at it, then merge it, open a PR, or thr
   Hidden if `gh` isn't installed or the repo has no GitHub remote.
 - **Discard:** kills the session and deletes its worktree **and** branch, after a confirm
   that says how many files and commits will be thrown away.
-- After a merge, the session is offered for Clean up (M8); a linked to-do (M9) is marked
-  done on merge or PR.
+- After a merge, the session is offered for Clean up (M8); a linked card (M9) moves
+  to Done on merge or PR.
 - **Accept:** a fake agent edits two files in a worktree; I see both diffs, merge, and the
   changes are in my main folder. Another one I discard, and its worktree and branch are gone.
   Merging while my main folder has uncommitted changes is refused and nothing changes.
 
 ### M12 — the boss
 An agent that runs the others. It's a normal Claude Code session that harness gives extra
-tools, so I can say "start these three to-dos in parallel and tell me when they're done".
+tools, so I can say "start these three cards in parallel and tell me when they're done".
 
 - **The tools** (a small local MCP server harness starts for it, over stdio, no network):
   list sessions (with status and M10 summary), read a session's screen and recent history,
   send a session a message, start a session (tool, folder, prompt, worktree), wait until
-  sessions are done or waiting, and read / add / update the project's to-dos.
+  sessions are done or waiting, and read / add / update / move the board's cards.
 - **Starting one:** "New boss" (app) / `b` (dashboard) starts Claude Code in the project
   with those tools added at launch (never by editing my config). It's listed at the top of
   the project with a `★` instead of a status dot, and works like any session (type into it,
   rename, kill, notifications). It can see every session in every project; it starts new
   ones in its own project unless I name another folder.
 - **How much it may do**, chosen when starting it and shown in its header (changeable):
-  - *Watch* — only look (list, read, wait, read to-dos).
-  - *Ask* (default) — may also send messages, start sessions and change to-dos, but each
+  - *Watch* — only look (list, read, wait, read cards).
+  - *Ask* (default) — may also send messages, start sessions and change cards, but each
     such action shows me "Boss wants to … — Allow / Deny" (in the app and the dashboard,
     plus a notification), and waits for my answer.
   - *Act* — does those without asking.
   - It never kills sessions, deletes worktrees, merges or opens PRs.
 - Sessions it started are marked "by boss", and what it sends a session appears in that
   session like a typed prompt, so I can always see what it told whom.
-- **Accept:** in a project with three to-dos I tell a boss in *Ask* mode "start the three
-  to-dos in parallel worktrees and tell me when they're all done". I'm asked three times,
-  three sessions start (linked to the to-dos), and when they finish the boss reports what
-  each did and the to-dos show *to review*. A boss in *Watch* mode asked the same explains it
+- **Accept:** in a project with three cards I tell a boss in *Ask* mode "start the three
+  cards in parallel worktrees and tell me when they're all done". I'm asked three times,
+  three sessions start (linked to the cards), and when they finish the boss reports what
+  each did and the cards are in *To review*. A boss in *Watch* mode asked the same explains it
   isn't allowed. Tests drive the boss tools directly with the fake agent; no real AI CLI.
 
 ### Later / maybe

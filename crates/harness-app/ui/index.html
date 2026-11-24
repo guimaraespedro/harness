@@ -11,6 +11,12 @@
   <div id="app">
     <aside id="sidebar">
       <div class="drag" data-tauri-drag-region></div>
+      <div class="tabs-row">
+        <div class="tabs" role="tablist">
+          <button class="tab on" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
+          <button class="tab" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
+        </div>
+      </div>
       <div id="filter-row">
         <input id="filter" type="search" placeholder="Filter sessions" spellcheck="false" autocomplete="off">
       </div>
@@ -49,20 +55,6 @@
         <div id="mcp-table"></div>
       </section>
 
-      <section id="todo-page" hidden>
-        <div class="mcp-head">
-          <h1 id="todo-title"></h1>
-          <span id="todo-summary"></span>
-          <span class="spacer"></span>
-          <button id="todo-close" title="Back to the session (Esc)">Close</button>
-        </div>
-        <div id="todo-add-row">
-          <input id="todo-add" placeholder="Add a to-do, then press Return" spellcheck="false" autocomplete="off">
-        </div>
-        <div id="todo-list" tabindex="0"></div>
-        <p class="todo-help">▶ Start opens a new session with the to-do as its first prompt. Drag to reorder, double-click to edit, ⌫ deletes.</p>
-      </section>
-
       <section id="empty" hidden>
         <div class="empty-box">
           <h1>No sessions yet</h1>
@@ -71,7 +63,36 @@
         </div>
       </section>
     </main>
+
+    <section id="board-page" hidden>
+      <header class="board-head" data-tauri-drag-region>
+        <div class="tabs" role="tablist">
+          <button class="tab" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
+          <button class="tab on" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
+        </div>
+        <div id="board-filters" data-tauri-drag-region></div>
+      </header>
+      <div id="board-cols" tabindex="0"></div>
+    </section>
   </div>
+
+  <dialog id="card-dialog">
+    <form id="card-form" method="dialog">
+      <h2 id="card-heading">Card</h2>
+      <label>Title <input id="card-title" spellcheck="false" autocomplete="off"></label>
+      <label>Notes <textarea id="card-notes" rows="5" placeholder="Optional: more details for you, or for the agent (sent with the title when you start one)"></textarea></label>
+      <label>Project <select id="card-project"></select></label>
+      <p id="card-agent" class="note"></p>
+      <p id="card-error" class="error"></p>
+      <div class="buttons">
+        <button type="button" id="card-delete" class="danger">Delete</button>
+        <span class="spacer"></span>
+        <button type="button" id="card-start" title="Start an agent on this card">▶ Start agent</button>
+        <button type="button" id="card-cancel">Cancel</button>
+        <button type="submit" id="card-save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="new-dialog">
     <form id="new-form" method="dialog">

@@ -743,6 +743,8 @@ increasing precedence. Nothing outside the adapters knows these paths.
 
 ## M9
 
+(The list below was replaced by the board: see "M9 rework" after it.)
+
 ### Storage and protocol
 - To-dos live in a `todos` table in `~/.harness/harness.db` (schema version 4), keyed by
   the **project root** (`listing::project_root`: the git repository, a worktree counting
@@ -805,3 +807,73 @@ increasing precedence. Nothing outside the adapters knows these paths.
   `target/appcheck`, fake agents, JS in the page, PNG screenshots). It writes each file
   under a temporary name and renames it: the app used to pick up half-written scripts.
   See VALIDATION.md.
+
+
+## M9 rework: the board
+
+The owner tried the per-project list and asked for "something like a Trello list in another
+tab", with cards that can start an agent but can also just be notes to self, tagged with a
+project ("just a tag is ok").
+
+### Shape
+- **One board, four fixed columns**: To do, In progress, To review, Done. Not lists the
+  user creates and names (Trello-style custom lists): the agent moves cards between
+  In progress and To review, which needs columns with a known meaning. Custom columns can
+  come later if wanted.
+- **The project is an optional tag**: a folder path (shown by its name, with a colour picked
+  from the path so it's the same everywhere). Any folder can be chosen; it doesn't have to
+  have sessions. No tag = a card for yourself.
+- Cards have a **title** (one line) and **notes** (several lines). Starting an agent sends
+  `title`, a blank line, then the notes, as the first prompt. In the dashboard the notes
+  field is one line; line breaks show as `↵` and you can type `↵` for one.
+- Code and protocol keep the old names (`Todo`, `TodoOp`, `Request::Todos`,
+  `harness todo`): only what people see says "card" and "board".
+
+### How cards move
+- A card started on an agent goes to In progress. The daemon checks linked cards every
+  250 ms and moves one **only when what its agent does changes** (working ↔ finished),
+  remembering the last step on the card (`agent`). So a card you drag elsewhere stays there
+  until the agent's next step, and Done cards never move by themselves.
+- "Working" and "finished" use the M9 rules (`session_step`, formerly `todo_state`):
+  working = running or waiting for you, or just started; finished = finished its turn,
+  exited, or stopped by a daemon restart.
+- Killing the agent of a card that isn't done sends it back to the **end of To do**, unlinked.
+- Moving a card into Done records when (`done_at`); Space / `harness todo done` puts it at
+  the **top** of Done, a drag puts it where it's dropped. Not done again → end of To do.
+- **Clear** (Done column) deletes the done cards currently shown (so with a project filter,
+  only that project's). No confirm, like before.
+
+### Storage
+- Schema version 5 rebuilds the `todos` table: `project` may be empty, new `notes`, `col`
+  (`todo`/`doing`/`review`/`done`) and `agent`; `done` is gone (it's `col = 'done'`).
+  Old to-dos are kept: ticked ones go to Done, started ones to In progress, the rest to
+  To do. Positions are per column, across the whole board.
+- Moves carry `before` (a card id, or none for the end) rather than an index, so moving
+  works the same when only one project's cards are shown.
+
+### The app
+- **Sessions | Board** tabs at the top of the sidebar (and of the board). The board covers
+  the whole window, sidebar included, to give the columns room; ⌘B toggles it (View menu).
+- The per-project TO DO section in the sidebar is gone; projects that only have cards aren't
+  listed in the sidebar, but are offered in the new-session dialog and the card's Project
+  list.
+- Clicking a card opens it (title, notes, project, Delete, ▶ Start agent); ▶ Start also
+  shows on a card when the pointer is over it. The tab's number is the cards not done, in
+  yellow when some are in To review.
+- The board filter (All / a project / No project) lives in the Rust side's state, like the
+  sidebar filter.
+
+### The dashboard
+- `T` shows the four columns side by side, each card as its title plus a line with its
+  project and agent (the agent's status is the card's mark: ● working, ! needs you, ◐ / ○
+  finished). Keys: arrows / `hjkl` select, `H`/`L` (or Shift-←/→) move to another column,
+  `K`/`J` (or Shift-↑/↓) reorder, `p`/`P` cycle the project filter, the rest as before.
+- `a` adds in the selected column, tagged with the filtered project.
+- The project tabs no longer include projects that only have cards.
+
+### Command line
+- `harness todo add` tags the card with the current folder's project unless `--personal`;
+  `--notes`, `--column` too. Cards are referred to by their **number** (`#12`, the card's
+  id, stable), not by position: `done <n>…`, `move <n> <column>`. `ls` shows the whole
+  board by column (`--here`: this project's cards only; at most 5 done cards are listed).
+
