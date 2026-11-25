@@ -35,9 +35,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 #app { display: flex; height: 100vh; }
 
 /* ---- sidebar ---- */
-#sidebar { width: 290px; min-width: 290px; background: var(--sidebar); border-right: 1px solid var(--line);
+#sidebar { width: 310px; min-width: 310px; background: var(--sidebar); border-right: 1px solid var(--line);
   display: flex; flex-direction: column; }
-#sidebar .drag { height: 38px; flex: none; }
 #filter-row { padding: 0 10px 8px; }
 #filter { width: 100%; }
 #list { flex: 1; overflow-y: auto; padding-bottom: 8px; }
@@ -165,7 +164,10 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
 .error:empty { display: none; }
 
 /* ---- tabs: Sessions | Board ---- */
-.tabs-row { padding: 0 10px 8px; }
+/* Same place as on the board page (.board-head): right of the window buttons, same row. */
+.tabs-row { height: 48px; flex: none; display: flex; align-items: center; padding: 0 16px 0 84px;
+  border-bottom: 1px solid transparent; }
+.tabs-row .tabs, .board-head .tabs { flex: none; width: 210px; }
 .tabs { display: flex; gap: 2px; background: #12151a; border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
 .tab { flex: 1; background: transparent; border: none; border-radius: 6px; padding: 3px 12px; color: var(--dim);
   white-space: nowrap; }
@@ -178,7 +180,6 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
 #board-page { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; z-index: 5; }
 .board-head { height: 48px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 16px 0 84px;
   border-bottom: 1px solid var(--line); }
-.board-head .tabs { flex: none; width: 210px; }
 #board-filters { flex: 1; display: flex; gap: 6px; align-items: center; overflow: hidden; }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px;
   background: transparent; border: 1px solid #3a414d; color: var(--dim); white-space: nowrap; }
