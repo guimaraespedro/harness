@@ -348,30 +348,33 @@ A Trello-like board in its own tab: cards I can keep for myself or start an agen
   I drag it to *Done*. I add one from the command line and it appears in the app and the
   dashboard within a second. Killing a started card's agent puts it back in *To do*.
 
-### M10 — the list as an inbox
-See what each agent did, and answer simple questions, without opening it.
+### M10 — catch up
+Find out what the open sessions did without reading each one's terminal.
 
-- **One-line summary** under each session's name (dim, cut to one line): the last thing the
-  agent said when it finished, or the question it's asking when it's waiting for me. It
-  comes from what the tool already reports (its hooks or its own saved conversation), never
-  from calling a model. Tools that don't report it show no line. Terminals show their last
-  command.
-- **Quick replies:** when a waiting agent shows a numbered choice (e.g. Claude's "1. Yes /
-  2. Yes, and don't ask again / 3. No"), the list shows those choices as small buttons under
-  it (dashboard: the choices with their numbers, and `1`–`9` on that row sends one). Only
-  shown when the adapter is sure it read the choices right; otherwise nothing is shown and I
-  open the session as today. A "Reply…" box (dashboard: `R`) sends a short line of text +
-  Enter to any waiting agent.
-- Replying marks the session seen; it goes back to running as usual.
+- **Summarize** (app: a "Summarize" button above the session list and in a session's
+  header; dashboard: `S` for the project, `s` for the selected session): a short summary per
+  session — what it was asked, what it did, where it is now, and whether it needs me (a
+  question, an error, a choice to make). For the whole project it's one panel with a few
+  lines per session, newest activity first; clicking a session's name opens it.
+- Written by the agent CLI I already use, run once in the background without a terminal
+  (Claude Code: `claude -p`, through its adapter; the tool is a setting, Claude Code by
+  default), from the session's recent history: the agent's own saved conversation when the
+  adapter can read it, else the end of its scrollback. Never calls a model API directly and
+  never types into the session being summarized.
+- Only when I press the button (it costs tokens). Shows "Summarizing…" per session, and
+  each summary comes in as it's ready. A summary is kept until the session prints something
+  new, so pressing again only redoes the ones that changed. Terminals are summarized too
+  (the commands run and how they ended). If the CLI isn't installed or fails, that session
+  shows why, and the others still work.
 - **Resizable left pane (app):** drag the line between the list and the terminal to make
   the list wider or narrower. It can't get narrower than the Sessions/Board tabs need, nor
   wider than half the window; the width is remembered after quitting. Double-clicking the
   line puts it back to the default.
-- **Accept:** with three Claude sessions working, I can tell from the list alone what each
-  one finished with. One asks to run a command; I press "Yes" in the list without opening it
-  and it carries on. A fake-agent test covers a choice that doesn't look like a menu
-  (nothing shown). I drag the left pane wider, quit and reopen the app, and it's still that
-  wide.
+- **Accept:** with three agents in a project (one finished, one asking a question, one
+  still working), I press Summarize and, without opening any of them, can tell what each
+  did and that one is waiting for my answer. Pressing again right away is instant. Tests use
+  the fake agent as the summarizing CLI too. I drag the left pane wider, quit and reopen the
+  app, and it's still that wide.
 
 ### M11 — review a worktree
 Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.
@@ -398,7 +401,7 @@ An agent that runs the others. It's a normal Claude Code session that harness gi
 tools, so I can say "start these three cards in parallel and tell me when they're done".
 
 - **The tools** (a small local MCP server harness starts for it, over stdio, no network):
-  list sessions (with status and M10 summary), read a session's screen and recent history,
+  list sessions (with status), summarize sessions (M10), read a session's screen and recent history,
   send a session a message, start a session (tool, folder, prompt, worktree), wait until
   sessions are done or waiting, and read / add / update / move the board's cards.
 - **Starting one:** "New boss" (app) / `b` (dashboard) starts Claude Code in the project

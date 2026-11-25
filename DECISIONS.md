@@ -877,3 +877,10 @@ project ("just a tag is ok").
   id, stable), not by position: `done <n>…`, `move <n> <column>`. `ls` shows the whole
   board by column (`--here`: this project's cards only; at most 5 done cards are listed).
 
+## M10 replanned: catch up instead of the inbox
+- The owner dropped the inbox (one-line summary under each session, quick-reply buttons):
+  not worth it for now. M10 is now an on-demand **Summarize** of the open sessions, plus the
+  resizable left pane.
+- Summaries are written by the owner's own agent CLI run headless (Claude Code `claude -p`
+  by default), which fits "we wrap the existing CLIs"; harness still never calls a model API.
+  Only on a button press, because it costs tokens; cached until the session prints more.

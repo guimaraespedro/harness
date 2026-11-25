@@ -134,15 +134,14 @@ Rework (after trying it): the owner wanted a Trello-like board instead of a list
 
 ## M10
 
-> Read SPEC.md and CLAUDE.md. M0–M9 are done. Build milestone M10: the one-line summary per
-> session and quick replies. Each adapter supplies the summary from what its CLI already
-> reports (look up the current Claude Code hook payloads and Codex notify payload; note what
-> you find in DECISIONS.md); never call a model. Reading the numbered choices of a waiting
-> agent lives in its adapter and must return nothing unless it's sure. Add the reply buttons
-> and "Reply…" box in the app, and the summary line, `1`–`9` and `R` in the dashboard. Teach
-> the fake agent to show a permission menu so tests cover it, plus a look-alike that must not
-> be detected. In the app, make the left pane resizable by dragging its edge (limits and
-> remembering as in SPEC.md). Update TRY-IT.md for M10 and commit.
+> Read SPEC.md and CLAUDE.md. M0–M9 are done. Build milestone M10: Summarize (per session
+> and per project) and the resizable left pane. The summary is written by the user's agent
+> CLI run headless through its adapter (look up the current `claude -p` flags and where
+> Claude Code saves its conversation; note what you find in DECISIONS.md); never a model API,
+> never the real CLI in tests — teach the fake agent a headless summarize mode. Cache each
+> summary until the session prints something new. App: the Summarize button, panel and
+> session-header button, and the draggable pane edge (limits and remembering as in SPEC.md).
+> Dashboard: `S` and `s`. Update TRY-IT.md for M10 and commit.
 
 ## M11
 
