@@ -363,10 +363,15 @@ See what each agent did, and answer simple questions, without opening it.
   open the session as today. A "Reply…" box (dashboard: `R`) sends a short line of text +
   Enter to any waiting agent.
 - Replying marks the session seen; it goes back to running as usual.
+- **Resizable left pane (app):** drag the line between the list and the terminal to make
+  the list wider or narrower. It can't get narrower than the Sessions/Board tabs need, nor
+  wider than half the window; the width is remembered after quitting. Double-clicking the
+  line puts it back to the default.
 - **Accept:** with three Claude sessions working, I can tell from the list alone what each
   one finished with. One asks to run a command; I press "Yes" in the list without opening it
   and it carries on. A fake-agent test covers a choice that doesn't look like a menu
-  (nothing shown).
+  (nothing shown). I drag the left pane wider, quit and reopen the app, and it's still that
+  wide.
 
 ### M11 — review a worktree
 Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.

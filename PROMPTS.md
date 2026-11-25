@@ -141,7 +141,8 @@ Rework (after trying it): the owner wanted a Trello-like board instead of a list
 > agent lives in its adapter and must return nothing unless it's sure. Add the reply buttons
 > and "Reply…" box in the app, and the summary line, `1`–`9` and `R` in the dashboard. Teach
 > the fake agent to show a permission menu so tests cover it, plus a look-alike that must not
-> be detected. Update TRY-IT.md for M10 and commit.
+> be detected. In the app, make the left pane resizable by dragging its edge (limits and
+> remembering as in SPEC.md). Update TRY-IT.md for M10 and commit.
 
 ## M11
 
