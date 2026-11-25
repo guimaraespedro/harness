@@ -2,7 +2,8 @@
 //! crate reads from the same file).
 //!
 //! ```json
-//! { "notifications": { "bell": true, "os": true }, "enter": "pane" }
+//! { "notifications": { "bell": true, "os": true }, "enter": "pane",
+//!   "summarize": { "tool": "claude", "model": "haiku" } }
 //! ```
 
 use serde::Deserialize;
@@ -15,6 +16,34 @@ pub struct Settings {
     /// What `Enter` on a session in the dashboard does.
     #[serde(default)]
     pub enter: EnterOpens,
+    /// Which CLI writes session summaries (M10).
+    #[serde(default)]
+    pub summarize: SummarizeSettings,
+}
+
+/// `"summarize": { "tool": "claude", "model": "haiku" }`: the agent CLI that writes
+/// session summaries (run headless through its adapter), and optionally its model.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SummarizeSettings {
+    #[serde(default = "claude")]
+    pub tool: String,
+    /// The CLI's own model name; `None` = its default.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn claude() -> String {
+    "claude".into()
+}
+
+impl Default for SummarizeSettings {
+    fn default() -> Self {
+        Self {
+            tool: claude(),
+            model: None,
+        }
+    }
 }
 
 /// Where `Enter` on a session takes you.
@@ -96,6 +125,19 @@ mod tests {
         assert!(Settings::load(&f).is_err());
         std::fs::write(&f, r#"{"notifications":{"sound":false}}"#).unwrap();
         assert!(Settings::load(&f).is_err());
+        assert_eq!(
+            Settings::load(&f.with_extension("none"))
+                .unwrap()
+                .summarize
+                .tool,
+            "claude"
+        );
+        std::fs::write(&f, r#"{"summarize":{"model":"haiku"}}"#).unwrap();
+        let s = Settings::load(&f).unwrap().summarize;
+        assert_eq!(
+            (s.tool.as_str(), s.model.as_deref()),
+            ("claude", Some("haiku"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

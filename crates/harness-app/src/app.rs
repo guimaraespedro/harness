@@ -2,6 +2,7 @@
 //! background threads that follow the daemon, menus, the Dock badge and window handling.
 
 use crate::bridge::Bridge;
+use crate::catchup::{panel_view, Panel, PanelView, UiState};
 use crate::env::{agent_env, fallback_env, login_shell_env, mac_locale, user_shell};
 use crate::model::{board_view, mcp_bar, BoardView, ListState, ListView, McpBar};
 use crate::notify::{self, Notifier};
@@ -9,7 +10,8 @@ use harness_client::{client_env, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
 use harness_core::{
-    BoardFilter, McpReport, Request, ScreenSnapshot, SessionInfo, Todo, TodoOp, TERMINAL_TOOL,
+    BoardFilter, McpReport, Request, ScreenSnapshot, SessionInfo, SessionSummary, Todo, TodoOp,
+    TERMINAL_TOOL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -48,6 +50,8 @@ pub struct Model {
     pub mcp_bar: Option<McpBar>,
     pub daemon: DaemonView,
     pub filter: String,
+    /// The summary panel (Summarize), if open.
+    pub catch_up: Option<PanelView>,
 }
 
 pub struct Shared {
@@ -59,6 +63,9 @@ pub struct Shared {
     list: Mutex<ListState>,
     sessions: Mutex<Vec<SessionInfo>>,
     todos: Mutex<Vec<Todo>>,
+    /// The open summary panel, and the summaries the daemon sent for it.
+    panel: Mutex<Option<Panel>>,
+    summaries: Mutex<HashMap<String, SessionSummary>>,
     mcp: Mutex<Option<McpReport>>,
     daemon: Mutex<DaemonView>,
     /// The live attach stream of the session in the terminal view.
@@ -84,6 +91,8 @@ impl Shared {
             list: Mutex::new(ListState::new(home)),
             sessions: Mutex::new(Vec::new()),
             todos: Mutex::new(Vec::new()),
+            panel: Mutex::new(None),
+            summaries: Mutex::new(HashMap::new()),
             mcp: Mutex::new(None),
             daemon: Mutex::new(DaemonView::Starting),
             bridge: Mutex::new(None),
@@ -139,12 +148,16 @@ impl Shared {
             .as_ref()
             .and_then(|id| sessions.iter().find(|s| &s.id == id));
         let mcp = lock(&self.mcp);
+        let catch_up = lock(&self.panel)
+            .as_ref()
+            .map(|p| panel_view(p, &sessions, &lock(&self.summaries), now_secs()));
         Model {
             mcp_bar: mcp_bar(mcp.as_ref(), current),
             list: view,
             board,
             daemon: lock(&self.daemon).clone(),
             filter: list.filter.clone(),
+            catch_up,
         }
     }
 
@@ -169,6 +182,27 @@ impl Shared {
         }
     }
 
+    fn set_summaries(&self, summaries: Vec<SessionSummary>) {
+        let mut map = lock(&self.summaries);
+        for s in summaries {
+            map.insert(s.session.clone(), s);
+        }
+    }
+
+    /// Open the summary panel on `panel` and (re)write the summaries that need it.
+    fn summarize(&self, panel: Panel) -> Result<(), String> {
+        let ids = panel.ids.clone();
+        *lock(&self.panel) = Some(panel);
+        self.publish();
+        let summaries = self
+            .client()?
+            .summarize(&ids, true, self.agent_env())
+            .map_err(err)?;
+        self.set_summaries(summaries);
+        self.publish();
+        Ok(())
+    }
+
     /// Fetch the session list now (after a change made from the app).
     fn refresh(&self) {
         if let Ok(client) = self.client() {
@@ -186,6 +220,12 @@ impl Shared {
     fn poll_once(&self, client: &Client, with_mcp: bool) {
         if let Ok(t) = client.todos() {
             *lock(&self.todos) = t;
+        }
+        let open = lock(&self.panel).as_ref().map(|p| p.ids.clone());
+        if let Some(ids) = open {
+            if let Ok(s) = client.summarize(&ids, false, BTreeMap::new()) {
+                self.set_summaries(s);
+            }
         }
         match client.sessions() {
             Ok(s) => {
@@ -774,6 +814,82 @@ fn session_menu(
     menu.popup(window).map_err(|e| e.to_string())
 }
 
+/// "Summarize" above the list: every session shown in the selected session's project.
+#[tauri::command]
+async fn summarize_project(state: St<'_>) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let sessions = lock(&shared.sessions).clone();
+        let (root, filter) = {
+            let mut list = lock(&shared.list);
+            let root = list
+                .selected
+                .clone()
+                .and_then(|id| sessions.iter().find(|s| s.id == id).map(|s| s.cwd.clone()))
+                .map(|cwd| list.root_of(&cwd));
+            (root, list.filter.clone())
+        };
+        let panel = root
+            .and_then(|r| Panel::project(&sessions, &r, &filter))
+            .ok_or_else(|| "There are no sessions to summarize.".to_string())?;
+        shared.summarize(panel)
+    })
+    .await
+}
+
+/// "Summarize" in a session's header: just that one.
+#[tauri::command]
+async fn summarize_session(state: St<'_>, id: String) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let s = lock(&shared.sessions).iter().find(|s| s.id == id).cloned();
+        let s = s.ok_or_else(|| "That session is gone.".to_string())?;
+        shared.summarize(Panel::session(&s))
+    })
+    .await
+}
+
+/// "Summarize again" in the panel: redo the ones that changed.
+#[tauri::command]
+async fn summarize_again(state: St<'_>) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let panel = lock(&shared.panel).clone();
+        match panel {
+            Some(p) => shared.summarize(p),
+            None => Ok(()),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+fn close_catch_up(state: St<'_>) {
+    *lock(&state.panel) = None;
+    state.publish();
+}
+
+/// What the app remembers between runs (the list's width).
+#[tauri::command]
+fn ui_state(state: St<'_>) -> UiState {
+    UiState::load(&state.paths.home)
+}
+
+/// The list's width for a `window`-wide window when it's `saved` wide (or the default),
+/// given what the tabs need (`min`).
+#[tauri::command]
+fn sidebar_width(saved: Option<f64>, min: f64, window: f64) -> f64 {
+    crate::catchup::sidebar_width(saved, min, window)
+}
+
+/// Remember the list's width (`None`: back to the default).
+#[tauri::command]
+fn set_sidebar_width(state: St<'_>, width: Option<f64>) -> Result<(), String> {
+    let mut ui = UiState::load(&state.paths.home);
+    ui.sidebar_width = width.map(f64::round);
+    ui.save(&state.paths.home).map_err(err)
+}
+
 #[tauri::command]
 fn open_url(url: String) {
     if url.starts_with("https://") || url.starts_with("http://") {
@@ -839,6 +955,17 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("board", "Board", Some("CmdOrCtrl+B"))?)
         .item(&item("mcp", "MCP Servers", Some("CmdOrCtrl+M"))?)
         .separator()
+        .item(&item(
+            "summarize_project",
+            "Summarize Project",
+            Some("CmdOrCtrl+Shift+S"),
+        )?)
+        .item(&item(
+            "summarize_session",
+            "Summarize Session",
+            Some("CmdOrCtrl+Alt+S"),
+        )?)
+        .separator()
         .item(&item("prev", "Previous Session", Some("CmdOrCtrl+Up"))?)
         .item(&item("next", "Next Session", Some("CmdOrCtrl+Down"))?)
         .separator()
@@ -901,6 +1028,13 @@ pub fn run() {
             session_menu,
             open_url,
             start_daemon,
+            summarize_project,
+            summarize_session,
+            summarize_again,
+            close_catch_up,
+            ui_state,
+            sidebar_width,
+            set_sidebar_width,
         ])
         .setup({
             let shared = Arc::clone(&shared);

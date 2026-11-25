@@ -3,6 +3,7 @@
 
 pub mod attach;
 pub mod board;
+pub mod catchup;
 pub mod dashboard;
 pub mod dialog;
 pub mod keys;

@@ -8,6 +8,7 @@
 
 use crate::mcp::McpReport;
 use crate::session::{ScreenSnapshot, SessionInfo};
+use crate::summary::SessionSummary;
 use crate::todo::{Todo, TodoOp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -108,6 +109,17 @@ pub enum Request {
         #[serde(default)]
         refresh: bool,
     },
+    /// Session summaries (M10). With `start`, (re)write the ones that are missing or whose
+    /// session printed something since, in the background with the summarizing CLI (in
+    /// `env`); unchanged ones are answered from the cache. Without, just report where each
+    /// is. Answers `Response::Summaries`, one per id found.
+    Summarize {
+        ids: Vec<String>,
+        #[serde(default)]
+        start: bool,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
     /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
     /// With `notifications`, this client shows "needs you" notifications itself (the Mac
     /// app): the daemon doesn't show its own while such a watch is open.
@@ -162,6 +174,9 @@ pub enum Response {
     },
     Screen {
         screen: ScreenSnapshot,
+    },
+    Summaries {
+        summaries: Vec<SessionSummary>,
     },
     Ok,
     Error {

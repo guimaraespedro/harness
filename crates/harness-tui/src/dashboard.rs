@@ -6,6 +6,7 @@
 //! with ratatui's `TestBackend`; [`run`] is the interactive loop around it.
 
 use crate::board::{self as board_screen, BoardView};
+use crate::catchup::{self, CatchUpView};
 use crate::dialog::{
     tilde, CardDialog, Dialog, DialogResult, KillItem, NewDialog, NewSessionSpec, ProjectChoice,
     TextField,
@@ -18,8 +19,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use harness_core::config::EnterOpens;
 use harness_core::todo::{board_projects, can_start, linked_session};
 use harness_core::{
-    format_age, BoardFilter, Column, McpReport, ScreenSnapshot, SessionInfo, SessionState, Status,
-    Todo, TodoOp, TERMINAL_TOOL,
+    format_age, BoardFilter, Column, McpReport, ScreenSnapshot, SessionInfo, SessionState,
+    SessionSummary, Status, Todo, TodoOp, TERMINAL_TOOL,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -78,6 +79,9 @@ pub trait DaemonApi {
     fn todos(&self) -> anyhow::Result<Vec<Todo>>;
     /// Change the board; returns the card added or changed.
     fn todo(&self, op: TodoOp) -> anyhow::Result<Option<Todo>>;
+    /// Session summaries; `start` (re)writes the missing and changed ones in the
+    /// background.
+    fn summarize(&self, ids: &[String], start: bool) -> anyhow::Result<Vec<SessionSummary>>;
 }
 
 pub use harness_core::listing::project_root;
@@ -98,12 +102,16 @@ pub enum View {
     Mcp(McpView),
     /// `T`: the board (where on it: [`App::board`]).
     Board,
+    /// `S` / `s`: catch up on what sessions did.
+    CatchUp(CatchUpView),
 }
 
 pub struct App {
     pub sessions: Vec<SessionInfo>,
     /// Every card on the board.
     pub todos: Vec<Todo>,
+    /// Session summaries the catch-up screen shows, by session id.
+    pub summaries: HashMap<String, SessionSummary>,
     /// Where the user is on the board (kept when leaving it).
     pub board: BoardView,
     /// Root of the selected project tab.
@@ -177,6 +185,8 @@ pub enum Action {
     StartTodo(i64, bool),
     /// Change the board.
     Todo(Vec<TodoOp>),
+    /// (Re)write these sessions' summaries.
+    Summarize(Vec<String>),
 }
 
 impl App {
@@ -186,6 +196,7 @@ impl App {
         Self {
             sessions: Vec::new(),
             todos: Vec::new(),
+            summaries: HashMap::new(),
             board: BoardView::default(),
             project: Some(project_root(start_dir)),
             selected: None,
@@ -536,6 +547,10 @@ impl App {
             self.board = view;
             return action;
         }
+        if let View::CatchUp(view) = &self.view {
+            let mut view = view.clone();
+            return self.on_catch_up_key(&mut view, key);
+        }
         if let View::Mcp(view) = &self.view {
             let mut view = view.clone();
             let back = self.on_mcp_key(&mut view, key);
@@ -674,6 +689,8 @@ impl App {
                 self.open_board();
                 Action::None
             }
+            KeyCode::Char('S') => self.open_catch_up(false),
+            KeyCode::Char('s') => self.open_catch_up(true),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1);
                 Action::None
@@ -740,6 +757,77 @@ impl App {
         if self.selected_visible().is_none() {
             self.selected = self.visible().first().map(|s| s.id.clone());
             self.preview = None;
+        }
+    }
+
+    /// `S` (the project's sessions, as listed) / `s` (the selected one): the catch-up
+    /// screen, and summaries for those that need one.
+    pub fn open_catch_up(&mut self, single: bool) -> Action {
+        let sessions: Vec<&SessionInfo> = if single {
+            self.selected_visible().into_iter().collect()
+        } else {
+            self.visible()
+        };
+        if sessions.is_empty() {
+            self.show_message("no sessions to summarize here");
+            return Action::None;
+        }
+        let ids: Vec<String> = harness_core::summary::panel_order(sessions)
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let title = match (single, ids.first()) {
+            (true, Some(id)) => self
+                .sessions
+                .iter()
+                .find(|s| &s.id == id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            _ => self
+                .project
+                .as_deref()
+                .map(project_name)
+                .unwrap_or_default(),
+        };
+        self.view = View::CatchUp(CatchUpView {
+            title,
+            single,
+            ids: ids.clone(),
+            selected: 0,
+        });
+        Action::Summarize(ids)
+    }
+
+    /// Keys on the catch-up screen.
+    fn on_catch_up_key(&mut self, view: &mut CatchUpView, key: KeyEvent) -> Action {
+        let last = view.ids.len().saturating_sub(1);
+        let mut action = Action::None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.view = View::Sessions;
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => view.selected = view.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => view.selected = (view.selected + 1).min(last),
+            KeyCode::Char('S') | KeyCode::Char('s') => action = Action::Summarize(view.ids.clone()),
+            KeyCode::Enter => {
+                if let Some(id) = view.selected_id().map(String::from) {
+                    if self.sessions.iter().any(|s| s.id == id) {
+                        self.go_to_session(&id);
+                        return self.open(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.view = View::CatchUp(view.clone());
+        action
+    }
+
+    /// Fresh summaries from the daemon.
+    pub fn set_summaries(&mut self, summaries: Vec<SessionSummary>) {
+        for s in summaries {
+            self.summaries.insert(s.session.clone(), s);
         }
     }
 
@@ -1096,6 +1184,11 @@ impl App {
     /// Fetch sessions and the selected session's screen.
     pub fn refresh(&mut self, api: &dyn DaemonApi) {
         self.refresh_mcp(api);
+        if let View::CatchUp(view) = &self.view {
+            if let Ok(s) = api.summarize(&view.ids, false) {
+                self.set_summaries(s);
+            }
+        }
         if let Ok(t) = api.todos() {
             self.set_todos(t);
         }
@@ -1329,6 +1422,18 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
         }
         return;
     }
+    if let View::CatchUp(view) = &app.view {
+        let data = catchup::ScreenData {
+            sessions: &app.sessions,
+            summaries: &app.summaries,
+            now,
+        };
+        catchup::render(buf, area, view, &data, app.current_message());
+        if let Some(d) = &app.dialog {
+            d.render(buf, area);
+        }
+        return;
+    }
     if app.view == View::Board {
         let data = board_screen::ScreenData {
             todos: &app.todos,
@@ -1515,6 +1620,7 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
                 ("/", "filter"),
                 ("m", "mcp"),
                 ("T", "board"),
+                ("S", "catch up"),
                 ("q", "quit"),
             ] {
                 let w = 1 + k.chars().count() + 1 + what.chars().count() + 1;
@@ -2291,6 +2397,13 @@ impl Ui<'_> {
                     }
                     Action::None
                 }
+                Action::Summarize(ids) => {
+                    match self.api.summarize(&ids, true) {
+                        Ok(s) => self.app.set_summaries(s),
+                        Err(e) => self.app.show_message(format!("{e:#}")),
+                    }
+                    Action::None
+                }
                 Action::Focus(id) => {
                     self.open_pane(&id);
                     Action::None
@@ -2488,6 +2601,7 @@ impl Ui<'_> {
 mod tests {
     use super::*;
     use harness_core::mcp::{McpOrigin, McpTool};
+    use harness_core::SummaryState;
     use harness_core::{McpHealth, McpScope, McpServerInfo, SessionKind};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -3520,6 +3634,9 @@ mod tests {
         fn todo(&self, _: TodoOp) -> anyhow::Result<Option<Todo>> {
             Ok(None)
         }
+        fn summarize(&self, _: &[String], _: bool) -> anyhow::Result<Vec<SessionSummary>> {
+            Ok(vec![])
+        }
     }
 
     #[test]
@@ -3926,5 +4043,136 @@ mod tests {
             panic!("no dialog")
         };
         assert_eq!(d.spec().unwrap().cwd, Path::new("/nonexistent/hevy"));
+    }
+
+    fn summary(id: &str, state: SummaryState, text: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            session: id.into(),
+            state,
+            text: text.map(String::from),
+            error: None,
+            at: NOW - 60,
+            outdated: false,
+        }
+    }
+
+    #[test]
+    fn catch_up_screen() {
+        let mut app = sample_app();
+        // `S`: every session of the project, newest activity first.
+        let ids = match app.on_key(key('S')) {
+            Action::Summarize(ids) => ids,
+            _ => panic!("S should summarize"),
+        };
+        assert_eq!(ids, ["d4444", "a1", "b22", "c333", "e1"]);
+        assert!(matches!(&app.view, View::CatchUp(v) if v.title == "hevy" && !v.single));
+        let mut stale = summary(
+            "b22",
+            SummaryState::Ready,
+            Some("Asked: move the API to v2\nDid: renamed 14 routes; the tests pass\nNow: finished its turn\nNeeds you: no"),
+        );
+        stale.outdated = true;
+        let mut failed = summary("c333", SummaryState::Failed, None);
+        failed.error = Some("`claude` isn't installed, or isn't on the PATH harness uses".into());
+        app.set_summaries(vec![
+            summary(
+                "d4444",
+                SummaryState::Ready,
+                Some("Asked: migrate the users table to the new schema\nDid: wrote the migration and ran it on a copy of the database, which worked\nNow: about to run it for real\nNeeds you: yes, approve running `rm -rf build` first"),
+            ),
+            summary("a1", SummaryState::Working, None),
+            stale,
+            failed,
+            summary("e1", SummaryState::Ready, Some("Asked: x\nDid: y\nNow: exited\nNeeds you: no")),
+        ]);
+        insta::assert_snapshot!("catch_up_screen", draw(&app, 110, 30));
+        // Narrow: text wraps under its label; the selection stays in view.
+        app.on_key(down());
+        app.on_key(down());
+        insta::assert_snapshot!("catch_up_screen_narrow", draw(&app, 80, 24));
+        // `S` again: redo (the daemon only redoes what changed).
+        assert!(matches!(app.on_key(key('S')), Action::Summarize(ref v) if v.len() == 5));
+        // Enter: off to that session (type into it).
+        assert!(matches!(app.on_key(enter()), Action::Focus(ref id) if id == "b22"));
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected.as_deref(), Some("b22"));
+        // `s`: just the selected one; Esc goes back.
+        assert!(matches!(app.on_key(key('s')), Action::Summarize(ref v) if v == &["b22"]));
+        assert!(matches!(&app.view, View::CatchUp(v) if v.title == "refactor-api" && v.single));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.view, View::Sessions);
+    }
+
+    #[test]
+    fn catch_up_follows_the_daemon_while_open() {
+        struct Api(std::cell::RefCell<Vec<(Vec<String>, bool)>>);
+        impl DaemonApi for Api {
+            fn sessions(&self) -> anyhow::Result<Vec<SessionInfo>> {
+                Ok(vec![session(
+                    "a1",
+                    "x",
+                    "/nonexistent/hevy",
+                    Status::Idle,
+                    5,
+                )])
+            }
+            fn screen(&self, _: &str, _: usize) -> anyhow::Result<ScreenSnapshot> {
+                anyhow::bail!("none")
+            }
+            fn attach(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn open_pane(&self, _: &str, _: u16, _: u16) -> anyhow::Result<UnixStream> {
+                anyhow::bail!("none")
+            }
+            fn resize(&self, _: &str, _: u16, _: u16) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn mcp(&self, _: &[PathBuf], _: bool) -> anyhow::Result<McpReport> {
+                Ok(McpReport::default())
+            }
+            fn tools(&self) -> anyhow::Result<Vec<String>> {
+                Ok(vec![])
+            }
+            fn new_session(
+                &self,
+                _: &NewSessionSpec,
+                _: u16,
+                _: u16,
+            ) -> anyhow::Result<SessionInfo> {
+                anyhow::bail!("none")
+            }
+            fn rename(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn kill(&self, _: &str, _: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn todos(&self) -> anyhow::Result<Vec<Todo>> {
+                Ok(vec![])
+            }
+            fn todo(&self, _: TodoOp) -> anyhow::Result<Option<Todo>> {
+                Ok(None)
+            }
+            fn summarize(
+                &self,
+                ids: &[String],
+                start: bool,
+            ) -> anyhow::Result<Vec<SessionSummary>> {
+                self.0.borrow_mut().push((ids.to_vec(), start));
+                Ok(vec![summary("a1", SummaryState::Ready, Some("Asked: hi"))])
+            }
+        }
+        let api = Api(Default::default());
+        let mut app = App::new(Path::new("/nonexistent/hevy"));
+        app.refresh(&api);
+        assert!(
+            api.0.borrow().is_empty(),
+            "not asked while the screen is closed"
+        );
+        app.on_key(key('S'));
+        app.refresh(&api);
+        assert_eq!(*api.0.borrow(), [(vec!["a1".to_string()], false)]);
+        assert_eq!(app.summaries["a1"].state, SummaryState::Ready);
     }
 }

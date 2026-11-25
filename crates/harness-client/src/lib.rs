@@ -3,7 +3,9 @@
 
 use harness_core::paths::Paths;
 use harness_core::protocol::{encode_line, Event};
-use harness_core::{McpReport, Request, Response, ScreenSnapshot, SessionInfo, Todo, TodoOp};
+use harness_core::{
+    McpReport, Request, Response, ScreenSnapshot, SessionInfo, SessionSummary, Todo, TodoOp,
+};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -224,6 +226,26 @@ impl Client {
     pub fn mcp(&self, folders: Vec<PathBuf>, refresh: bool) -> anyhow::Result<McpReport> {
         match self.request(&Request::Mcp { folders, refresh }, false)? {
             Response::Mcp { report } => Ok(report),
+            other => unexpected(other),
+        }
+    }
+
+    /// Session summaries (M10). With `start`, the missing and changed ones are (re)written
+    /// in the background by the summarizing CLI, run with `env`; poll without `start` to
+    /// see them come in.
+    pub fn summarize(
+        &self,
+        ids: &[String],
+        start: bool,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        let req = Request::Summarize {
+            ids: ids.to_vec(),
+            start,
+            env,
+        };
+        match self.request(&req, false)? {
+            Response::Summaries { summaries } => Ok(summaries),
             other => unexpected(other),
         }
     }

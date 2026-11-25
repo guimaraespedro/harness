@@ -21,7 +21,14 @@
 //! - anything else is echoed back as `echo: <text>`
 //!
 //! As Claude Code (only), a prompt given as the last argument (`fakeagent [--model M] "work 2"`)
-//! is handled as the first line typed.
+//! is handled as the first line typed. As Claude Code with `$CLAUDE_CONFIG_DIR` set, it also
+//! saves the conversation where Claude does (`projects/<folder>/<session id>.jsonl`).
+//!
+//! **Headless** (`-p` / `--print` among the arguments, like `claude -p`): reads stdin to the
+//! end and prints a summary of it in harness's summary format (`Asked:`, `Did:`, `Now:`,
+//! `Needs you:`), then exits. Input containing `summary-fail` makes it fail (exit 3).
+//! `$FAKEAGENT_HEADLESS_LOG`: a file it appends one line to per run.
+//! `$FAKEAGENT_HEADLESS_MS`: how long it "thinks" first (default 300).
 //!
 //! It fires the same hooks, through the same channel, as the CLI it imitates. Which one is
 //! decided the way the real CLIs would see their hooks:
@@ -40,7 +47,8 @@
 //!   Resume: `--resume <id>`.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -68,6 +76,8 @@ struct Hooks {
     cwd: String,
     /// The line being answered (sent as the prompt in prompt-submit hooks).
     prompt: std::cell::RefCell<String>,
+    /// Claude only: where the conversation is saved (`$CLAUDE_CONFIG_DIR` set).
+    transcript: Option<PathBuf>,
 }
 
 fn read_json(path: &str) -> Value {
@@ -159,15 +169,51 @@ impl Hooks {
             Flavor::OpenCode(_) => format!("ses_fake{}", std::process::id()),
             _ => format!("fake-{}", std::process::id()),
         });
+        let transcript = match (&flavor, env("CLAUDE_CONFIG_DIR")) {
+            (Flavor::Claude(_), Some(dir)) => {
+                let folder: String = cwd
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                Some(
+                    PathBuf::from(dir)
+                        .join("projects")
+                        .join(folder)
+                        .join(format!("{session_id}.jsonl")),
+                )
+            }
+            _ => None,
+        };
         (
             Self {
                 flavor,
                 session_id,
                 cwd,
                 prompt: Default::default(),
+                transcript,
             },
             resume,
         )
+    }
+
+    /// Save a message to the conversation file, the way Claude Code does.
+    fn record(&self, role: &str, text: &str) {
+        let Some(path) = &self.transcript else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let message = match role {
+            "user" => json!({ "role": "user", "content": text }),
+            _ => json!({ "role": "assistant", "content": [{ "type": "text", "text": text }] }),
+        };
+        let line = json!({ "type": role, "sessionId": self.session_id, "message": message });
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     fn fire(&self, moment: Moment) {
@@ -425,8 +471,80 @@ fn first_prompt(args: &[String], resumed: bool) -> Option<String> {
     Some(last.clone())
 }
 
+/// `-p`: summarize stdin like `claude -p` would, in harness's summary format.
+fn headless() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let Ok(log) = std::env::var("FAKEAGENT_HEADLESS_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+        {
+            let _ = writeln!(f, "{}", input.lines().next().unwrap_or(""));
+        }
+    }
+    let ms = std::env::var("FAKEAGENT_HEADLESS_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    std::thread::sleep(Duration::from_millis(ms));
+    if input.contains("summary-fail") {
+        eprintln!("fakeagent: failed on purpose");
+        std::process::exit(3);
+    }
+    let (history, screen) = input
+        .split_once("--- Its screen right now ---")
+        .unwrap_or((input.as_str(), ""));
+    let status = input
+        .lines()
+        .find_map(|l| l.strip_prefix("Status: "))
+        .unwrap_or("unknown");
+    let from = if history.contains("--- Its conversation") {
+        "its conversation"
+    } else {
+        "its terminal"
+    };
+    // The first prompt: `User: …` in a conversation, `> …` / `$ …` on a terminal.
+    let asked = history
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("User: ")
+                .or_else(|| l.strip_prefix("> "))
+                .or_else(|| l.split_once("$ ").map(|(_, r)| r))
+        })
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("nothing yet");
+    let last = screen
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    let lines = history.lines().filter(|l| !l.trim().is_empty()).count();
+    let needs = if status.starts_with("waiting") {
+        format!("yes, answer its question: {last}")
+    } else {
+        "no".to_string()
+    };
+    if input.starts_with("Terminal:") {
+        println!("Ran: {asked}");
+        println!("Result: read {from} ({lines} lines)");
+    } else {
+        println!("Asked: {asked}");
+        println!("Did: read {from} ({lines} lines)");
+    }
+    println!("Now: {status}; the screen ends with \"{last}\"");
+    println!("Needs you: {needs}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-p" || a == "--print") {
+        headless();
+        return;
+    }
     let (hooks, resume) = Hooks::load(&args);
 
     let mut out = std::io::stdout();
@@ -466,6 +584,7 @@ fn main() {
         if cmd.is_some() && cmd != Some("exit") {
             *hooks.prompt.borrow_mut() = line.to_string();
             hooks.fire(Moment::Prompt);
+            hooks.record("user", line);
         }
         match (cmd, parts.next()) {
             (Some("exit"), code) => {
@@ -543,6 +662,7 @@ fn main() {
             _ => println!("echo: {line}"),
         }
         if cmd.is_some() {
+            hooks.record("assistant", &format!("Handled `{line}`."));
             hooks.fire(Moment::TurnEnd);
         }
         let _ = write!(out, "> ");

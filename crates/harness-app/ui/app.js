@@ -165,6 +165,7 @@ function render(m) {
   renderHeader();
   renderMcpBar();
   renderTabs();
+  renderCatchUp(prev);
   if (page === 'board') renderBoard();
   syncView(false, prev);
 }
@@ -228,6 +229,7 @@ function renderHeader() {
   if (renaming?.where === 'header') return;
   const c = model.list.current;
   $('empty').hidden = !(model.daemon.state === 'running' && model.list.total === 0) || page !== 'sessions';
+  $('btn-sum-session').hidden = !c;
   if (!c) { $('title').innerHTML = ''; $('status').innerHTML = ''; return; }
   const meta = [c.tool, c.model, c.branch && `⎇ ${c.branch}`].filter(Boolean).map(esc).join(' · ');
   $('title').innerHTML = `<span class="tname">${esc(c.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(c.folder)}</span>`;
@@ -297,6 +299,7 @@ $('list').addEventListener('click', (e) => {
   }
   if (row && !e.target.closest('input')) {
     invoke('select', { id: row.dataset.id });
+    if (model?.catch_up) invoke('close_catch_up'); // picked a session: that's where you go
     if (page !== 'sessions') showPage('sessions');
     // Not while a name is being edited: the click that starts a double-click would
     // otherwise take the focus from the rename box and close it.
@@ -566,10 +569,11 @@ function showPage(p) {
   $('mcp-page').hidden = p !== 'mcp';
   $('board-page').hidden = p !== 'board';
   renderTabs();
+  if (model) renderCatchUp(model);
   clearTimeout(mcpTimer);
   if (p === 'mcp') loadMcp(false);
   else if (p === 'board') { renderBoard(true); $('board-cols').focus(); }
-  else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming) term.focus(); }, 0); }
+  else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming && $('catchup').hidden) term.focus(); }, 0); }
 }
 async function loadMcp(refresh) {
   clearTimeout(mcpTimer);
@@ -949,6 +953,126 @@ $('card-dialog').addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------------------------------
+// Catch up: a short summary per session (what it was asked, what it did, where it is, and
+// whether it needs you), written in the background by the user's agent CLI. Rust decides
+// what's shown (`catch_up` in the model); this draws it.
+
+function renderCatchUp(prev) {
+  const c = model.catch_up;
+  const el = $('catchup');
+  if (!c || page !== 'sessions') { el.hidden = true; return; }
+  const opening = el.hidden || !prev?.catch_up || prev.catch_up.title !== c.title || prev.catch_up.single !== c.single;
+  el.hidden = false;
+  el.classList.toggle('single', c.single);
+  $('cu-title').textContent = c.single ? `What ${c.title} did` : `Catch up · ${c.title}`;
+  const parts = [c.single ? '' : `${c.items.length} session${c.items.length === 1 ? '' : 's'}`];
+  if (c.working) parts.push(`${c.working} being summarized`);
+  $('cu-status').innerHTML = parts.filter(Boolean).map(esc).join(' · ') +
+    (c.need_you ? `${parts.some(Boolean) ? ' · ' : ''}<span class="needs">${c.need_you} need${c.need_you === 1 ? 's' : ''} you</span>` : '');
+  const scroll = $('cu-items').scrollTop;
+  $('cu-items').innerHTML = c.items.map(itemHtml).join('') ||
+    '<div class="list-note">These sessions are gone.</div>';
+  $('cu-items').scrollTop = scroll;
+  if (opening) { $('cu-items').scrollTop = 0; $('catchup').focus(); }
+}
+function itemHtml(i) {
+  const cls = ['ci'];
+  if (i.needs_you) cls.push('needs');
+  if (i.stale) cls.push('stale');
+  const noteCls = i.state === 'ready' && i.note.startsWith('it has') ? 'outdated' : i.state;
+  const lines = i.lines.length
+    ? `<dl class="ci-lines">${i.lines.map((l) => `<dt class="${l.alert ? 'alert' : ''}">${esc(l.alert ? '! ' + l.label : l.label)}</dt><dd class="${l.alert ? 'alert' : ''}">${esc(l.text)}</dd>`).join('')}</dl>`
+    : (i.state === 'working' || i.state === 'none' ? '<div class="ci-wait">Summarizing…</div>' : '');
+  return `<div class="${cls.join(' ')}" data-id="${esc(i.id)}">
+    <div class="ci-head"><span class="glyph ${i.class}">${esc(i.glyph)}</span><span class="ci-name" title="Open ${esc(i.name)}">${esc(i.name)}</span>
+      <span class="ci-meta">${esc(i.meta)}</span><span class="spacer"></span><span class="ci-note ${noteCls}">${esc(i.note)}</span></div>
+    ${i.error ? `<div class="ci-error">${esc(i.error)}</div>` : ''}${lines}</div>`;
+}
+async function summarize(cmd, args) {
+  if (page !== 'sessions') showPage('sessions');
+  try { await invoke(cmd, args || {}); } catch (e) { setBanner(String(e), [], true); }
+}
+function closeCatchUp() {
+  invoke('close_catch_up');
+  $('catchup').hidden = true;
+  if (page === 'sessions') term.focus();
+}
+$('btn-summarize').onclick = () => summarize('summarize_project');
+$('btn-sum-session').onclick = () => { const c = model?.list.current; if (c) summarize('summarize_session', { id: c.id }); };
+$('cu-again').onclick = () => summarize('summarize_again');
+$('cu-close').onclick = closeCatchUp;
+// A session's name opens it.
+$('cu-items').addEventListener('click', (e) => {
+  const name = e.target.closest('.ci-name');
+  if (!name) return;
+  invoke('select', { id: name.closest('.ci').dataset.id });
+  closeCatchUp();
+});
+$('catchup').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeCatchUp(); }
+});
+
+// ---------------------------------------------------------------------------------------
+// The edge between the list and the terminal: drag it to make the list wider or narrower
+// (not narrower than the Sessions/Board tabs need, not wider than half the window: the
+// rule is in Rust); double-click puts it back. The width is remembered after quitting.
+
+let savedSidebar = null; // what it was dragged to (null: the default)
+let tabsMin = 0;         // the tabs' own width at their narrowest
+let sidebarSeq = 0;
+function minSidebar() {
+  if (!tabsMin) {
+    const t = document.querySelector('.tabs-row .tabs');
+    const before = t.style.width;
+    t.style.width = 'max-content';
+    tabsMin = Math.ceil(t.getBoundingClientRect().width) + 8;
+    t.style.width = before;
+  }
+  return 84 + tabsMin + 16; // the window buttons, the tabs, the right padding
+}
+async function applySidebar(want) {
+  const seq = ++sidebarSeq;
+  let w;
+  try {
+    w = await invoke('sidebar_width', { saved: want, min: minSidebar(), window: window.innerWidth });
+  } catch (e) { return null; }
+  if (seq !== sidebarSeq) return null; // a newer one is on its way
+  const root = document.documentElement.style;
+  root.setProperty('--sidebar-w', `${w}px`);
+  root.setProperty('--tabs-w', `${Math.max(tabsMin, Math.min(210, w - 100))}px`);
+  return w;
+}
+let resizing = false;
+$('splitter').addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  resizing = true;
+  document.body.classList.add('resizing');
+});
+document.addEventListener('mousemove', (e) => {
+  if (resizing) applySidebar(e.clientX);
+});
+document.addEventListener('mouseup', async (e) => {
+  if (!resizing) return;
+  resizing = false;
+  document.body.classList.remove('resizing');
+  const w = await applySidebar(e.clientX);
+  if (w == null) return;
+  savedSidebar = w;
+  invoke('set_sidebar_width', { width: w }).catch(() => {});
+});
+$('splitter').addEventListener('dblclick', () => {
+  savedSidebar = null;
+  applySidebar(null);
+  invoke('set_sidebar_width', { width: null }).catch(() => {});
+});
+window.addEventListener('resize', () => applySidebar(savedSidebar));
+invoke('ui_state').then((ui) => {
+  savedSidebar = ui.sidebar_width ?? null;
+  applySidebar(savedSidebar);
+}).catch(() => applySidebar(null));
+
+// ---------------------------------------------------------------------------------------
 // Buttons, menus and shortcuts
 
 $('btn-new').onclick = () => openNew();
@@ -980,6 +1104,8 @@ const actions = {
   mcp: () => showPage('mcp'),
   board: () => showPage(page === 'board' ? 'sessions' : 'board'),
   sessions: () => showPage('sessions'),
+  summarize_project: () => summarize('summarize_project'),
+  summarize_session: () => { const c = model?.list.current; if (c) summarize('summarize_session', { id: c.id }); },
   prev: () => invoke('step', { delta: -1 }),
   next: () => invoke('step', { delta: 1 }),
   rename: (id) => { const s = id || model?.list.selected; if (s) { showPage('sessions'); startRename(s); } },

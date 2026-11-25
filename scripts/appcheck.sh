@@ -30,6 +30,8 @@ sandbox_env() {
     echo "export HARNESS_${tool}_BIN='$REL/fakeagent'"
   done
   echo "export HARNESS_SHELL_BIN=/bin/sh"
+  # Where the fake agent saves conversations as Claude Code; never the real ~/.claude.
+  echo "export CLAUDE_CONFIG_DIR='$HOME_DIR/claude'"
   echo "export HARNESS_NOTIFY_LOG='$HOME_DIR/notifications.log'"
   echo "export PATH='$REL':\"\$PATH\""
 }

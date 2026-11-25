@@ -57,6 +57,13 @@ impl Env {
             ),
             ("HARNESS_CLAUDE_BIN".to_string(), fake.display().to_string()),
             ("HARNESS_SHELL_BIN".to_string(), "/bin/sh".to_string()),
+            // Summaries: the fake agent answers `claude -p` quickly, and saves its
+            // conversations in here (never the real ~/.claude).
+            ("FAKEAGENT_HEADLESS_MS".to_string(), "50".to_string()),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                home.path().join("claude").display().to_string(),
+            ),
         ];
         let client = Client::new(Paths::at(home.path()))
             .with_daemon_exe(bin("harness"))
@@ -594,4 +601,67 @@ fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
         .create(&new_request(again, harness_client::client_env()))
         .unwrap_err();
     assert!(format!("{err:#}").contains("already done"), "{err:#}");
+}
+
+#[test]
+fn summaries_panel_from_the_daemon() {
+    use harness_app::catchup::{panel_view, Panel};
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let start = |name: &str, prompt: &str| {
+        let spec = CreateSpec {
+            tool: "claude".into(),
+            name: Some(name.into()),
+            model: None,
+            prompt: Some(prompt.into()),
+            folder: env.work.path().display().to_string(),
+            worktree: false,
+            cols: 100,
+            rows: 30,
+            todo: None,
+        };
+        env.client
+            .create(&new_request(spec, harness_client::client_env()))
+            .unwrap()
+    };
+    let done = start("finished", "hello there");
+    let asking = start("asking", "ask");
+    wait_until("both agents to get going", || {
+        env.session(&asking.id).status == Status::Waiting && env.session(&done.id).finished_turn
+    });
+    let sessions = env.client.sessions().unwrap();
+    let root = harness_core::listing::project_root(env.work.path());
+    let panel = Panel::project(&sessions, &root, "").unwrap();
+    assert_eq!(panel.ids.len(), 2);
+    let started = env
+        .client
+        .summarize(&panel.ids, true, harness_client::client_env())
+        .unwrap();
+    assert!(started
+        .iter()
+        .all(|s| s.state == harness_core::SummaryState::Working));
+    let mut view = None;
+    wait_until("the summaries", || {
+        let got = env
+            .client
+            .summarize(&panel.ids, false, BTreeMap::new())
+            .unwrap();
+        let map = got.into_iter().map(|s| (s.session.clone(), s)).collect();
+        let sessions = env.client.sessions().unwrap();
+        let v = panel_view(&panel, &sessions, &map, 0);
+        let ready = v.items.iter().all(|i| i.state == "ready");
+        view = Some(v);
+        ready
+    });
+    let v = view.unwrap();
+    assert_eq!(v.need_you, 1);
+    let ask = v.items.iter().find(|i| i.id == asking.id).unwrap();
+    assert!(ask.needs_you);
+    assert!(ask
+        .lines
+        .iter()
+        .any(|l| l.alert && l.text.contains("Allow?")));
+    let fin = v.items.iter().find(|i| i.id == done.id).unwrap();
+    assert_eq!(fin.lines[0].text, "hello there");
+    assert!(!fin.needs_you);
 }

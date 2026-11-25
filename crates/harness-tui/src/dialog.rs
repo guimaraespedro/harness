@@ -983,8 +983,10 @@ impl Dialog {
                     ("←→  tab", "switch project"),
                     enter,
                     other,
-                    ("Ctrl-]", "while typing: back to the list"),
-                    ("Ctrl-] f", "while typing: full screen"),
+                    (
+                        "Ctrl-]",
+                        "while typing: back to the list (then f: full screen)",
+                    ),
                     ("n", "new session"),
                     ("t", "new terminal (your shell, in this project)"),
                     ("w", "new session in its own git worktree"),
@@ -994,6 +996,7 @@ impl Dialog {
                     ("C", "clean up: remove ended and idle sessions"),
                     ("/", "filter sessions (esc clears)"),
                     ("T", "the board: cards to do, in progress, to review, done"),
+                    ("S  s", "catch up: what every session here / this one did"),
                     ("m", "MCP servers"),
                     ("q", "quit (agents keep running)"),
                 ];

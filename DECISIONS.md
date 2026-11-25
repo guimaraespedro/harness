@@ -884,3 +884,86 @@ project ("just a tag is ok").
 - Summaries are written by the owner's own agent CLI run headless (Claude Code `claude -p`
   by default), which fits "we wrap the existing CLIs"; harness still never calls a model API.
   Only on a button press, because it costs tokens; cached until the session prints more.
+
+## M10: catch up
+
+### What writes the summaries
+- The summarizing CLI is a setting: `"summarize": {"tool": "claude", "model": null}` in
+  `~/.harness/config.json` (Claude Code, its default model). A tool's adapter says how to
+  run it headless (`Adapter::headless`); only Claude Code has one for now. Picking a tool
+  without one gives "`<tool>` can't write summaries" on each session, not a crash.
+- Claude Code, checked against 2.1.332: `claude -p "<instructions>" --output-format text
+  --no-session-persistence --strict-mcp-config --disable-slash-commands [--model M]
+  --tools ""`, with the session's history on stdin. No tools (it only reads what it's
+  given), no MCP servers, nothing saved (so summaries never show up in `claude --resume`).
+  `--tools` takes several values, so it goes last. `--bare` would be cheaper but needs an
+  API key (no OAuth login), so it isn't used.
+- It runs in a scratch folder (`~/.harness/run/summaries`), not the project, so no
+  project's `CLAUDE.md`, settings or harness hooks apply; `HARNESS_SESSION_ID` is removed
+  so the user's own hooks can't report it as a session. Environment: the client's (the
+  app sends the login shell's, the dashboard its own), so `claude` is found on the same
+  PATH as when starting sessions.
+- At most 4 summaries are written at once; one that takes longer than 3 minutes is
+  stopped and shows why.
+
+### What it's written from
+- Claude Code saves each conversation as JSON lines at
+  `~/.claude/projects/<folder>/<session id>.jsonl` (`$CLAUDE_CONFIG_DIR` instead of
+  `~/.claude`), `<folder>` being the session's folder with every non-letter/digit turned
+  into `-`. harness reads it (the session id comes from the hooks), keeps the prompts,
+  replies, tool calls (command / file only) and short tool results, drops Claude's own
+  bookkeeping (meta and side-chain messages, slash-command echoes, reminders, thinking),
+  and looks in every project folder if the expected one doesn't have it.
+- Other tools (and Claude sessions without a saved conversation yet) use the end of the
+  scrollback as plain text. Either way: the first entry (what it was asked) plus as much of
+  the latest as fits in 12,000 characters, then the screen as it is now, and the status in
+  words ("waiting for the user to answer").
+- The CLI is asked for four labelled lines (`Asked`, `Did`, `Now`, `Needs you`; for a
+  terminal `Ran`, `Result`, `Now`, `Needs you`). The UIs lay those out; anything else it
+  says is shown as is. "Needs you: no / nothing / none" isn't an alert.
+- Only a running session can need you: a summary written while it asked stays readable
+  after it stopped or exited, without the red alert.
+
+### When a summary is reused
+- "Until the session prints something new": the daemon counts each session's output
+  bytes; a summary is current while the count hasn't moved, so pressing again right away
+  is instant. When it has moved, the input is built again and fingerprinted (history +
+  screen, not the status, so "stopped" after a daemon restart doesn't count as new); the
+  CLI only runs if the fingerprint changed (a redraw after a resize costs nothing).
+- Summaries are saved in the database with their fingerprint, so they survive a daemon
+  restart. A summary being redone keeps showing the previous one (dimmed, "updating…").
+- The UIs don't summarize anything by themselves: only on Summarize / `S` / `s` and
+  "Summarize again". While a panel is open they poll the daemon for progress (no new
+  writes).
+
+### The app
+- **Summarize** sits next to the filter box: every session shown in the selected session's
+  project (the filter applies). **Summarize** in the session header: just that session.
+  Also View → Summarize Project (⇧⌘S) / Summarize Session (⌥⌘S).
+- The project panel covers the terminal area; one session's summary is a box over the top
+  of the terminal, which stays visible below. Neither resizes the session. Esc (when the
+  panel has the focus) or Close closes it; clicking a session's name opens that session;
+  clicking a session in the list closes the panel too.
+- Sessions are listed newest activity first, in the order they had when you pressed (so
+  nothing jumps while you read).
+
+### The resizable list
+- The narrowest is what the Sessions/Board tabs need at their smallest (the tabs shrink
+  from 210 px to fit, on both pages), the widest half the window. The width you drag to is
+  saved in `~/.harness/app.json`; a window made smaller squeezes the list to half of it
+  and gives it back when it grows again. Double-click the edge: back to 310 px.
+
+### The dashboard
+- `S` = every session listed in the current tab (the filter applies), `s` = the selected
+  one, on their own screen like the board: `↑↓` select, `Enter` opens the session in the
+  pane, `S`/`s` again redoes what changed, `Esc` back.
+- The help (`?`) needed a line: the two `Ctrl-]` lines became one.
+
+### Testing
+- The fake agent answers `-p` like `claude -p`: it reads stdin and prints the four lines
+  from what it finds there (and fails on `summary-fail`), so tests check what reached the
+  CLI. As Claude Code with `$CLAUDE_CONFIG_DIR` set, it saves its conversation where Claude
+  does, so the conversation path is tested end to end. Tests and `appcheck.sh` set
+  `CLAUDE_CONFIG_DIR` to a temporary folder, never the real `~/.claude`.
+- The real `claude` was only run with a model name that doesn't exist, to check it accepts
+  the flags (it stops before calling the model; no tokens).

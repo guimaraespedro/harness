@@ -11,7 +11,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -87,6 +87,9 @@ pub struct Session {
     finished: AtomicBool,
     state: Mutex<SessionState>,
     attached: AtomicUsize,
+    /// Bytes of output so far (since this process started): a summary taken at one count
+    /// is current while the count hasn't moved.
+    output_seq: AtomicU64,
     activity: Mutex<Activity>,
     term: Mutex<TermState>,
     tx: broadcast::Sender<Output>,
@@ -338,6 +341,7 @@ impl Session {
             finished: AtomicBool::new(pty.is_none()),
             state: Mutex::new(info.state),
             attached: AtomicUsize::new(0),
+            output_seq: AtomicU64::new(0),
             activity: Mutex::new(Activity {
                 status: info.status,
                 since: info.status_since,
@@ -365,6 +369,8 @@ impl Session {
         let excess = term.raw.len().saturating_sub(RAW_SCROLLBACK_BYTES);
         term.raw.drain(..excess);
         term.dirty = true;
+        self.output_seq
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
         // No receivers is fine: nobody is attached.
         let _ = self.tx.send(Output::Data(Arc::from(bytes)));
         drop(term);
@@ -616,6 +622,20 @@ impl Session {
         let (rows, cols) = term.vt.size();
         drop(term);
         crate::vt::history_for_restart(&raw, rows, cols)
+    }
+
+    /// How much the session has printed (see `output_seq`).
+    pub fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::SeqCst)
+    }
+
+    /// Its output so far as plain text lines (scrollback, then the main screen).
+    pub fn plain_history(&self) -> String {
+        let term = lock(&self.term);
+        let raw: Vec<u8> = term.raw.iter().copied().collect();
+        let (rows, cols) = term.vt.size();
+        drop(term);
+        crate::vt::plain_history(&raw, rows, cols)
     }
 
     pub fn screen_text(&self) -> String {

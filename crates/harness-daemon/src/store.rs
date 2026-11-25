@@ -80,6 +80,14 @@ impl Store {
                 created_at INTEGER NOT NULL,
                 done_at    INTEGER,
                 session    TEXT
+            );
+            -- M10: the latest summary per session, and the fingerprint of what it was
+            -- written from (reused while the session hasn't changed, restarts included).
+            CREATE TABLE IF NOT EXISTS summaries (
+                session TEXT PRIMARY KEY,
+                key     TEXT NOT NULL,
+                text    TEXT NOT NULL,
+                at      INTEGER NOT NULL
             );",
         )?;
         if version < 2 {
@@ -182,8 +190,36 @@ impl Store {
     /// The user removed a session (`x`). Its row stays, marked `removed`, so a late save
     /// from the dying session can't bring it back.
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
-        self.conn()
-            .execute("UPDATE sessions SET state = 'removed' WHERE id = ?1", [id])?;
+        let conn = self.conn();
+        conn.execute("UPDATE sessions SET state = 'removed' WHERE id = ?1", [id])?;
+        conn.execute("DELETE FROM summaries WHERE session = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The saved summary of a session: (key, text, written at).
+    pub fn summary(&self, session: &str) -> anyhow::Result<Option<(String, String, u64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT key, text, at FROM summaries WHERE session = ?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)),
+            )
+            .optional()?)
+    }
+
+    pub fn save_summary(
+        &self,
+        session: &str,
+        key: &str,
+        text: &str,
+        at: u64,
+    ) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT INTO summaries (session, key, text, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session) DO UPDATE SET key = ?2, text = ?3, at = ?4",
+            params![session, key, text, at as i64],
+        )?;
         Ok(())
     }
 
@@ -499,6 +535,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_are_kept_per_session_and_go_with_it() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(store.summary("a").unwrap(), None);
+        store.save_summary("a", "k1", "Asked: x", 10).unwrap();
+        store.save_summary("a", "k2", "Asked: y", 20).unwrap();
+        assert_eq!(
+            store.summary("a").unwrap(),
+            Some(("k2".into(), "Asked: y".into(), 20))
+        );
+        store.remove("a").unwrap();
+        assert_eq!(store.summary("a").unwrap(), None);
+    }
 
     fn info(id: &str, state: SessionState) -> SessionInfo {
         SessionInfo {

@@ -10,12 +10,19 @@
 //! user. Plus servers that come with enabled plugins (`enabledPlugins` in the user / project
 //! / local settings files; install folders from `~/.claude/plugins/installed_plugins.json`),
 //! named `plugin:<plugin>:<server>` like Claude does. Checked against Claude Code 2.1.322.
+//!
+//! Summaries (M10): `claude -p` answers headless (flags: see `headless` below),
+//! and Claude saves each conversation as JSON lines in
+//! `~/.claude/projects/<folder>/<session id>.jsonl` (`$CLAUDE_CONFIG_DIR` instead of
+//! `~/.claude`), where `<folder>` is the session's folder with every character that isn't a
+//! letter or digit turned into `-`. Checked against Claude Code 2.1.332.
 
 use crate::mcp_util::{dirs_down_to, expand_vars, json_source, map_strings, read_json};
 use crate::mcp_util::{str_field, string_list, string_map};
+use harness_core::summary::{clip, MAX_ENTRY_CHARS};
 use harness_core::{
-    program_override, Adapter, HookGuard, HookTarget, LaunchOpts, McpConfigSource, McpContext,
-    McpScope, McpServerConfig, McpTransport, SpawnSpec, Status, StatusEvent,
+    program_override, Adapter, HeadlessOpts, HookGuard, HookTarget, LaunchOpts, McpConfigSource,
+    McpContext, McpScope, McpServerConfig, McpTransport, SpawnSpec, Status, StatusEvent,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +106,168 @@ impl Adapter for Claude {
     fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
         mcp_sources(ctx)
     }
+
+    /// `claude -p <prompt>` with the text on stdin: no tools (it only reads what it's
+    /// given), no MCP servers, no slash commands, nothing saved (so it doesn't show up in
+    /// `claude --resume`). `--tools` takes several values, so it comes last.
+    fn headless(&self, opts: &HeadlessOpts) -> Option<SpawnSpec> {
+        let mut args: Vec<String> = vec![
+            "-p".into(),
+            opts.prompt.clone(),
+            "--output-format".into(),
+            "text".into(),
+            "--no-session-persistence".into(),
+            "--strict-mcp-config".into(),
+            "--disable-slash-commands".into(),
+        ];
+        if let Some(m) = &opts.model {
+            args.extend(["--model".into(), m.clone()]);
+        }
+        args.extend(["--tools".into(), String::new()]);
+        Some(SpawnSpec {
+            program: program(),
+            args,
+            cwd: opts.cwd.clone(),
+            ..Default::default()
+        })
+    }
+
+    fn saved_conversation(&self, native_id: &str, ctx: &McpContext) -> Option<Vec<String>> {
+        let file = transcript_file(&claude_dir(ctx), &ctx.cwd, native_id)?;
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(conversation(&text))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Saved conversations
+
+/// `/Users/me/my.proj` → `-Users-me-my-proj` (Claude's folder name for a project).
+fn project_folder(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Where Claude saved conversation `id`: under the session folder's own project folder,
+/// else under any project folder (in case the naming rule changes).
+fn transcript_file(claude_dir: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return None;
+    }
+    let name = format!("{id}.jsonl");
+    let projects = claude_dir.join("projects");
+    let direct = projects.join(project_folder(cwd)).join(&name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(&projects)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&name))
+        .find(|p| p.is_file())
+}
+
+/// A conversation file's prompts, replies, tool calls and their results as plain-text
+/// entries, oldest first. Claude's own bookkeeping lines (and meta / side-chain messages,
+/// slash-command echoes, reminders, thinking) are left out.
+fn conversation(jsonl: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        if flag("isMeta") || flag("isSidechain") {
+            continue;
+        }
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
+        let content = &v["message"]["content"];
+        match kind {
+            "user" => {
+                if let Some(t) = content.as_str() {
+                    push_text(&mut out, "User", t);
+                }
+                for block in content.as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            push_text(&mut out, "User", block["text"].as_str().unwrap_or(""))
+                        }
+                        Some("tool_result") => {
+                            let text = result_text(&block["content"]);
+                            let what = if block["is_error"].as_bool() == Some(true) {
+                                "error"
+                            } else {
+                                "result"
+                            };
+                            if !text.trim().is_empty() {
+                                out.push(format!("  ↳ {what}: {}", clip(&text, 400)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assistant" => {
+                for block in content.as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            push_text(&mut out, "Agent", block["text"].as_str().unwrap_or(""))
+                        }
+                        Some("tool_use") => {
+                            let name = block["name"].as_str().unwrap_or("tool");
+                            out.push(format!("  [{name}] {}", tool_input(&block["input"])));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A prompt or reply, unless it's Claude's own markup (slash commands, reminders).
+fn push_text(out: &mut Vec<String>, who: &str, text: &str) {
+    let text = text.trim();
+    let markup = ["<command-", "<local-command", "<system-reminder", "<bash-"];
+    if text.is_empty() || markup.iter().any(|m| text.starts_with(m)) {
+        return;
+    }
+    out.push(format!("{who}: {}", clip(text, MAX_ENTRY_CHARS)));
+}
+
+/// A tool result's text (a string, or a list of text blocks).
+fn result_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The interesting part of a tool call: the command, the file, the pattern…
+fn tool_input(input: &Value) -> String {
+    for k in [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+    ] {
+        if let Some(s) = input.get(k).and_then(Value::as_str) {
+            return clip(&s.replace('\n', " "), 200);
+        }
+    }
+    clip(&input.to_string(), 200)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -614,6 +783,74 @@ mod tests {
 
     fn ev(json: &str) -> StatusEvent {
         Claude.parse_hook(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn headless_command() {
+        let spec = Claude
+            .headless(&HeadlessOpts {
+                prompt: "Summarize".into(),
+                model: Some("haiku".into()),
+                cwd: PathBuf::from("/tmp/x"),
+            })
+            .unwrap();
+        assert_eq!(&spec.args[..2], ["-p", "Summarize"]);
+        assert!(spec.args.contains(&"--no-session-persistence".to_string()));
+        assert!(spec.args.windows(2).any(|w| w == ["--model", "haiku"]));
+        // `--tools` takes several values: last, with nothing after its "" (no tools).
+        assert_eq!(&spec.args[spec.args.len() - 2..], ["--tools", ""]);
+        assert_eq!(spec.cwd, PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn reads_a_saved_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/Users/me/.harness/worktrees/my_proj");
+        assert_eq!(project_folder(cwd), "-Users-me--harness-worktrees-my-proj");
+        let folder = dir.path().join("projects").join(project_folder(cwd));
+        std::fs::create_dir_all(&folder).unwrap();
+        let lines = [
+            json!({"type":"mode","mode":"normal"}),
+            json!({"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>x</local-command-caveat>"}}),
+            json!({"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}),
+            json!({"type":"user","message":{"role":"user","content":"Fix the login test"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Looking at it."},{"type":"tool_use","name":"Bash","input":{"command":"cargo test login"}}]}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"1 failed","is_error":true}]}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"sub-agent chatter"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"src/auth.ts","old_string":"a"}}]}}),
+        ];
+        let text: String =
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>() + "not json\n";
+        std::fs::write(folder.join("abc-123.jsonl"), text).unwrap();
+        let ctx = McpContext {
+            home: dir.path().join("home"),
+            cwd: cwd.to_path_buf(),
+            env: [(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                dir.path().to_string_lossy().into_owned(),
+            )]
+            .into(),
+        };
+        let conv = Claude.saved_conversation("abc-123", &ctx).unwrap();
+        assert_eq!(
+            conv,
+            [
+                "User: Fix the login test",
+                "Agent: Looking at it.",
+                "  [Bash] cargo test login",
+                "  ↳ error: 1 failed",
+                "  [Edit] src/auth.ts",
+            ]
+        );
+        // Found under another project folder too (the session moved, or Claude renamed it).
+        let other = Path::new("/elsewhere");
+        let ctx2 = McpContext {
+            cwd: other.to_path_buf(),
+            ..ctx.clone()
+        };
+        assert!(Claude.saved_conversation("abc-123", &ctx2).is_some());
+        assert!(Claude.saved_conversation("nope", &ctx).is_none());
+        assert!(Claude.saved_conversation("../x", &ctx).is_none());
     }
 
     #[test]

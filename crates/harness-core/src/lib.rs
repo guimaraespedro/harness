@@ -8,12 +8,13 @@ pub mod modes;
 pub mod paths;
 pub mod protocol;
 pub mod session;
+pub mod summary;
 pub mod title;
 pub mod todo;
 
 pub use adapter::{
-    program_override, shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, SessionHook,
-    SpawnSpec, StatusEvent,
+    program_override, shell_quote, Adapter, HeadlessOpts, HookGuard, HookTarget, LaunchOpts,
+    SessionHook, SpawnSpec, StatusEvent,
 };
 pub use mcp::{
     McpConfigSource, McpContext, McpHealth, McpReport, McpScope, McpServerConfig, McpServerInfo,
@@ -23,6 +24,7 @@ pub use protocol::{Request, Response};
 pub use session::{
     format_age, ScreenSnapshot, SessionInfo, SessionKind, SessionState, Status, WorktreeInfo,
 };
+pub use summary::{SessionSummary, SummaryState};
 pub use todo::{BoardFilter, Column, Todo, TodoOp};
 
 /// Environment variables harness sets for every agent process.

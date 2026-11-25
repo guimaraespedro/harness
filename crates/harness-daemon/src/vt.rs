@@ -111,6 +111,30 @@ impl VirtualTerminal for Vt100Terminal {
 /// Line written between a terminal's old output and the fresh shell that replaced it.
 pub const NEW_SHELL_MARKER: &str = "── new shell ──";
 
+/// A session's output as plain text lines (its scrollback and main screen, as the user
+/// would see them scrolling up), for summaries. Blank lines at the end are dropped.
+pub fn plain_history(raw: &[u8], rows: u16, cols: u16) -> String {
+    let mut parser = vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES);
+    parser.process(raw);
+    parser.process(b"\x1b[?1049l\x1b[0m");
+    let mut text = String::new();
+    let mut state = vt100::capture::BasicFormattedCaptureState::new();
+    let _ = parser.screen().write_contents_formatted_basic(
+        &mut text,
+        vt100::capture::BasicFormattedCaptureRange::Full(&mut state),
+    );
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|l| {
+            vt100::capture::basic_formatted_to_plain(l)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    harness_core::summary::trim_lines(&lines.join("\n"))
+}
+
 /// Turn a terminal's raw output (as written to a `rows` x `cols` screen) into what a fresh
 /// shell shows above its first prompt: the scrollback and main screen as plain lines with
 /// their colours, then a dim marker line. A full-screen app that was open (vim) is left as
@@ -229,6 +253,19 @@ mod tests {
         assert!(client.screen().alternate_screen());
         assert_eq!(client.screen().contents(), vt.text());
         assert_eq!(client.screen().cursor_position(), (1, 17));
+    }
+
+    #[test]
+    fn plain_history_has_scrollback_as_text() {
+        let mut raw = Vec::new();
+        for i in 0..30 {
+            raw.extend(format!("\x1b[31mline {i}\x1b[0m\r\n").as_bytes());
+        }
+        raw.extend(b"\x1b[?1049hfull screen app");
+        let text = plain_history(&raw, 5, 40);
+        assert!(text.starts_with("line 0\nline 1\n"), "{text}");
+        assert!(text.ends_with("line 29"), "{text}");
+        assert!(!text.contains('\x1b'));
     }
 
     #[test]

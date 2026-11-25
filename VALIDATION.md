@@ -38,7 +38,8 @@ fires each CLI's hooks the way that CLI would, so status (running / done / waiti
 Lines it understands: `work N` (busy for N seconds, then done), `ask` (permission prompt),
 `lines N`, `exit [C]`, `keyboard` / `kitty N` / `mok N` (the extended keyboard modes Claude
 Code switches on: test key handling with these on, the owner uses iTerm2), `mouse`,
-`size`, `args`; anything else is echoed. Like Claude Code, a prompt passed as the last
+`size`, `args`; anything else is echoed. Run with `-p` (like `claude -p`) it writes a
+session summary from its stdin instead, so it's also the summarizing CLI in tests (M10). Like Claude Code, a prompt passed as the last
 argument (`-p "work 3"`) is its first message. Terminals in tests run `/bin/sh` with a
 clean environment (`HARNESS_SHELL_BIN=/bin/sh`).
 

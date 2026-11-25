@@ -89,6 +89,19 @@ pub struct SpawnSpec {
     pub launch_hooks: bool,
 }
 
+/// A one-off question for a CLI run headless (no terminal), e.g. to write a session's
+/// summary (M10). Its answer is what the command prints; the text to work on goes to its
+/// stdin.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessOpts {
+    /// What to do with the text on stdin.
+    pub prompt: String,
+    /// Model to use (the CLI's own name for it), if not the CLI's default.
+    pub model: Option<String>,
+    /// Folder to run it in (a scratch folder, so no project's settings or hooks apply).
+    pub cwd: PathBuf,
+}
+
 /// Where a CLI's per-folder hooks (installed in the user's project) should send events.
 #[derive(Debug, Clone)]
 pub struct HookTarget {
@@ -213,6 +226,20 @@ pub trait Adapter: Send + Sync {
     /// out. Read-only: never edits anything.
     fn mcp_sources(&self, _ctx: &McpContext) -> Vec<McpConfigSource> {
         Vec::new()
+    }
+
+    /// The command that answers [`HeadlessOpts::prompt`] about the text on its stdin and
+    /// prints the answer, without a terminal and without saving a conversation. `None` if
+    /// this CLI can't (it then can't write summaries).
+    fn headless(&self, _opts: &HeadlessOpts) -> Option<SpawnSpec> {
+        None
+    }
+
+    /// The conversation this CLI saved for `native_id` (its own conversation id) started
+    /// in `ctx.cwd`: one entry per prompt, reply and tool call, oldest first, as plain
+    /// text. `None` if it can't be found or read (harness then uses the scrollback).
+    fn saved_conversation(&self, _native_id: &str, _ctx: &McpContext) -> Option<Vec<String>> {
+        None
     }
 }
 

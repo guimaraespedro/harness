@@ -328,6 +328,19 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
         self.client.todo(op)
     }
 
+    fn summarize(
+        &self,
+        ids: &[String],
+        start: bool,
+    ) -> anyhow::Result<Vec<harness_core::SessionSummary>> {
+        let env = if start {
+            client_env()
+        } else {
+            Default::default()
+        };
+        self.client.summarize(ids, start, env)
+    }
+
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {
         self.client.kill(id, delete_worktree)
     }

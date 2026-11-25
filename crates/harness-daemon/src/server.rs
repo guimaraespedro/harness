@@ -3,6 +3,7 @@
 use crate::notify::{Notifier, SafePoint};
 use crate::session::{NewSession, Output, Session};
 use crate::store::Store;
+use crate::summary::{Outcome, Summaries};
 use crate::worktree;
 use harness_adapters::Registry;
 use harness_core::config::Settings;
@@ -54,6 +55,10 @@ pub struct Daemon {
     notifying_watchers: Arc<AtomicUsize>,
     /// One resume at a time, so two clients attaching at once don't start the tool twice.
     resume_lock: Mutex<()>,
+    /// Session summaries (M10).
+    summaries: Summaries,
+    /// Summarizing CLIs running at once.
+    summary_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Everything needed to start (or restart) an agent process for a session.
@@ -112,6 +117,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         events: broadcast::channel(64).0,
         notifying_watchers: Arc::new(AtomicUsize::new(0)),
         resume_lock: Mutex::new(()),
+        summaries: Summaries::default(),
+        summary_slots: Arc::new(tokio::sync::Semaphore::new(crate::summary::MAX_PARALLEL)),
     });
     daemon.cleanup_stale_hooks();
     // Files generated for sessions of a previous run; those sessions are gone.
@@ -602,6 +609,7 @@ impl Daemon {
                     message: format!("{e:#}"),
                 },
             },
+            Request::Summarize { ids, start, env } => self.summarize(ids, start, env),
             Request::Shutdown => {
                 self.shutdown.notify_one();
                 Response::Ok
@@ -642,6 +650,118 @@ impl Daemon {
                 message: format!("{e:#}"),
             },
         }
+    }
+
+    /// `Request::Summarize`: where each session's summary is, starting the ones asked for.
+    fn summarize(
+        self: &Arc<Self>,
+        ids: Vec<String>,
+        start: bool,
+        env: BTreeMap<String, String>,
+    ) -> Response {
+        let mut summaries = Vec::new();
+        for key in ids {
+            let Ok(s) = self.find(&key) else { continue };
+            if start && self.summaries.begin(&s) {
+                let d = Arc::clone(self);
+                let env = env.clone();
+                let job = Arc::clone(&s);
+                tokio::spawn(async move { d.summary_job(job, env).await });
+            }
+            summaries.push(self.summaries.report(&s));
+        }
+        Response::Summaries { summaries }
+    }
+
+    /// Write session `s`'s summary: from the cache if its input hasn't changed, else with
+    /// the summarizing CLI (`config.json` `summarize`, Claude Code by default).
+    async fn summary_job(self: Arc<Self>, s: Arc<Session>, env: BTreeMap<String, String>) {
+        let seq = s.output_seq();
+        let info = s.info();
+        let kind = info.kind;
+        let mut vars: BTreeMap<String, String> = std::env::vars().collect();
+        vars.extend(env.clone());
+        let ctx = harness_core::McpContext {
+            home: vars
+                .get("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/")),
+            cwd: info.cwd.clone(),
+            env: vars,
+        };
+        let session = Arc::clone(&s);
+        let built =
+            tokio::task::spawn_blocking(move || crate::summary::build_input(&session, &info, &ctx))
+                .await;
+        let (input, key) = match built {
+            Ok(i) => i,
+            Err(e) => {
+                let why = format!("reading the session failed: {e}");
+                return self.summaries.finish(&s.id, seq, Outcome::Failed(why));
+            }
+        };
+        let instructions = harness_core::summary::instructions(kind);
+        match self.store.summary(&s.id) {
+            Ok(Some((k, text, at))) if k == key => {
+                return self
+                    .summaries
+                    .finish(&s.id, seq, Outcome::Written { text, at });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(session = %s.id, "reading the saved summary failed: {e:#}"),
+        }
+        let outcome = match self.run_summarizer(instructions, input, &env).await {
+            Ok(text) => {
+                let at = crate::session::now_secs();
+                if !s.is_removed() {
+                    if let Err(e) = self.store.save_summary(&s.id, &key, &text, at) {
+                        tracing::warn!(session = %s.id, "saving the summary failed: {e:#}");
+                    }
+                }
+                Outcome::Written { text, at }
+            }
+            Err(why) => {
+                tracing::info!(session = %s.id, "summary failed: {why}");
+                Outcome::Failed(why)
+            }
+        };
+        self.summaries.finish(&s.id, seq, outcome);
+    }
+
+    /// Ask the summarizing CLI, headless, waiting for a free slot first.
+    async fn run_summarizer(
+        &self,
+        prompt: String,
+        input: String,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let settings = Settings::load_or_default(&self.paths.config_file()).summarize;
+        let registry = Registry::load(&self.paths.config_file()).map_err(|e| format!("{e:#}"))?;
+        let tool = settings.tool.clone();
+        let adapter = registry.get(&tool).ok_or_else(|| {
+            format!("the summarizing tool `{tool}` (config.json \"summarize\") isn't a known tool")
+        })?;
+        let cwd = self.paths.run_dir().join("summaries");
+        std::fs::create_dir_all(&cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
+        let spec = adapter
+            .headless(&harness_core::HeadlessOpts {
+                prompt,
+                model: settings.model.clone(),
+                cwd,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "`{tool}` can't write summaries; set \"summarize\": {{\"tool\": \"claude\"}} in {}",
+                    self.paths.config_file().display()
+                )
+            })?;
+        let _slot = self
+            .summary_slots
+            .acquire()
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::summary::run_headless(spec, env, input, crate::summary::TIMEOUT).await
     }
 
     /// Move cards whose agent started working again or finished (see `auto_move`).
@@ -1022,6 +1142,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&s.id);
         self.store.remove(&s.id)?;
+        self.summaries.forget(&s.id);
         // A card it was working on goes back to "To do" (unless it's done).
         if let Err(e) = self.store.unlink_todos(&s.id) {
             tracing::warn!(session = %s.id, "unlinking to-dos failed: {e:#}");

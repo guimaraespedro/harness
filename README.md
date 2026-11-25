@@ -101,6 +101,10 @@ the terminal dashboard work side by side on the same sessions.
   Tag a card with a project, or keep it for yourself. Start an agent on a card with one
   click: the card moves to *in progress*, then to *to review* when the agent finishes. Kept
   in harness's own database, never in your repository.
+- **Catch up.** Press **Summarize** and get a few lines per session: what it was asked,
+  what it did, where it is now, and whether it needs you. Written by your own agent CLI
+  (Claude Code's `claude -p` by default), only when you ask, and reused until the session
+  prints something new.
 
 ### Safe with your files
 
@@ -152,6 +156,8 @@ just another window onto the same background process: quitting it never stops an
 | ⌘-click / Shift-click | Select several; then ⌘A selects the whole project, ⌫ kills them (one confirm), Esc clears |
 | **Clean up** (project header) | Remove ended, closed and idle sessions; untick any to keep |
 | **Board** tab (⌘B) | Cards in columns: **+ Add a card**, click one to edit (title, notes, project), drag between columns, **▶ Start** an agent on one, filter by project. Keys: arrows, Return opens, Space done, ⌫ deletes |
+| **Summarize** (above the list) / ⇧⌘S | A summary of every session in the project, newest activity first; click a name to open it. **Summarize** in a session's header (⌥⌘S) does just that one |
+| drag the list's edge | Make the list wider or narrower (double-click: back to normal); remembered after quitting |
 | ⌘F | Filter the list (Esc clears it) |
 | ⌘1–⌘9, ⌘↑ / ⌘↓ | Jump to the nth session, previous / next session |
 | ⌘M | MCP servers (click one for its tools or error; Re-check). ⌘0 or Esc goes back |
@@ -194,6 +200,7 @@ sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits i
 | `Space` / `Esc` | Mark / unmark a session; clear the marks |
 | `C` | Clean up: remove ended, closed and idle sessions in this project |
 | `T` | The board: `←→↑↓` select, `a` add, `e` edit (title, notes, project), `H`/`L` move to another column, `K`/`J` reorder, `space` done, `x` delete, `Enter` start an agent (or go to it), `w` start in a worktree, `p` filter by project, `C` clear done |
+| `S` / `s` | Catch up: a summary of every session in this project / of the selected one (`↑↓` select, `Enter` opens it, `S` again redoes what changed, `Esc` back) |
 | `/` | Filter |
 | `?` | Help |
 | `q` | Quit the dashboard (agents keep running) |

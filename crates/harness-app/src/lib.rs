@@ -10,6 +10,7 @@ pub mod app;
 #[cfg(all(feature = "automation", target_os = "macos"))]
 pub mod automation;
 pub mod bridge;
+pub mod catchup;
 pub mod env;
 pub mod locate;
 pub mod mcp_page;

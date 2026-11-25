@@ -3,6 +3,66 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M10: catch up
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+Summaries are written by Claude Code (`claude -p`), so they use your Claude account like any
+prompt does. They're only written when you press the button. To use a cheaper model for
+them, add this to `~/.harness/config.json`:
+
+```json
+{ "summarize": { "model": "haiku" } }
+```
+
+**In the app** (`harness app`):
+
+1. Have three agents in one project: one that has finished, one asking you a question
+   (e.g. a permission prompt), one still working.
+
+2. **Summarize the project.** Click **Summarize** next to the filter box (or ⇧⌘S). A panel
+   covers the terminal: one card per session, newest activity first, each saying
+   "summarizing…" until its summary comes in: **Asked**, **Did**, **Now**, **Needs you**.
+   The one asking you something is red, with what it needs; the header says "1 needs you".
+   You can tell what each one did without opening it.
+
+3. **Press it again right away** (**Summarize again**): the ones that haven't printed
+   anything since are there instantly. The one still working says "updating…" (its last
+   summary stays up, dimmed) and is redone. A card saying "it has printed more since" is
+   older than what the session did after it.
+
+4. **Open one.** Click a session's name in the panel: the panel closes and you're in that
+   session. **Esc** or **Close** closes the panel.
+
+5. **Just one session.** **Summarize** in a session's header (or ⌥⌘S): its summary in a
+   box over the top of the terminal.
+
+6. **If something's wrong** (Claude Code not installed, not logged in, too slow), that
+   session's card says why in red; the others still work.
+
+7. **The list's width.** Drag the line between the session list and the terminal: wider
+   (up to half the window) or narrower (down to what the Sessions/Board tabs need). Quit
+   the app (⌘Q) and open it again: same width. Double-click the line: back to normal.
+
+**In the dashboard** (`harness`):
+
+8. **S** shows the catch-up screen for the current project tab: the same summaries, one
+   block per session. `↑↓` select, `Enter` opens the selected session to type into, `S`
+   again redoes only what changed, `Esc` back. **s** on the list does just the selected
+   session.
+
+9. **Acceptance:** with three agents in a project (one finished, one asking a question, one
+   still working), press Summarize: without opening any of them you can tell what each did
+   and that one is waiting for your answer. Press it again right away: instant (only the
+   working one is redone). Drag the list wider, quit and reopen the app: still that wide.
+
 ## How to try it — M9: the board
 
 **Before you start (once):** update the command line and the app (this stops the
