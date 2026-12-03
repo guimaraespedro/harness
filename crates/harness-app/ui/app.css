@@ -88,24 +88,77 @@ body.resizing, body.resizing * { cursor: col-resize !important; }
 
 /* ---- main ---- */
 #main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
-#header { height: 38px; flex: none; display: flex; align-items: center; padding: 0 14px; gap: 12px;
-  border-bottom: 1px solid var(--line); background: var(--bg); }
-#title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#title .tname { font-weight: 600; }
-#title .tmeta { color: var(--dim); }
-#title .tfolder { color: var(--faint); margin-left: 8px; font-size: 12px; }
-#status { font-weight: 600; white-space: nowrap; }
-#btn-sum-session { flex: none; padding: 2px 9px; font-size: 12px; }
 #banner { flex: none; padding: 8px 14px; background: #2a2416; color: #f0d58c; border-bottom: 1px solid #4a3f22;
   display: flex; gap: 10px; align-items: center; }
-#banner.error { background: #2d1a1a; color: #ffaba8; border-color: #5a2a2a; }
-#banner .spacer { flex: 1; }
-#term-wrap { flex: 1; min-height: 0; padding: 6px 4px 4px 10px; background: #0f1115; }
-#term { width: 100%; height: 100%; }
-#mcpbar { flex: none; padding: 5px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim);
+#banner.error, .pbanner.error { background: #2d1a1a; color: #ffaba8; border-color: #5a2a2a; }
+#banner .spacer, .pbanner .spacer { flex: 1; }
+
+/* ---- panes: up to four sessions side by side (a grid set by app.js) ---- */
+#panes { flex: 1; min-height: 0; display: grid; position: relative; background: var(--line); gap: 1px; }
+.pane { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg);
+  outline: none; }
+.phead { height: 38px; flex: none; display: flex; align-items: center; padding: 0 14px; gap: 12px;
+  border-bottom: 1px solid var(--line); background: var(--bg); }
+.ptitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ptitle .tname { font-weight: 600; }
+.ptitle .tmeta { color: var(--dim); }
+.ptitle .tfolder { color: var(--faint); margin-left: 8px; font-size: 12px; }
+.ptitle input.rename { font-weight: 600; padding: 1px 4px; width: 16em; max-width: 100%; }
+.pstatus { font-weight: 600; white-space: nowrap; }
+.phead button { flex: none; padding: 2px 9px; font-size: 12px; }
+.phead .p-mcp.on { background: #2c3442; border-color: #56607a; }
+.phead .p-close { padding: 2px 7px; color: var(--dim); background: transparent; border-color: transparent; }
+.phead .p-close:hover { color: var(--text); background: #343b47; }
+.pbanner { flex: none; padding: 8px 14px; background: #2a2416; color: #f0d58c; border-bottom: 1px solid #4a3f22;
+  display: flex; gap: 10px; align-items: center; }
+.pterm-wrap { flex: 1; min-height: 0; padding: 6px 4px 4px 10px; background: #0f1115; }
+.pterm { width: 100%; height: 100%; }
+.pmcp { flex: none; padding: 5px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 26px; }
-#mcpbar .label { color: var(--faint); font-weight: 600; margin-right: 8px; letter-spacing: .05em; }
-#mcpbar .item { margin-right: 14px; color: var(--text); }
+.pmcp .label { color: var(--faint); font-weight: 600; margin-right: 8px; letter-spacing: .05em; }
+.pmcp .item { margin-right: 14px; color: var(--text); }
+/* Side by side: the pane that gets the keys has a blue edge; the others' headers are dimmer. */
+#panes.multi .pane::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 7;
+  box-shadow: inset 0 0 0 1px transparent; }
+#panes.multi .pane.focused::after { box-shadow: inset 0 0 0 2px var(--accent); }
+#panes.multi .pane:not(.focused) .phead { background: #171a20; }
+#panes.multi .pane:not(.focused) .ptitle .tname { color: var(--dim); }
+#panes.multi .phead { padding: 0 8px 0 12px; gap: 8px; }
+#panes.multi .ptitle .tfolder { display: none; }
+/* Not much room: just the status dot and the name (the rest is in the tooltips). */
+@container (max-width: 600px) {
+  .pstatus .lbl, .ptitle .tmeta, .ptitle .tfolder { display: none; }
+}
+/* Narrow panes: the name comes first; Summarize shrinks to an icon, a summary's labels go above
+   their text. */
+.pane { container-type: inline-size; }
+.phead .p-sum .i { display: none; fill: currentColor; vertical-align: -1px; }
+@container (max-width: 460px) {
+  .phead { gap: 6px; padding: 0 6px 0 10px; }
+  .phead .p-sum .t { display: none; }
+  .phead .p-sum .i { display: inline-block; }
+  .phead .p-sum, .phead .p-mcp { padding: 2px 6px; }
+  .cu-head { flex-wrap: wrap; gap: 6px; padding: 8px 10px; }
+  .cu-head h1 { flex: 1 1 100%; }
+  .cu-head button { padding: 2px 8px; font-size: 12px; white-space: nowrap; }
+  #cu-items { padding: 4px 10px 12px; }
+  .ci { padding: 8px 10px; }
+  .ci-head { flex-wrap: wrap; }
+  .ci-lines { grid-template-columns: 1fr; gap: 0; margin-left: 0; }
+  .ci-lines dd { margin-bottom: 5px; }
+  .ci-wait, .ci-error { margin-left: 0; }
+}
+/* The lines between panes. */
+.pdiv { position: absolute; z-index: 4; }
+.pdiv.cols { top: 0; bottom: 0; width: 7px; cursor: col-resize; }
+.pdiv.rows { left: 0; right: 0; height: 7px; cursor: row-resize; }
+.pdiv:hover, body.resizing .pdiv.cols, body.resizing-rows .pdiv.rows { background: rgba(76, 141, 255, .35); }
+body.resizing-rows, body.resizing-rows * { cursor: row-resize !important; }
+/* A session dragged from the list onto a pane. */
+.pdrop { display: none; position: absolute; inset: 0; z-index: 8; pointer-events: none;
+  background: rgba(76, 141, 255, .14); box-shadow: inset 0 0 0 2px var(--accent); align-items: center; justify-content: center; }
+.pane.drop .pdrop { display: flex; }
+.pdrop span { background: var(--accent); color: white; font-weight: 600; padding: 6px 14px; border-radius: 8px; }
 .ok { color: var(--running); } .auth { color: var(--done); } .failing { color: var(--waiting); }
 .checking, .off { color: var(--faint); }
 
@@ -115,7 +168,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; }
 .xterm-viewport::-webkit-scrollbar-thumb { background: #3a414d; border-radius: 5px; }
 
 /* ---- empty ---- */
-#empty { position: absolute; inset: 38px 0 0 0; display: flex; align-items: center; justify-content: center; background: var(--bg); }
+#empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--bg); }
 .empty-box { text-align: center; color: var(--dim); }
 .empty-box h1 { color: var(--text); font-size: 20px; font-weight: 600; }
 
@@ -251,7 +304,7 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top
    one session. */
 #catchup { position: absolute; inset: 38px 0 0 0; background: var(--bg); display: flex; flex-direction: column;
   z-index: 3; outline: none; }
-#catchup.single { inset: 38px 0 auto 0; max-height: 65%; border-bottom: 1px solid #3a414d;
+#catchup.single { inset: 38px 0 auto 0; max-height: 65%; z-index: 6; border-bottom: 1px solid #3a414d;
   box-shadow: 0 12px 30px rgba(0,0,0,.45); }
 .cu-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .cu-head h1 { font-size: 14px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

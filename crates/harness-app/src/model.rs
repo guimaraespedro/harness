@@ -528,6 +528,29 @@ impl ListState {
         }
     }
 
+    /// A session's header (above its terminal).
+    pub fn current(&self, s: &SessionInfo) -> Current {
+        let (glyph, class) = glyph(s);
+        Current {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            tool: if s.is_terminal() {
+                s.program()
+            } else {
+                s.tool.clone()
+            },
+            model: s.model.clone(),
+            branch: s.worktree.as_ref().map(|w| w.branch.clone()),
+            folder: self.tilde(&s.cwd),
+            glyph,
+            class,
+            label: s.status_label(),
+            running: s.is_running(),
+            terminal: s.is_terminal(),
+            stopped: s.state == SessionState::Stopped,
+        }
+    }
+
     fn tilde(&self, p: &Path) -> String {
         harness_tui::mcp::tilde(p, &self.home)
     }
@@ -604,27 +627,7 @@ impl ListState {
             .selected
             .as_ref()
             .and_then(|id| sessions.iter().find(|s| &s.id == id));
-        let current = current_session.map(|s| {
-            let (glyph, class) = glyph(s);
-            Current {
-                id: s.id.clone(),
-                name: s.name.clone(),
-                tool: if s.is_terminal() {
-                    s.program()
-                } else {
-                    s.tool.clone()
-                },
-                model: s.model.clone(),
-                branch: s.worktree.as_ref().map(|w| w.branch.clone()),
-                folder: self.tilde(&s.cwd),
-                glyph,
-                class,
-                label: s.status_label(),
-                running: s.is_running(),
-                terminal: s.is_terminal(),
-                stopped: s.state == SessionState::Stopped,
-            }
-        });
+        let current = current_session.map(|s| self.current(s));
         let folder = match current_session {
             Some(s) => self.root_of(&s.cwd).display().to_string(),
             None => dirs::home_dir()

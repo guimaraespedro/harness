@@ -36,14 +36,9 @@
     <div id="splitter" title="Drag to make the list wider or narrower · double-click for the default width"></div>
 
     <main id="main">
-      <header id="header" data-tauri-drag-region>
-        <div id="title" data-tauri-drag-region></div>
-        <div id="status" data-tauri-drag-region></div>
-        <button id="btn-sum-session" title="What did this session do? (⌥⌘S)">Summarize</button>
-      </header>
       <div id="banner" hidden></div>
-      <div id="term-wrap"><div id="term"></div></div>
-      <div id="mcpbar"></div>
+      <!-- One pane per session shown (up to four side by side), drawn by app.js. -->
+      <div id="panes"></div>
 
       <section id="catchup" hidden tabindex="-1" aria-label="Summaries">
         <div class="cu-head">
@@ -68,7 +63,7 @@
         <div id="mcp-table"></div>
       </section>
 
-      <section id="empty" hidden>
+      <section id="empty" hidden data-tauri-drag-region>
         <div class="empty-box">
           <h1>No sessions yet</h1>
           <p>Start an AI agent or a plain terminal. They keep running when you quit the app.</p>

@@ -3,6 +3,48 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M11: side by side
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+**In the app** (`harness app`), with a Claude session, a Codex session, a second Claude
+session and a terminal open (⌘N / ⌘T):
+
+1. **Open four at once.** ⌘-click the four sessions in the list, right-click one →
+   **Open 4 Side by Side**. They show in a 2×2 grid, each live, with its own header (name,
+   status, Summarize, MCP, ✕).
+
+2. **Type into each.** Click a pane: it gets a blue edge and your keys. Give each agent a
+   prompt; run something long in the terminal (e.g. `ping -c 30 localhost`). All four keep
+   updating while you type in one. ⌥⌘ + an arrow key moves to the pane next to it.
+
+3. **Answer a question in one pane.** When an agent asks for permission, click its pane
+   and answer; the others carry on. No notification pops up for a session you can see.
+
+4. **Resize.** Make the window smaller and bigger: each session reflows to its own pane
+   (in the terminal, `stty size` shows its pane's size). Drag the lines between the panes;
+   double-click a line to make them equal again.
+
+5. **Close a pane.** Click ✕ on one (or ⌘W for the one with the blue edge): the other
+   three fill the space, and the closed session is still running in the list.
+
+6. **Quit and reopen** (⌘Q, then `harness app`): the same three panes are back, same
+   sizes.
+
+7. **Other ways in.** Right-click a session that isn't showing → **Open Beside**. Or drag a
+   session from the list onto a pane: it opens beside it ("Open beside"), or, with four
+   open, takes that pane's place ("Show it here"). Clicking a session in the list shows it
+   in the pane with the blue edge.
+
+8. **Back to one.** Close panes until one is left: the app looks as it did before.
+
 ## How to try it — M10: catch up
 
 **Before you start (once):** update the command line and the app (this stops the

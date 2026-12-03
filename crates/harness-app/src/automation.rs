@@ -1,6 +1,7 @@
 //! Test-only driver (cargo feature `automation`, env `HARNESS_APP_AUTOMATION=<dir>`):
 //! every `<dir>/*.js` file is run in the page, every `<dir>/*.shot` file saves a snapshot
-//! of the page as `<dir>/<name>.tiff`; each file is deleted once handled. Lets the built
+//! of the page as `<dir>/<name>.tiff`, every `<dir>/*.size` file (`WIDTHxHEIGHT`) resizes
+//! the window; each file is deleted once handled. Lets the built
 //! app be checked (clicks, typing, screenshots) without screen-recording or accessibility
 //! permissions. Not compiled into normal builds.
 
@@ -34,6 +35,16 @@ pub fn start(app: AppHandle) {
                     let _ = std::fs::remove_file(&f);
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(&js);
+                    }
+                }
+                Some("size") => {
+                    let text = std::fs::read_to_string(&f).unwrap_or_default();
+                    let _ = std::fs::remove_file(&f);
+                    let wh = text.trim().split_once('x').and_then(|(w, h)| {
+                        Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?))
+                    });
+                    if let (Some((w, h)), Some(win)) = (wh, app.get_webview_window("main")) {
+                        let _ = win.set_size(tauri::LogicalSize::new(w, h));
                     }
                 }
                 Some("shot") => {

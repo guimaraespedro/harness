@@ -4,8 +4,9 @@
 use crate::bridge::Bridge;
 use crate::catchup::{panel_view, Panel, PanelView, UiState};
 use crate::env::{agent_env, fallback_env, login_shell_env, mac_locale, user_shell};
-use crate::model::{board_view, mcp_bar, BoardView, ListState, ListView, McpBar};
+use crate::model::{board_view, BoardView, ListState, ListView};
 use crate::notify::{self, Notifier};
+use crate::panes::{self, Axis, Dir, Layout, PanesView, MAX_PANES};
 use harness_client::{client_env, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
@@ -16,7 +17,7 @@ use harness_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody};
@@ -47,7 +48,8 @@ pub enum DaemonView {
 pub struct Model {
     pub list: ListView,
     pub board: BoardView,
-    pub mcp_bar: Option<McpBar>,
+    /// The sessions side by side (one pane: the selected session, as before).
+    pub panes: PanesView,
     pub daemon: DaemonView,
     pub filter: String,
     /// The summary panel (Summarize), if open.
@@ -68,9 +70,18 @@ pub struct Shared {
     summaries: Mutex<HashMap<String, SessionSummary>>,
     mcp: Mutex<Option<McpReport>>,
     daemon: Mutex<DaemonView>,
-    /// The live attach stream of the session in the terminal view.
-    bridge: Mutex<Option<Bridge>>,
-    /// Bumped on every attach, so a slow attach that's been overtaken is dropped.
+    /// The sessions side by side; the focused pane is `list.selected`.
+    layout: Mutex<Layout>,
+    /// The layout last written to `app.json`.
+    saved_layout: Mutex<Layout>,
+    /// The session list came from the daemon at least once (until then the remembered
+    /// panes can't be checked against it).
+    loaded: AtomicBool,
+    /// The live attach stream of each session shown in a pane.
+    bridges: Mutex<HashMap<String, Bridge>>,
+    /// The latest attach (or detach) per session, so a slow attach that's been overtaken
+    /// is dropped.
+    gens: Mutex<HashMap<String, u64>>,
     attach_gen: AtomicU64,
     last_model: Mutex<Option<Model>>,
     /// Wakes the poller early (after a change made from the app).
@@ -83,6 +94,7 @@ impl Shared {
         let home = dirs::home_dir()
             .map(|h| h.display().to_string())
             .unwrap_or_default();
+        let layout = UiState::load(&paths.home).layout;
         Arc::new(Self {
             paths,
             client: RwLock::new(None),
@@ -95,7 +107,11 @@ impl Shared {
             summaries: Mutex::new(HashMap::new()),
             mcp: Mutex::new(None),
             daemon: Mutex::new(DaemonView::Starting),
-            bridge: Mutex::new(None),
+            saved_layout: Mutex::new(layout.clone()),
+            layout: Mutex::new(layout),
+            loaded: AtomicBool::new(false),
+            bridges: Mutex::new(HashMap::new()),
+            gens: Mutex::new(HashMap::new()),
             attach_gen: AtomicU64::new(0),
             last_model: Mutex::new(None),
             poke: (Mutex::new(false), Condvar::new()),
@@ -133,26 +149,37 @@ impl Shared {
             .unwrap_or(false)
     }
 
-    fn viewed(&self) -> Option<String> {
-        lock(&self.bridge).as_ref().map(|b| b.id().to_string())
+    /// The sessions shown in the app's panes.
+    fn viewed(&self) -> Vec<String> {
+        lock(&self.bridges).keys().cloned().collect()
     }
 
     pub fn model(&self) -> Model {
         let sessions = lock(&self.sessions).clone();
         let todos = lock(&self.todos).clone();
         let mut list = lock(&self.list);
+        let mut layout = lock(&self.layout);
+        let loaded = self.loaded.load(Ordering::SeqCst);
+        let exists = |id: &str| sessions.iter().any(|s| s.id == id);
+        if loaded {
+            layout.sync(exists, &mut list.selected);
+        }
         let view = list.view_with(&sessions, &todos, now_secs());
+        if loaded {
+            layout.sync(exists, &mut list.selected);
+        }
         let board = board_view(&todos, &sessions, &list.board_filter);
-        let current = view
-            .selected
-            .as_ref()
-            .and_then(|id| sessions.iter().find(|s| &s.id == id));
         let mcp = lock(&self.mcp);
+        let panes = if loaded {
+            panes::view(&layout, &list, &sessions, mcp.as_ref())
+        } else {
+            PanesView::default()
+        };
         let catch_up = lock(&self.panel)
             .as_ref()
             .map(|p| panel_view(p, &sessions, &lock(&self.summaries), now_secs()));
         Model {
-            mcp_bar: mcp_bar(mcp.as_ref(), current),
+            panes,
             list: view,
             board,
             daemon: lock(&self.daemon).clone(),
@@ -161,9 +188,43 @@ impl Shared {
         }
     }
 
+    /// Change the panes; the focused one becomes the selected session.
+    fn change_layout<T>(&self, f: impl FnOnce(&mut Layout, &mut ListState) -> T) -> T {
+        let out = {
+            let mut list = lock(&self.list);
+            let mut layout = lock(&self.layout);
+            let out = f(&mut layout, &mut list);
+            if let Some(id) = layout.focused_id() {
+                list.selected = Some(id.to_string());
+            }
+            out
+        };
+        self.publish();
+        out
+    }
+
+    /// Remember the panes in `app.json` when they changed.
+    fn save_layout(&self) {
+        if !self.loaded.load(Ordering::SeqCst) {
+            return;
+        }
+        let layout = lock(&self.layout).clone();
+        let mut saved = lock(&self.saved_layout);
+        if *saved == layout {
+            return;
+        }
+        let mut ui = UiState::load(&self.paths.home);
+        ui.layout = layout.clone();
+        match ui.save(&self.paths.home) {
+            Ok(()) => *saved = layout,
+            Err(e) => tracing::warn!("saving the panes failed: {e:#}"),
+        }
+    }
+
     /// Send the model to the page if it changed; keep the Dock badge up to date.
     pub fn publish(&self) {
         let model = self.model();
+        self.save_layout();
         {
             let mut last = lock(&self.last_model);
             if last.as_ref() == Some(&model) {
@@ -230,6 +291,7 @@ impl Shared {
         match client.sessions() {
             Ok(s) => {
                 *lock(&self.sessions) = s;
+                self.loaded.store(true, Ordering::SeqCst);
                 *lock(&self.daemon) = DaemonView::Running;
                 if with_mcp {
                     if let Ok(r) = client.mcp(Vec::new(), false) {
@@ -330,18 +392,29 @@ impl Shared {
 
     /// The attach stream ended by itself (session exited or killed, daemon gone).
     fn attach_ended(&self, id: &str, gen: u64) {
-        if self.attach_gen.load(Ordering::SeqCst) != gen {
+        if lock(&self.gens).get(id) != Some(&gen) {
             return;
         }
-        let mut bridge = lock(&self.bridge);
-        if bridge.as_ref().is_some_and(|b| b.id() == id) {
-            *bridge = None;
-        }
-        drop(bridge);
+        lock(&self.bridges).remove(id);
         if let Some(app) = lock(&self.app).clone() {
             let _ = app.emit("attach-ended", id);
         }
         self.poke();
+    }
+
+    /// A new attach (or detach) of session `id`: what overtakes any older one.
+    fn next_gen(&self, id: &str) -> u64 {
+        let gen = self.attach_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.gens).insert(id.to_string(), gen);
+        gen
+    }
+
+    /// ⌘W in the sessions page: close the focused pane (false: it's the only one).
+    pub fn close_focused_pane(&self) -> bool {
+        self.change_layout(|layout, _| match layout.focused_id().map(String::from) {
+            Some(id) => layout.close(&id),
+            None => false,
+        })
     }
 
     /// Show the window on a session (a notification was clicked).
@@ -555,8 +628,8 @@ async fn attach(
     output: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     let shared = state.inner().clone();
-    let gen = shared.attach_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    lock(&shared.bridge).take(); // detach from the previous one now
+    let gen = shared.next_gen(&id);
+    lock(&shared.bridges).remove(&id); // let go of an older stream of it now
     blocking(move || {
         let client = shared.client()?;
         let env = shared.agent_env();
@@ -573,25 +646,25 @@ async fn attach(
             move || ended.attach_ended(&ended_id, gen),
         )
         .map_err(err)?;
-        if shared.attach_gen.load(Ordering::SeqCst) != gen {
-            return Err("superseded".into()); // another session was picked meanwhile
+        if lock(&shared.gens).get(&id) != Some(&gen) {
+            return Err("superseded".into()); // the pane moved on meanwhile
         }
-        *lock(&shared.bridge) = Some(bridge);
+        lock(&shared.bridges).insert(id, bridge);
         shared.poke();
         Ok(())
     })
     .await
 }
 
+/// Let go of session `id`'s stream (its pane shows another session, or closed).
 #[tauri::command]
-fn detach(state: St<'_>) {
-    state.attach_gen.fetch_add(1, Ordering::SeqCst);
-    lock(&state.bridge).take();
+fn detach(state: St<'_>, id: String) {
+    state.next_gen(&id);
+    lock(&state.bridges).remove(&id);
     state.poke();
 }
 
-/// Keys typed in the terminal view (raw bytes; header `x-session` = the session they're
-/// meant for, so keys in flight while switching don't land in the next one).
+/// Keys typed in a pane (raw bytes; header `x-session` = the session they're meant for).
 #[tauri::command]
 fn input(state: St<'_>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let InvokeBody::Raw(bytes) = request.body() else {
@@ -601,8 +674,8 @@ fn input(state: St<'_>, request: tauri::ipc::Request<'_>) -> Result<(), String> 
         .headers()
         .get("x-session")
         .and_then(|v| v.to_str().ok());
-    if let Some(b) = lock(&state.bridge).as_ref() {
-        if target.is_none_or(|t| t == b.id()) {
+    if let Some(t) = target {
+        if let Some(b) = lock(&state.bridges).get(t) {
             b.write(bytes.clone());
         }
     }
@@ -780,6 +853,10 @@ fn session_menu(
             0
         }
     };
+    let (in_pane, panes, full) = {
+        let layout = lock(&state.layout);
+        (layout.contains(&id), layout.len(), layout.is_full())
+    };
     let item = |action: &str, label: &str| {
         MenuItemBuilder::with_id(format!("ctx|{action}|{id}"), label)
             .build(&app)
@@ -787,11 +864,25 @@ fn session_menu(
     };
     let mut menu = MenuBuilder::new(&app);
     if many > 0 {
+        if many <= MAX_PANES {
+            menu = menu
+                .item(&item("side_by_side", &format!("Open {many} Side by Side"))?)
+                .separator();
+        }
         let menu = menu
             .item(&item("kill", &format!("Kill {many} Sessions…"))?)
             .build()
             .map_err(|e| e.to_string())?;
         return menu.popup(window).map_err(|e| e.to_string());
+    }
+    if !in_pane {
+        let beside = MenuItemBuilder::with_id(format!("ctx|beside|{id}"), "Open Beside")
+            .enabled(!full)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
+        menu = menu.item(&beside).separator();
+    } else if panes > 1 {
+        menu = menu.item(&item("close_pane", "Close Pane")?).separator();
     }
     if !s.is_running() {
         menu = menu.item(&item(
@@ -869,6 +960,103 @@ fn close_catch_up(state: St<'_>) {
     state.publish();
 }
 
+// ---------------------------------------------------------------------------------------
+// Side by side
+
+/// "Open Beside": a pane for `id` next to the focused one.
+#[tauri::command]
+fn open_beside(state: St<'_>, id: String) -> Result<(), String> {
+    state.change_layout(|layout, _| layout.open_beside(&id))
+}
+
+/// "Open Side by Side" on the multi-selection: exactly those, in list order.
+#[tauri::command]
+fn open_side_by_side(state: St<'_>) {
+    let sessions = lock(&state.sessions).clone();
+    state.change_layout(|layout, list| {
+        let mut ids: Vec<String> = list
+            .order(&sessions)
+            .into_iter()
+            .filter(|id| list.marked.contains(id))
+            .collect();
+        for id in &list.marked {
+            if !ids.contains(id) {
+                ids.push(id.clone()); // in a folded project
+            }
+        }
+        layout.open_together(&ids);
+        list.marked.clear();
+    });
+}
+
+/// A session dragged from the list onto pane number `target`.
+#[tauri::command]
+fn drop_on_pane(state: St<'_>, id: String, target: usize) {
+    state.change_layout(|layout, list| {
+        layout.drop_on(&id, target);
+        list.marked.clear();
+    });
+}
+
+/// × on a pane (the session keeps running).
+#[tauri::command]
+fn close_pane(state: St<'_>, id: String) -> bool {
+    state.change_layout(|layout, _| layout.close(&id))
+}
+
+/// ⌥⌘ + arrow: the pane in that direction gets the keys.
+#[tauri::command]
+fn focus_pane(state: St<'_>, dir: Dir) {
+    state.change_layout(|layout, _| {
+        if let Some(i) = layout.neighbour(dir) {
+            layout.focused = i;
+        }
+    });
+}
+
+/// Column widths and row heights, as shares of the whole.
+#[derive(Debug, Clone, Serialize)]
+pub struct Splits {
+    pub cols: Vec<f64>,
+    pub rows: Vec<f64>,
+}
+
+/// Dragging the line after column / row `boundary` to `at` (a share of the whole).
+/// Returns the new sizes (the page applies them at once); `commit` (the mouse was let go)
+/// sends the model and remembers them.
+#[tauri::command]
+fn set_split(state: St<'_>, axis: Axis, boundary: usize, at: f64, commit: bool) -> Splits {
+    let splits = {
+        let mut layout = lock(&state.layout);
+        layout.set_split(axis, boundary, at);
+        Splits {
+            cols: layout.col_shares(),
+            rows: layout.row_shares(),
+        }
+    };
+    if commit {
+        state.publish();
+    }
+    splits
+}
+
+/// Double-click on a line between panes: equal sizes.
+#[tauri::command]
+fn equal_split(state: St<'_>, axis: Axis) {
+    lock(&state.layout).equal_split(axis);
+    state.publish();
+}
+
+/// ⌘W with a single pane (or not on the sessions page): close the window, like other Mac
+/// apps (the app keeps running in the Dock).
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+        let _ = w.emit("window-hidden", ());
+    }
+}
+
 /// What the app remembers between runs (the list's width).
 #[tauri::command]
 fn ui_state(state: St<'_>) -> UiState {
@@ -885,6 +1073,7 @@ fn sidebar_width(saved: Option<f64>, min: f64, window: f64) -> f64 {
 /// Remember the list's width (`None`: back to the default).
 #[tauri::command]
 fn set_sidebar_width(state: St<'_>, width: Option<f64>) -> Result<(), String> {
+    let _writing = lock(&state.saved_layout); // one writer of app.json at a time
     let mut ui = UiState::load(&state.paths.home);
     ui.sidebar_width = width.map(f64::round);
     ui.save(&state.paths.home).map_err(err)
@@ -938,7 +1127,8 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("rename", "Rename Session…", None)?)
         .item(&item("kill", "Kill Session…", None)?)
         .separator()
-        .close_window()
+        // A pane when several are open, else the window (the page decides).
+        .item(&item("close", "Close", Some("CmdOrCtrl+W"))?)
         .build()?;
     let edit = SubmenuBuilder::new(app, "Edit")
         .cut()
@@ -968,6 +1158,23 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .separator()
         .item(&item("prev", "Previous Session", Some("CmdOrCtrl+Up"))?)
         .item(&item("next", "Next Session", Some("CmdOrCtrl+Down"))?)
+        .separator()
+        .item(&item(
+            "pane_left",
+            "Pane on the Left",
+            Some("CmdOrCtrl+Alt+Left"),
+        )?)
+        .item(&item(
+            "pane_right",
+            "Pane on the Right",
+            Some("CmdOrCtrl+Alt+Right"),
+        )?)
+        .item(&item("pane_up", "Pane Above", Some("CmdOrCtrl+Alt+Up"))?)
+        .item(&item(
+            "pane_down",
+            "Pane Below",
+            Some("CmdOrCtrl+Alt+Down"),
+        )?)
         .separator()
         .fullscreen()
         .build()?;
@@ -1035,6 +1242,14 @@ pub fn run() {
             ui_state,
             sidebar_width,
             set_sidebar_width,
+            open_beside,
+            open_side_by_side,
+            drop_on_pane,
+            close_pane,
+            focus_pane,
+            set_split,
+            equal_split,
+            hide_window,
         ])
         .setup({
             let shared = Arc::clone(&shared);
@@ -1109,7 +1324,7 @@ pub fn run() {
         RunEvent::Reopen { .. } => show_window(handle),
         RunEvent::Exit => {
             // Detach (the daemon keeps every session running).
-            lock(&shared.bridge).take();
+            lock(&shared.bridges).clear();
             set_badge(handle, 0);
         }
         _ => {}

@@ -16,5 +16,6 @@ pub mod locate;
 pub mod mcp_page;
 pub mod model;
 pub mod notify;
+pub mod panes;
 
 pub use app::run;

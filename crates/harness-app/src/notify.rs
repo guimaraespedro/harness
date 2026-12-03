@@ -9,8 +9,8 @@ use std::path::PathBuf;
 /// What the app knows when an event comes in.
 #[derive(Debug, Clone, Default)]
 pub struct Context {
-    /// The session shown in the terminal view (the app is attached to it).
-    pub viewed: Option<String>,
+    /// The sessions shown in the app's panes (the app is attached to them).
+    pub viewed: Vec<String>,
     /// The app's window is in front.
     pub focused: bool,
     /// `notifications.os` in `config.json`.
@@ -24,15 +24,15 @@ pub struct Note {
     pub session: String,
 }
 
-/// Show a notification for this event? Not for terminals, not for the session you're
-/// looking at in the app while it's in front, and not for a session someone is attached
+/// Show a notification for this event? Not for terminals, not for a session you can see
+/// in one of the app's panes while it's in front, and not for a session someone is attached
 /// to elsewhere (e.g. typing into it in the terminal dashboard).
 pub fn decide(ev: &Event, ctx: &Context) -> Option<Note> {
     let Event::NeedsYou { session: s, status } = ev;
     if !ctx.enabled || s.is_terminal() {
         return None;
     }
-    let viewing = ctx.viewed.as_deref() == Some(s.id.as_str());
+    let viewing = ctx.viewed.iter().any(|v| v == &s.id);
     if viewing && ctx.focused {
         return None;
     }
@@ -242,7 +242,7 @@ mod tests {
 
     fn ctx(viewed: Option<&str>, focused: bool) -> Context {
         Context {
-            viewed: viewed.map(String::from),
+            viewed: viewed.into_iter().map(String::from).collect(),
             focused,
             enabled: true,
         }
@@ -267,6 +267,13 @@ mod tests {
         // Someone is attached to it in a terminal: no.
         assert!(decide(&ev("a1", 1, Status::Waiting), &ctx(Some("b2"), false)).is_none());
         assert!(decide(&ev("a1", 2, Status::Waiting), &ctx(Some("a1"), false)).is_none());
+        // Side by side: any pane counts as looking at it.
+        let both = Context {
+            viewed: vec!["b2".into(), "a1".into()],
+            focused: true,
+            enabled: true,
+        };
+        assert!(decide(&ev("a1", 1, Status::Waiting), &both).is_none());
         // Turned off in config.json: no.
         let mut off = ctx(None, false);
         off.enabled = false;

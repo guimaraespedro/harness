@@ -67,6 +67,7 @@ eval "$(scripts/appcheck.sh env)"     # this shell now runs `harness` in the san
 cd "$(mktemp -d)" && git init -q && harness new claude --detach -p "work 30"
 echo "document.querySelector('.tab[data-tab=board]').click();" | scripts/appcheck.sh js
 scripts/appcheck.sh shot board        # → target/appcheck/shots/board.png; open it and look
+scripts/appcheck.sh size 1100x700     # resize the window (the page itself can't)
 scripts/appcheck.sh stop
 ```
 

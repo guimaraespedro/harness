@@ -10,6 +10,7 @@
 #                                    (eval "$(scripts/appcheck.sh env)"; harness new claude …)
 #   scripts/appcheck.sh js  < file   run JavaScript in the page (wrapped in { } for you)
 #   scripts/appcheck.sh shot NAME    save a screenshot to target/appcheck/shots/NAME.png
+#   scripts/appcheck.sh size WxH     resize the window (e.g. 1000x640)
 #   scripts/appcheck.sh stop         quit the app and stop the sandboxed daemon
 #
 # In the page, `model` is the last model from Rust, `invoke(...)` calls Rust commands, and
@@ -65,6 +66,11 @@ js)
   echo "$n" > "$BOX/.seq"
   mv "$tmp" "$AUTO/$(printf %08d "$n").js"
   ;;
+size)
+  wh=${2:?usage: appcheck.sh size WIDTHxHEIGHT}
+  echo "$wh" > "$BOX/.size.tmp" && mv "$BOX/.size.tmp" "$AUTO/window.size"
+  sleep 0.5
+  ;;
 shot)
   name=${2:?usage: appcheck.sh shot NAME}
   rm -f "$AUTO/$name.tiff"
@@ -83,7 +89,7 @@ stop)
   harness daemon --stop || true
   ;;
 *)
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
   ;;
 esac

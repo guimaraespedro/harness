@@ -105,6 +105,8 @@ the terminal dashboard work side by side on the same sessions.
   what it did, where it is now, and whether it needs you. Written by your own agent CLI
   (Claude Code's `claude -p` by default), only when you ask, and reused until the session
   prints something new.
+- **Side by side (app).** Up to four sessions at once, each in its own pane you can type
+  into; drag the lines between them, and the layout is back after you quit and reopen.
 
 ### Safe with your files
 
@@ -149,6 +151,9 @@ just another window onto the same background process: quitting it never stops an
 | In the app | |
 |---|---|
 | click a session | Show it on the right and type into it (every key but ⌘ goes to the agent) |
+| right-click → Open Beside | Show it next to the current one (up to 4 side by side; also: drag a session from the list onto a pane, or select several and right-click → Open Side by Side) |
+| click a pane / ⌥⌘ + arrow | That pane gets the keys (blue edge). Clicking a session in the list shows it in that pane |
+| ✕ on a pane / ⌘W | Close the pane; the session keeps running (⌘W with one pane closes the window). Drag the lines between panes to resize; double-click one for equal sizes |
 | trackpad / ⌘C / ⌘V | Scroll back through its history, copy, paste. Hold Option to select text when the agent uses the mouse |
 | ⌘N / ⌘T | New session (tool, name, model, first prompt, project or folder, worktree) / new terminal |
 | double-click a name | Rename (also: right-click → Rename…) |
@@ -164,7 +169,7 @@ just another window onto the same background process: quitting it never stops an
 | click a project name | Fold / unfold it |
 
 Mac notifications tell you when a session is waiting for you or finished (not for the
-one you're looking at), and clicking one opens that session. The Dock icon shows how many
+ones you can see in a pane), and clicking one opens that session. The Dock icon shows how many
 sessions are waiting. Closing the window keeps the app in the Dock; ⌘Q quits it.
 
 ## Commands

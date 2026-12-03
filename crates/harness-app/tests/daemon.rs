@@ -399,7 +399,7 @@ fn notifications_go_through_the_app_while_it_runs() {
     let ev = events.lock().unwrap().last().cloned().unwrap();
     // Looking at it in the app (attached, window in front): no notification.
     let looking = notify::Context {
-        viewed: Some(s.id.clone()),
+        viewed: vec![s.id.clone()],
         focused: true,
         enabled: true,
     };
@@ -664,4 +664,96 @@ fn summaries_panel_from_the_daemon() {
     let fin = v.items.iter().find(|i| i.id == done.id).unwrap();
     assert_eq!(fin.lines[0].text, "hello there");
     assert!(!fin.needs_you);
+}
+
+/// Side by side (M11): four sessions shown at once, each through its own stream at its own
+/// pane's size; keys reach only the session they're typed into; closing a pane leaves the
+/// session running; a session killed elsewhere leaves its pane; the panes are remembered.
+#[test]
+fn side_by_side_panes_from_the_daemon() {
+    use harness_app::catchup::UiState;
+    use harness_app::panes::Layout;
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let sessions: Vec<SessionInfo> = (0..3)
+        .map(|_| env.create("claude", 80, 24)) // the fake agent, with Claude's hooks
+        .chain([env.create("shell", 80, 24)])
+        .collect();
+    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let mut layout = Layout::default();
+    layout.open_together(&ids);
+    assert_eq!((layout.len(), layout.shape()), (4, (2, 2)));
+
+    // One stream per pane, each at its pane's size.
+    let sizes = [(61u16, 20u16), (57, 21), (49, 22), (45, 23)];
+    let views: Vec<View> = ids
+        .iter()
+        .zip(sizes)
+        .map(|(id, (c, r))| View::open(&env, id, c, r))
+        .collect();
+    for v in &views[..3] {
+        v.wait_for("> ");
+    }
+    for (i, v) in views[..3].iter().enumerate() {
+        v.type_text(&format!("size\rpane {i}\r"));
+    }
+    for (i, v) in views[..3].iter().enumerate() {
+        let (c, r) = sizes[i];
+        v.wait_for(&format!("size: {c}x{r}"));
+        v.wait_for(&format!("echo: pane {i}"));
+        for j in (0..3).filter(|&j| j != i) {
+            assert!(
+                !v.everything().contains(&format!("pane {j}")),
+                "keys for pane {j} reached pane {i}"
+            );
+        }
+    }
+    views[3].type_text("stty size\r");
+    views[3].wait_for("23 45");
+
+    // A question in one pane, answered there, while another keeps working.
+    views[1].type_text("work 2\r");
+    views[0].type_text("ask\r");
+    views[0].wait_for("Allow? (y/n)");
+    wait_until("waiting", || env.session(&ids[0]).status == Status::Waiting);
+    // Any pane counts as looking at it: no notification while the app is in front.
+    let ctx = notify::Context {
+        viewed: ids.clone(),
+        focused: true,
+        enabled: true,
+    };
+    let ev = Event::NeedsYou {
+        session: env.session(&ids[0]),
+        status: Status::Waiting,
+    };
+    assert!(notify::decide(&ev, &ctx).is_none());
+    views[0].type_text("y\r");
+    views[0].wait_for("done");
+    views[1].wait_for("done");
+
+    // Closing a pane: its session keeps running, the others still answer.
+    let mut views = views;
+    let closed = views.remove(2);
+    assert!(layout.close(&ids[2]));
+    closed.close();
+    wait_until("pane closed", || env.session(&ids[2]).attached == 0);
+    assert_eq!(env.session(&ids[2]).state, SessionState::Running);
+    views[1].type_text("still\r");
+    views[1].wait_for("echo: still");
+
+    // Killed elsewhere: its pane goes, the focus moves to a pane that's left.
+    layout.focused = layout.position(&ids[1]).unwrap();
+    env.client.kill(&ids[1], false).unwrap();
+    wait_until("stream ended", || *views[1].ended.lock().unwrap());
+    let alive = env.client.sessions().unwrap();
+    let mut selected = Some(ids[1].clone());
+    layout.sync(|id| alive.iter().any(|s| s.id == id), &mut selected);
+    assert_eq!(layout.panes, [ids[0].clone(), ids[3].clone()]);
+    assert_eq!(selected.as_deref(), layout.focused_id());
+
+    // Remembered after quitting: the same panes come back.
+    let mut ui = UiState::load(env.home.path());
+    ui.layout = layout.clone();
+    ui.save(env.home.path()).unwrap();
+    assert_eq!(UiState::load(env.home.path()).layout, layout);
 }

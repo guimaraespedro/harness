@@ -972,3 +972,34 @@ project ("just a tag is ok").
 - The owner wants several sessions open at once. Chosen over browser-style tabs because the
   list already switches one session at a time; seeing 2–4 together is what's new. M11
   becomes "side by side" (app only); review a worktree moves to M12 and the boss to M13.
+
+## M11: side by side
+
+- **The focused pane is the list's selection.** Picking a session any way (click, ⌘1–⌘9,
+  ⌘↑/⌘↓, a new session, a notification, a name in the summary panel) shows it in the
+  focused pane, or just focuses its pane if it's already showing. With one pane that is
+  exactly the old behaviour. The rules live in `harness-app/src/panes.rs` (unit-tested).
+- **Grid:** 2 side by side, 3 in a row, 4 in a 2×2 grid, filled row by row. In the grid the
+  dividers form a cross (one column line and one row line shared by both halves). When the
+  number of panes changes the sizes go back to equal; dragged sizes are kept otherwise.
+  No pane can be dragged below 15% of the width/height.
+- **Opening:** right-click → "Open Beside" puts the new pane right after the focused one;
+  with 4 open it's greyed out (and a direct call says "close one first"). A multi-selection
+  of 2–4 offers "Open N Side by Side" (more than 4: only Kill is offered). Dropping a
+  session from the list on a pane opens it after that pane, or replaces that pane when all
+  four are in use. "Close Pane" is in the right-click menu of a session that's in a pane.
+- **⌘W** closes the focused pane when several are open on the Sessions page; otherwise it
+  closes the window as before (it replaced the stock Close Window item).
+- **Headers:** each pane has the old header (name, tool, folder, status, Summarize). In
+  narrow panes the folder, tool and status word are dropped (they're in tooltips) and
+  Summarize becomes a small icon, so the name stays readable. The MCP bar stays under the
+  terminal with one pane; side by side it's behind an "MCP" button in each pane's header.
+- **Summaries:** "Summarize" in a pane's header shows the box over that pane; the project
+  panel covers all the panes.
+- **Banner:** the app's own messages (daemon down, errors) are above the panes and now have
+  an OK button; a session's "ended / Resume" message is inside its pane.
+- **Remembered:** the panes (session ids, focus, sizes) go in `~/.harness/app.json` with
+  the list's width. Sessions that no longer exist are skipped when it's read back.
+- **Notifications** are skipped for every session showing in a pane while the app is in
+  front (not only the focused one).
+- The terminal dashboard is unchanged, as planned.

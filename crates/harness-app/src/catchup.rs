@@ -2,6 +2,7 @@
 //! and the resizable left pane (how wide it may be, and remembering it).
 
 use crate::model::glyph;
+use crate::panes::Layout;
 use harness_core::listing::{display_order, matches_filter, project_name, project_root};
 use harness_core::summary::{for_session, panel_order, SessionSummary, SummaryLine, SummaryState};
 use harness_core::{format_age, SessionInfo};
@@ -167,6 +168,9 @@ pub struct UiState {
     /// The list's width, if it was dragged.
     #[serde(default)]
     pub sidebar_width: Option<f64>,
+    /// The sessions side by side, and their sizes (M11).
+    #[serde(default)]
+    pub layout: Layout,
 }
 
 impl UiState {
@@ -327,6 +331,11 @@ mod tests {
         assert_eq!(UiState::load(dir.path()), UiState::default());
         let s = UiState {
             sidebar_width: Some(444.0),
+            layout: Layout {
+                panes: vec!["a".into(), "b".into()],
+                focused: 1,
+                ..Layout::default()
+            },
         };
         s.save(dir.path()).unwrap();
         assert_eq!(UiState::load(dir.path()), s);

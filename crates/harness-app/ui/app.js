@@ -13,9 +13,11 @@ let page = 'sessions'; // or 'mcp', 'board'
 let renaming = null; // { id, where: 'list' | 'header' } while a name is being edited
 
 // ---------------------------------------------------------------------------------------
-// The terminal view
+// Panes: up to four sessions side by side, each in its own xterm.js fed by its own attach
+// stream. Which sessions, where, how big, and which pane gets the keys come from Rust
+// (`model.panes`); the focused pane is the session selected in the list.
 
-const term = new Terminal({
+const TERM_OPTIONS = {
   fontFamily: 'Menlo, "SF Mono", Monaco, monospace',
   fontSize: 13,
   lineHeight: 1.0,
@@ -35,124 +37,414 @@ const term = new Terminal({
     brightBlack: '#6e7681', brightRed: '#ff7b72', brightGreen: '#56d364', brightYellow: '#e3b341',
     brightBlue: '#79c0ff', brightMagenta: '#d2a8ff', brightCyan: '#56d4dd', brightWhite: '#f0f6fc',
   },
-});
-const fit = new FitAddon.FitAddon();
-term.loadAddon(fit);
-term.loadAddon(new Unicode11Addon.Unicode11Addon());
-term.unicode.activeVersion = '11';
-term.loadAddon(new WebLinksAddon.WebLinksAddon((ev, uri) => {
-  if (ev.metaKey) invoke('open_url', { url: uri });
-}));
-term.open($('term'));
-try {
-  const gl = new WebglAddon.WebglAddon();
-  gl.onContextLoss(() => gl.dispose());
-  term.loadAddon(gl);
-} catch (e) { /* the DOM renderer is fine */ }
-fit.fit();
-
-// ⌘ shortcuts belong to the app (menus, copy/paste), everything else to the session.
-term.attachCustomKeyEventHandler((e) => !e.metaKey);
-
-let attached = null;     // session id whose stream feeds the view
-let streamOpen = false;
-let attachGen = 0;
-let sentSize = {};       // id -> "cols x rows" last sent
-
-// Keys typed go out in order, batched while a send is in flight.
+};
 const enc = new TextEncoder();
-let pending = [];
-let sending = false;
-function sendBytes(bytes) {
-  if (!attached || !streamOpen) return;
-  pending.push(bytes);
-  pump();
-}
-async function pump() {
-  if (sending) return;
-  sending = true;
-  while (pending.length) {
-    const n = pending.reduce((a, b) => a + b.length, 0);
-    const buf = new Uint8Array(n);
-    let o = 0;
-    for (const b of pending) { buf.set(b, o); o += b.length; }
-    pending = [];
-    try { await invoke('input', buf, { headers: { 'x-session': attached || '' } }); } catch (e) { console.warn(e); }
-  }
-  sending = false;
-}
-term.onData((d) => sendBytes(enc.encode(d)));
-term.onBinary((d) => sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0) & 255)));
-
-async function attach(id) {
-  const gen = ++attachGen;
-  attached = id;
-  streamOpen = false;
-  pending = [];
-  term.reset();
-  fit.fit();
-  sentSize[id] = `${term.cols}x${term.rows}`;
-  const output = new Channel();
-  output.onmessage = (data) => {
-    if (gen !== attachGen) return;
-    term.write(data instanceof ArrayBuffer ? new Uint8Array(data) : Uint8Array.from(data));
-  };
-  try {
-    await invoke('attach', { id, cols: term.cols, rows: term.rows, output });
-    if (gen === attachGen) { streamOpen = true; setBanner(null); }
-  } catch (e) {
-    if (gen === attachGen && e !== 'superseded') {
-      attached = null;
-      setBanner(`Couldn't open this session: ${e}`, [], true);
-    }
-  }
-  if (gen === attachGen && page === 'sessions' && !isTyping()) term.focus();
-}
-
-function detach() {
-  attachGen++;
-  attached = null;
-  streamOpen = false;
-  invoke('detach');
-}
-
-// A session that isn't running: its last screen, read-only.
-async function showSaved(id) {
-  detach();
-  term.reset();
-  try {
-    const snap = await invoke('screen', { id });
-    if (model?.list.selected === id) term.write(snap.formatted);
-  } catch (e) { /* nothing saved */ }
-}
+const panes = new Map(); // session id -> Pane
+let windowShown = true;
+let lastFocused = null;  // the session whose pane last got the keys
 
 function isTyping() {
   const a = document.activeElement;
   return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT');
 }
-
-// The session follows the view's size.
-let resizeTimer = null;
-function sendSize(force) {
-  fit.fit();
-  if (!attached || !streamOpen) return;
-  const size = `${term.cols}x${term.rows}`;
-  if (!force && sentSize[attached] === size) return;
-  sentSize[attached] = size;
-  invoke('resize', { id: attached, cols: term.cols, rows: term.rows }).catch(() => {});
+// May a terminal take the keyboard now (nothing else is being used)?
+function canFocusTerm() {
+  return page === 'sessions' && !renaming && !isTyping() && !document.querySelector('dialog[open]') &&
+    $('catchup').hidden;
 }
-new ResizeObserver(() => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => sendSize(false), 40);
-}).observe($('term-wrap'));
-// Coming back to the app: if the session was resized elsewhere (the terminal dashboard),
-// it's sized to this view again.
-window.addEventListener('focus', () => sendSize(true));
-// The window was closed (the app keeps running in the Dock): let go of the session, so
-// it counts as unwatched; take it back when the window comes back.
-let windowShown = true;
-listen('window-hidden', () => { windowShown = false; if (attached) detach(); });
-listen('window-shown', () => { windowShown = true; syncView(true); });
+function focusedId() {
+  const p = model?.panes;
+  return p?.items[p.focused]?.current.id ?? null;
+}
+function fp() { return panes.get(focusedId()) || null; }
+function focusTerm() { fp()?.focusTerm(); }
+// For scripts (scripts/appcheck.sh): `term` is the focused pane's terminal.
+Object.defineProperty(window, 'term', { get: () => fp()?.term });
+// The size a new session starts at: the focused pane's.
+function termSize() {
+  const p = fp();
+  if (!p) return { cols: 120, rows: 36 };
+  p.fit.fit();
+  return { cols: p.term.cols, rows: p.term.rows };
+}
+
+class Pane {
+  constructor() {
+    this.id = null;        // the session shown
+    this.synced = null;    // its header (`current`) when last synced
+    this.index = 0;
+    this.gen = 0;
+    this.attached = false; // its stream is open or opening
+    this.streamOpen = false;
+    this.sentSize = '';
+    this.pending = [];
+    this.sending = false;
+    this.mcpShown = false;
+    const el = document.createElement('div');
+    el.className = 'pane';
+    el.innerHTML = `<header class="phead">
+        <div class="ptitle"></div><div class="pstatus"></div>
+        <button class="p-sum" title="Summarize: what did this session do? (⌥⌘S)"><span class="t">Summarize</span><svg class="i" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><rect x="1" y="2" width="10" height="1.4" rx=".7"/><rect x="1" y="5.3" width="10" height="1.4" rx=".7"/><rect x="1" y="8.6" width="6" height="1.4" rx=".7"/></svg></button>
+        <button class="p-mcp" title="This session's MCP servers">MCP</button>
+        <button class="p-close" title="Close this pane (⌘W) · the session keeps running">✕</button>
+      </header>
+      <div class="pbanner" hidden></div>
+      <div class="pterm-wrap"><div class="pterm"></div></div>
+      <div class="pmcp"></div>
+      <div class="pdrop"><span></span></div>`;
+    $('panes').appendChild(el);
+    this.el = el;
+    const term = new Terminal({ ...TERM_OPTIONS });
+    this.term = term;
+    this.fit = new FitAddon.FitAddon();
+    term.loadAddon(this.fit);
+    term.loadAddon(new Unicode11Addon.Unicode11Addon());
+    term.unicode.activeVersion = '11';
+    term.loadAddon(new WebLinksAddon.WebLinksAddon((ev, uri) => {
+      if (ev.metaKey) invoke('open_url', { url: uri });
+    }));
+    term.open(el.querySelector('.pterm'));
+    try {
+      const gl = new WebglAddon.WebglAddon();
+      gl.onContextLoss(() => gl.dispose());
+      term.loadAddon(gl);
+    } catch (e) { /* the DOM renderer is fine */ }
+    // ⌘ shortcuts belong to the app (menus, copy/paste), everything else to the session.
+    term.attachCustomKeyEventHandler((e) => !e.metaKey);
+    term.onData((d) => this.send(enc.encode(d)));
+    term.onBinary((d) => this.send(Uint8Array.from(d, (c) => c.charCodeAt(0) & 255)));
+    // The session follows its pane's size.
+    this.resizeTimer = null;
+    this.ro = new ResizeObserver(() => {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = setTimeout(() => this.sendSize(false), 40);
+    });
+    this.ro.observe(el.querySelector('.pterm-wrap'));
+    el.querySelector('.p-close').onclick = () => { if (this.id) invoke('close_pane', { id: this.id }); };
+    el.querySelector('.p-sum').onclick = () => { if (this.id) summarize('summarize_session', { id: this.id }); };
+    el.querySelector('.p-mcp').onclick = () => { this.mcpShown = !this.mcpShown; this.renderMcp(); };
+    // A click in a pane gives it the keys (not a click on its buttons).
+    el.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button, input') || !this.id || this.id === focusedId()) return;
+      this.markFocused();
+      invoke('select', { id: this.id });
+    }, true);
+    el.querySelector('.ptitle').addEventListener('dblclick', (e) => {
+      if (this.id && e.target.closest('.tname')) startRename(this.id, 'header');
+    });
+  }
+
+  // Show session `id` here (the pane is new, or showed another session).
+  setSession(id) {
+    if (this.id === id) return;
+    if (this.attached) this.detach();
+    this.id = id;
+    this.synced = null;
+    this.mcpShown = false;
+    this.sentSize = '';
+    this.term.reset();
+    this.setBanner(null);
+  }
+
+  markFocused() {
+    for (const p of panes.values()) p.el.classList.toggle('focused', p === this);
+    lastFocused = this.id;
+  }
+
+  send(bytes) {
+    if (!this.id || !this.streamOpen) return;
+    this.pending.push(bytes);
+    this.pump();
+  }
+  // Keys go out in order, batched while a send is in flight.
+  async pump() {
+    if (this.sending) return;
+    this.sending = true;
+    while (this.pending.length) {
+      const n = this.pending.reduce((a, b) => a + b.length, 0);
+      const buf = new Uint8Array(n);
+      let o = 0;
+      for (const b of this.pending) { buf.set(b, o); o += b.length; }
+      this.pending = [];
+      try { await invoke('input', buf, { headers: { 'x-session': this.id || '' } }); } catch (e) { console.warn(e); }
+    }
+    this.sending = false;
+  }
+
+  async attach() {
+    const id = this.id;
+    const gen = ++this.gen;
+    this.attached = true;
+    this.streamOpen = false;
+    this.pending = [];
+    this.term.reset();
+    this.fit.fit();
+    this.sentSize = `${this.term.cols}x${this.term.rows}`;
+    const output = new Channel();
+    output.onmessage = (data) => {
+      if (gen !== this.gen) return;
+      this.term.write(data instanceof ArrayBuffer ? new Uint8Array(data) : Uint8Array.from(data));
+    };
+    try {
+      await invoke('attach', { id, cols: this.term.cols, rows: this.term.rows, output });
+      if (gen === this.gen) { this.streamOpen = true; this.setBanner(null); }
+    } catch (e) {
+      if (gen === this.gen && e !== 'superseded') {
+        this.attached = false;
+        this.setBanner(`Couldn't open this session: ${e}`, [], true);
+      }
+    }
+    if (gen === this.gen && id === focusedId() && canFocusTerm()) this.focusTerm();
+  }
+
+  detach() {
+    this.gen++;
+    this.attached = false;
+    this.streamOpen = false;
+    if (this.id) invoke('detach', { id: this.id });
+  }
+
+  // A session that isn't running: its last screen, read-only.
+  async showSaved() {
+    if (this.attached) this.detach();
+    const id = this.id;
+    const gen = this.gen;
+    this.term.reset();
+    try {
+      const snap = await invoke('screen', { id });
+      if (this.id === id && gen === this.gen && !this.attached) this.term.write(snap.formatted);
+    } catch (e) { /* nothing saved */ }
+  }
+
+  sendSize(force) {
+    this.fit.fit();
+    if (!this.attached || !this.streamOpen) return;
+    const size = `${this.term.cols}x${this.term.rows}`;
+    if (!force && this.sentSize === size) return;
+    this.sentSize = size;
+    invoke('resize', { id: this.id, cols: this.term.cols, rows: this.term.rows }).catch(() => {});
+  }
+
+  // Make the terminal show the session: its live stream if it runs, else its last screen
+  // and how to get it going again.
+  sync(c, force) {
+    const was = this.synced;
+    this.synced = c;
+    if (!windowShown) return;
+    const changed = force || !was || was.id !== c.id || was.running !== c.running;
+    if (c.running) {
+      if (!this.attached || (force && !this.streamOpen)) this.attach();
+      return;
+    }
+    if (changed) this.showSaved();
+    const restart = { label: c.terminal ? 'Restart' : 'Resume', primary: true, run: () => this.attach() };
+    const remove = { label: c.terminal ? 'Remove' : 'Kill…', run: () => askKill(c.id) };
+    if (c.terminal) this.setBanner(`This terminal's shell has ended (${c.label}).`, [restart, remove]);
+    else if (c.stopped) this.setBanner('This session stopped when harness restarted. Resume picks the conversation up where it left off.', [restart, remove]);
+    else this.setBanner(`This session has ended (${c.label}).`, [restart, remove]);
+  }
+
+  setBanner(text, buttons = [], error = false) {
+    fillBanner(this.el.querySelector('.pbanner'), text, buttons, error);
+  }
+
+  render(item, count) {
+    this.item = item;
+    const c = item.current;
+    this.el.classList.toggle('focused', item.focused);
+    const head = this.el.querySelector('.phead');
+    // The top row's headers are where the window is dragged from, as before.
+    const top = this.index < (model.panes.ncols || 1);
+    for (const el of [head, head.querySelector('.ptitle'), head.querySelector('.pstatus')]) {
+      el.toggleAttribute('data-tauri-drag-region', top);
+    }
+    head.querySelector('.p-close').hidden = count < 2;
+    head.querySelector('.p-mcp').hidden = count < 2 || c.terminal;
+    head.querySelector('.p-mcp').classList.toggle('on', this.mcpShown);
+    if (!(renaming?.where === 'header' && renaming.id === c.id)) {
+      const meta = [c.tool, c.model, c.branch && `⎇ ${c.branch}`].filter(Boolean).map(esc).join(' · ');
+      head.querySelector('.ptitle').innerHTML = `<span class="tname">${esc(c.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(c.folder)}</span>`;
+    }
+    const st = head.querySelector('.pstatus');
+    st.innerHTML = `<span class="${c.class}">${esc(c.glyph)}<span class="lbl"> ${esc(c.label)}</span></span>`;
+    st.title = c.label;
+    this.renderMcp();
+  }
+
+  // One pane: the MCP bar under it, as before. Side by side: behind the MCP button.
+  renderMcp() {
+    const el = this.el.querySelector('.pmcp');
+    const item = this.item;
+    if (!item) return;
+    const multi = (model?.panes.items.length || 1) > 1;
+    this.el.querySelector('.p-mcp').classList.toggle('on', this.mcpShown);
+    el.hidden = multi && !this.mcpShown;
+    const bar = item.mcp_bar;
+    if (!bar) { el.innerHTML = item.current.terminal ? '<span class="label">MCP</span>a terminal has no MCP servers' : ''; return; }
+    const items = bar.items.map((i) => `<span class="item"><span class="${i.class}">${esc(i.glyph)}</span> ${esc(i.text)}</span>`).join('');
+    el.innerHTML = `<span class="label">MCP</span>${items || esc(bar.empty || '')}`;
+  }
+
+  dispose() {
+    if (this.attached) this.detach();
+    clearTimeout(this.resizeTimer);
+    this.ro.disconnect();
+    this.term.dispose();
+    this.el.remove();
+  }
+}
+
+// The panes follow the model: new sessions get a pane (reusing one whose session left, so
+// replacing the session in a pane doesn't make a new terminal), gone ones are closed.
+function renderPanes() {
+  const m = model;
+  const pv = m.panes;
+  $('empty').hidden = !(m.daemon.state === 'running' && m.list.total === 0) || page !== 'sessions';
+  if (m.daemon.state === 'down') {
+    daemonBanner = true;
+    setBanner("harness's background process isn't running, so sessions can't be shown.",
+      [{ label: 'Start it', primary: true, run: () => invoke('start_daemon').catch((e) => setBanner(String(e), [], true)) }], true);
+    for (const p of panes.values()) if (p.attached) p.detach();
+    return;
+  }
+  if (daemonBanner) { daemonBanner = false; setBanner(null); }
+  const ids = pv.items.map((i) => i.current.id);
+  const gone = [...panes.keys()].filter((id) => !ids.includes(id));
+  for (const id of ids) {
+    if (panes.has(id)) continue;
+    const reuse = gone.shift();
+    let p;
+    if (reuse) { p = panes.get(reuse); panes.delete(reuse); } else p = new Pane();
+    p.setSession(id);
+    panes.set(id, p);
+  }
+  for (const id of gone) { panes.get(id).dispose(); panes.delete(id); }
+  const box = $('panes');
+  box.style.gridTemplateColumns = pv.cols.map((f) => `minmax(0, ${f}fr)`).join(' ') || '1fr';
+  box.style.gridTemplateRows = pv.rows.map((f) => `minmax(0, ${f}fr)`).join(' ') || '1fr';
+  box.classList.toggle('multi', ids.length > 1);
+  pv.items.forEach((item, i) => {
+    const p = panes.get(item.current.id);
+    p.index = i;
+    p.el.style.gridColumn = String((i % pv.ncols) + 1);
+    p.el.style.gridRow = String(Math.floor(i / pv.ncols) + 1);
+    // One pane going wrong never blanks the others.
+    try {
+      p.render(item, ids.length);
+      p.sync(item.current, false);
+    } catch (e) { console.error(e); }
+  });
+  renderDividers(pv);
+  // The focus moved (a click, ⌘1–⌘9, ⌥⌘ + arrow…): that pane's terminal gets the keys.
+  const f = focusedId();
+  if (f !== lastFocused) {
+    lastFocused = f;
+    if (f && canFocusTerm()) panes.get(f).focusTerm();
+  }
+}
+
+// The lines between panes: drag to share the space differently, double-click for equal.
+let splitDrag = null; // { axis, boundary } while a line is dragged
+function renderDividers(pv) {
+  const box = $('panes');
+  box.querySelectorAll('.pdiv').forEach((el) => el.remove());
+  const add = (axis, boundary, share) => {
+    const d = document.createElement('div');
+    d.className = `pdiv ${axis}`;
+    d.dataset.axis = axis;
+    d.dataset.boundary = String(boundary);
+    d.title = 'Drag to resize · double-click for equal sizes';
+    if (axis === 'cols') d.style.left = `calc(${share * 100}% - 3px)`;
+    else d.style.top = `calc(${share * 100}% - 3px)`;
+    box.appendChild(d);
+  };
+  let at = 0;
+  for (let b = 0; b + 1 < pv.cols.length; b++) { at += pv.cols[b]; add('cols', b, at); }
+  at = 0;
+  for (let b = 0; b + 1 < pv.rows.length; b++) { at += pv.rows[b]; add('rows', b, at); }
+}
+function applySplits(s) {
+  const box = $('panes');
+  box.style.gridTemplateColumns = s.cols.map((f) => `minmax(0, ${f}fr)`).join(' ');
+  box.style.gridTemplateRows = s.rows.map((f) => `minmax(0, ${f}fr)`).join(' ');
+  renderDividers(s);
+}
+async function moveSplit(e, commit) {
+  const r = $('panes').getBoundingClientRect();
+  const { axis, boundary } = splitDrag;
+  const at = axis === 'cols' ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height;
+  try { applySplits(await invoke('set_split', { axis, boundary, at, commit })); } catch (err) { /* next time */ }
+}
+$('panes').addEventListener('mousedown', (e) => {
+  const d = e.target.closest('.pdiv');
+  if (!d || e.button !== 0) return;
+  e.preventDefault();
+  splitDrag = { axis: d.dataset.axis, boundary: +d.dataset.boundary };
+  document.body.classList.add(d.dataset.axis === 'cols' ? 'resizing' : 'resizing-rows');
+});
+document.addEventListener('mousemove', (e) => { if (splitDrag) moveSplit(e, false); });
+document.addEventListener('mouseup', async (e) => {
+  if (!splitDrag) return;
+  await moveSplit(e, true);
+  splitDrag = null;
+  document.body.classList.remove('resizing', 'resizing-rows');
+});
+$('panes').addEventListener('dblclick', (e) => {
+  const d = e.target.closest('.pdiv');
+  if (d) invoke('equal_split', { axis: d.dataset.axis });
+});
+
+// Drag a session from the list onto a pane: it opens beside that pane (or, with four
+// open, takes its place).
+let listDrag = null;
+$('list').addEventListener('dragstart', (e) => {
+  const row = e.target.closest?.('.row');
+  if (!row || renaming) { e.preventDefault(); return; }
+  listDrag = row.dataset.id;
+  e.dataTransfer.effectAllowed = 'copy';
+  e.dataTransfer.setData('text/plain', listDrag);
+});
+function clearPaneDrop() {
+  document.querySelectorAll('.pane.drop').forEach((el) => el.classList.remove('drop'));
+}
+$('list').addEventListener('dragend', () => { listDrag = null; clearPaneDrop(); });
+$('panes').addEventListener('dragover', (e) => {
+  const el = e.target.closest?.('.pane');
+  if (!listDrag || !el) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  if (el.classList.contains('drop')) return;
+  clearPaneDrop();
+  el.classList.add('drop');
+  el.querySelector('.pdrop span').textContent = panes.has(listDrag) ? 'Already open'
+    : model?.panes.full ? 'Show it here' : 'Open beside';
+});
+$('panes').addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget || !$('panes').contains(e.relatedTarget)) clearPaneDrop();
+});
+$('panes').addEventListener('drop', (e) => {
+  e.preventDefault();
+  const el = e.target.closest?.('.pane');
+  const id = listDrag;
+  listDrag = null;
+  clearPaneDrop();
+  if (!id || !el) return;
+  const p = [...panes.values()].find((x) => x.el === el);
+  if (!p) return;
+  if (model?.catch_up) invoke('close_catch_up');
+  invoke('drop_on_pane', { id, target: p.index });
+});
+
+// Coming back to the app: sessions resized elsewhere (the terminal dashboard) are sized to
+// their pane again.
+window.addEventListener('focus', () => { for (const p of panes.values()) p.sendSize(true); });
+// The window was closed (the app keeps running in the Dock): let go of the sessions, so
+// they count as unwatched; take them back when the window comes back.
+listen('window-hidden', () => { windowShown = false; for (const p of panes.values()) if (p.attached) p.detach(); });
+listen('window-shown', () => {
+  windowShown = true;
+  for (const p of panes.values()) if (p.synced) p.sync(p.synced, true);
+});
 
 // ---------------------------------------------------------------------------------------
 // Drawing the model
@@ -162,12 +454,10 @@ function render(m) {
   model = m;
   renderList();
   renderMarks();
-  renderHeader();
-  renderMcpBar();
   renderTabs();
+  renderPanes();
   renderCatchUp(prev);
   if (page === 'board') renderBoard();
-  syncView(false, prev);
 }
 
 function rowHtml(r, selected) {
@@ -175,7 +465,7 @@ function rowHtml(r, selected) {
   if (r.id === selected) cls.push('selected');
   if (r.marked) cls.push('marked');
   const title = `${r.name} · ${r.tool} · ${r.label}${r.branch ? ' · ' + r.branch : ''}`;
-  return `<div class="${cls.join(' ')}" data-id="${esc(r.id)}" title="${esc(title)}">
+  return `<div class="${cls.join(' ')}" data-id="${esc(r.id)}" title="${esc(title)}" draggable="true">
     <span class="glyph ${r.class}">${esc(r.glyph)}</span>
     <span class="name">${esc(r.name)}</span>
     <span class="tool">${esc(r.tool)}</span>
@@ -225,61 +515,20 @@ function firstMarked() {
   return null;
 }
 
-function renderHeader() {
-  if (renaming?.where === 'header') return;
-  const c = model.list.current;
-  $('empty').hidden = !(model.daemon.state === 'running' && model.list.total === 0) || page !== 'sessions';
-  $('btn-sum-session').hidden = !c;
-  if (!c) { $('title').innerHTML = ''; $('status').innerHTML = ''; return; }
-  const meta = [c.tool, c.model, c.branch && `⎇ ${c.branch}`].filter(Boolean).map(esc).join(' · ');
-  $('title').innerHTML = `<span class="tname">${esc(c.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(c.folder)}</span>`;
-  $('status').innerHTML = `<span class="${c.class}">${esc(c.glyph)} ${esc(c.label)}</span>`;
-}
-
-function renderMcpBar() {
-  const bar = model.mcp_bar;
-  const el = $('mcpbar');
-  if (!bar) { el.innerHTML = model.list.current?.terminal ? '<span class="label">MCP</span>a terminal has no MCP servers' : ''; return; }
-  const items = bar.items.map((i) => `<span class="item"><span class="${i.class}">${esc(i.glyph)}</span> ${esc(i.text)}</span>`).join('');
-  el.innerHTML = `<span class="label">MCP</span>${items || esc(bar.empty || '')}`;
-}
-
+// The banner above the panes (the app's own messages); each pane has one for its session.
+let daemonBanner = false;
 function setBanner(text, buttons = [], error = false) {
-  const b = $('banner');
+  // A message without buttons can be put away (nothing else clears it).
+  if (text && !buttons.length) buttons = [{ label: 'OK', run: () => { setBanner(null); focusTerm(); } }];
+  fillBanner($('banner'), text, buttons, error);
+}
+function fillBanner(b, text, buttons = [], error = false) {
   if (!text) { b.hidden = true; b.innerHTML = ''; return; }
   b.hidden = false;
-  b.className = error ? 'error' : '';
+  b.classList.toggle('error', error);
   b.innerHTML = `<span>${esc(text)}</span><span class="spacer"></span>` +
     buttons.map((x, i) => `<button data-i="${i}" class="${x.primary ? 'primary' : ''}">${esc(x.label)}</button>`).join(' ');
   b.querySelectorAll('button').forEach((el) => { el.onclick = buttons[+el.dataset.i].run; });
-}
-
-// Make the terminal view show the selected session.
-function syncView(force, prev) {
-  const m = model;
-  if (!m) return;
-  if (m.daemon.state === 'down') {
-    setBanner("harness's background process isn't running, so sessions can't be shown.",
-      [{ label: 'Start it', primary: true, run: () => invoke('start_daemon').catch((e) => setBanner(String(e), [], true)) }], true);
-    if (attached) detach();
-    return;
-  }
-  const c = m.list.current;
-  if (!c) { if (attached) detach(); term.reset(); setBanner(null); return; }
-  if (!windowShown) return;
-  const was = prev?.list.current;
-  const changed = force || !was || was.id !== c.id || was.running !== c.running;
-  if (c.running) {
-    if (attached !== c.id || (force && !streamOpen)) attach(c.id);
-    return;
-  }
-  // Not running: show its last screen, and how to get it going again.
-  if (changed) showSaved(c.id);
-  const restart = { label: c.terminal ? 'Restart' : 'Resume', primary: true, run: () => attach(c.id) };
-  const remove = { label: c.terminal ? 'Remove' : 'Kill…', run: () => askKill(c.id) };
-  if (c.terminal) setBanner(`This terminal's shell has ended (${c.label}).`, [restart, remove]);
-  else if (c.stopped) setBanner('This session stopped when harness restarted. Resume picks the conversation up where it left off.', [restart, remove]);
-  else setBanner(`This session has ended (${c.label}).`, [restart, remove]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -303,7 +552,7 @@ $('list').addEventListener('click', (e) => {
     if (page !== 'sessions') showPage('sessions');
     // Not while a name is being edited: the click that starts a double-click would
     // otherwise take the focus from the rename box and close it.
-    setTimeout(() => { if (!renaming) term.focus(); }, 0);
+    setTimeout(() => { if (!renaming) focusTerm(); }, 0);
   }
 });
 $('list').addEventListener('keydown', (e) => {
@@ -318,14 +567,10 @@ $('list').addEventListener('keydown', (e) => {
   }
 });
 $('marks-kill').onclick = () => { const id = firstMarked(); if (id) askKill(id); };
-$('marks-clear').onclick = () => { invoke('mark', { mode: 'clear' }); term.focus(); };
+$('marks-clear').onclick = () => { invoke('mark', { mode: 'clear' }); focusTerm(); };
 $('list').addEventListener('dblclick', (e) => {
   const row = e.target.closest('.row');
   if (row && e.target.closest('.name')) startRename(row.dataset.id);
-});
-$('title').addEventListener('dblclick', (e) => {
-  const c = model?.list.current;
-  if (c && e.target.closest('.tname')) startRename(c.id, 'header');
 });
 $('list').addEventListener('contextmenu', (e) => {
   const row = e.target.closest('.row');
@@ -343,9 +588,9 @@ function startRename(id, prefer) {
   if (renaming) return;
   let where = 'list';
   let nameEl = prefer === 'header' ? null : document.querySelector(`.row[data-id="${CSS.escape(id)}"] .name`);
-  if (!nameEl && model?.list.current?.id === id) {
+  if (!nameEl && panes.has(id)) {
     where = 'header';
-    nameEl = $('title').querySelector('.tname');
+    nameEl = panes.get(id).el.querySelector('.ptitle .tname');
   }
   if (!nameEl) return;
   const before = nameEl.textContent;
@@ -367,8 +612,8 @@ function startRename(id, prefer) {
     if (save && name && name !== before) {
       try { await invoke('rename', { id, name }); } catch (e) { setBanner(`Rename failed: ${e}`, [], true); }
     }
-    if (!renaming) { renderList(); renderHeader(); }
-    if (refocus && !renaming) term.focus();
+    if (!renaming) { renderList(); renderPanes(); }
+    if (refocus && !renaming) focusTerm();
   };
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); finish(true, true); }
@@ -412,7 +657,7 @@ async function doKill(deleteWorktree) {
   try {
     await invoke('kill', { id: killTarget, deleteWorktree });
     $('kill-dialog').close();
-    term.focus();
+    focusTerm();
   } catch (e) { $('kill-error').textContent = String(e); }
 }
 // Several at once: marked sessions, or "Clean up". Each can be unticked.
@@ -448,7 +693,7 @@ $('bulk-ok').onclick = async () => {
   try {
     failed = await invoke('kill_many', { ids, deleteWorktrees: !$('bulk-wt-row').hidden && $('bulk-wt').checked });
   } catch (e) { failed = [String(e)]; }
-  if (!failed.length) { $('bulk-dialog').close(); term.focus(); return; }
+  if (!failed.length) { $('bulk-dialog').close(); focusTerm(); return; }
   // Some couldn't go all the way (e.g. a worktree with changes): say which, then Close.
   bulkDone = true;
   $('bulk-error').textContent = failed.join('\n');
@@ -456,7 +701,7 @@ $('bulk-ok').onclick = async () => {
   $('bulk-cancel').textContent = 'Close';
   $('bulk-cancel').focus();
 };
-$('bulk-cancel').onclick = () => { $('bulk-dialog').close(); term.focus(); };
+$('bulk-cancel').onclick = () => { $('bulk-dialog').close(); focusTerm(); };
 async function askCleanup(root) {
   const list = await invoke('cleanup_list', { root }).catch(() => null);
   if (list?.items.length) showBulk(list);
@@ -464,7 +709,7 @@ async function askCleanup(root) {
 
 $('kill-ok').onclick = () => doKill(false);
 $('kill-worktree').onclick = () => doKill(true);
-$('kill-cancel').onclick = () => { $('kill-dialog').close(); term.focus(); };
+$('kill-cancel').onclick = () => { $('kill-dialog').close(); focusTerm(); };
 
 // ---------------------------------------------------------------------------------------
 // New session
@@ -519,16 +764,16 @@ $('new-pick').onclick = async () => {
   const picked = await invoke('pick_folder', { start: $('new-folder').value }).catch(() => null);
   if (picked) { $('new-folder').value = picked; folderChanged(); }
 };
-$('new-cancel').onclick = () => { $('new-dialog').close(); term.focus(); };
+$('new-cancel').onclick = () => { $('new-dialog').close(); focusTerm(); };
 $('new-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('new-start').disabled = true;
   $('new-start').textContent = $('new-worktree').checked ? 'Creating the worktree…' : 'Starting…';
   $('new-error').textContent = '';
-  fit.fit();
+  const size = termSize();
   const spec = {
     tool: $('new-tool').value, name: $('new-name').value, model: $('new-model').value, prompt: $('new-prompt').value,
-    folder: $('new-folder').value, worktree: $('new-worktree').checked, cols: term.cols, rows: term.rows,
+    folder: $('new-folder').value, worktree: $('new-worktree').checked, cols: size.cols, rows: size.rows,
     todo: newTodo && $('new-tool').value !== 'shell' ? newTodo.id : null,
   };
   try {
@@ -537,7 +782,7 @@ $('new-form').addEventListener('submit', async (e) => {
     // Started from the board: stay there and watch the card go.
     if (spec.todo != null && page === 'board') { renderBoard(true); $('board-cols').focus(); return; }
     showPage('sessions');
-    term.focus();
+    focusTerm();
   } catch (err) {
     $('new-error').textContent = String(err);
     $('new-start').disabled = false;
@@ -550,11 +795,10 @@ $('new-prompt').addEventListener('keydown', (e) => {
 });
 
 async function newTerminal() {
-  fit.fit();
   try {
-    await invoke('new_terminal', { cols: term.cols, rows: term.rows });
+    await invoke('new_terminal', termSize());
     showPage('sessions');
-    term.focus();
+    focusTerm();
   } catch (e) { setBanner(`Couldn't open a terminal: ${e}`, [], true); }
 }
 
@@ -573,7 +817,10 @@ function showPage(p) {
   clearTimeout(mcpTimer);
   if (p === 'mcp') loadMcp(false);
   else if (p === 'board') { renderBoard(true); $('board-cols').focus(); }
-  else { renderHeader(); setTimeout(() => { fit.fit(); if (!renaming && $('catchup').hidden) term.focus(); }, 0); }
+  else {
+    if (model) renderPanes();
+    setTimeout(() => { for (const x of panes.values()) x.fit.fit(); if (!renaming && $('catchup').hidden) focusTerm(); }, 0);
+  }
 }
 async function loadMcp(refresh) {
   clearTimeout(mcpTimer);
@@ -962,6 +1209,10 @@ function renderCatchUp(prev) {
   const el = $('catchup');
   if (!c || page !== 'sessions') { el.hidden = true; return; }
   const opening = el.hidden || !prev?.catch_up || prev.catch_up.title !== c.title || prev.catch_up.single !== c.single;
+  // One session: a box over the top of its pane. A project: over all the panes.
+  const pane = c.single && c.items[0] ? panes.get(c.items[0].id) : null;
+  const host = pane ? pane.el : $('main');
+  if (el.parentElement !== host) host.appendChild(el);
   el.hidden = false;
   el.classList.toggle('single', c.single);
   $('cu-title').textContent = c.single ? `What ${c.title} did` : `Catch up · ${c.title}`;
@@ -995,10 +1246,9 @@ async function summarize(cmd, args) {
 function closeCatchUp() {
   invoke('close_catch_up');
   $('catchup').hidden = true;
-  if (page === 'sessions') term.focus();
+  if (page === 'sessions') focusTerm();
 }
 $('btn-summarize').onclick = () => summarize('summarize_project');
-$('btn-sum-session').onclick = () => { const c = model?.list.current; if (c) summarize('summarize_session', { id: c.id }); };
 $('cu-again').onclick = () => summarize('summarize_again');
 $('cu-close').onclick = closeCatchUp;
 // A session's name opens it.
@@ -1090,10 +1340,10 @@ $('filter').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     $('filter').value = '';
     invoke('set_filter', { text: '' });
-    term.focus();
+    focusTerm();
   } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
     e.preventDefault();
-    term.focus();
+    focusTerm();
   }
 });
 
@@ -1106,17 +1356,39 @@ const actions = {
   sessions: () => showPage('sessions'),
   summarize_project: () => summarize('summarize_project'),
   summarize_session: () => { const c = model?.list.current; if (c) summarize('summarize_session', { id: c.id }); },
+  close: () => {
+    const many = (model?.panes.items.length || 0) > 1;
+    if (page === 'sessions' && many && !document.querySelector('dialog[open]')) {
+      const id = focusedId();
+      if (id) invoke('close_pane', { id });
+    } else invoke('hide_window');
+  },
+  close_pane: (id) => invoke('close_pane', { id }),
+  beside: (id) => {
+    showPage('sessions');
+    invoke('open_beside', { id }).catch((e) => setBanner(String(e), [], true));
+  },
+  side_by_side: () => { showPage('sessions'); invoke('open_side_by_side'); },
+  pane_left: () => invoke('focus_pane', { dir: 'left' }),
+  pane_right: () => invoke('focus_pane', { dir: 'right' }),
+  pane_up: () => invoke('focus_pane', { dir: 'up' }),
+  pane_down: () => invoke('focus_pane', { dir: 'down' }),
   prev: () => invoke('step', { delta: -1 }),
   next: () => invoke('step', { delta: 1 }),
   rename: (id) => { const s = id || model?.list.selected; if (s) { showPage('sessions'); startRename(s); } },
   kill: (id) => { const s = id || model?.list.selected; if (s) askKill(s); },
-  resume: (id) => { invoke('select', { id }); attach(id); },
+  resume: async (id) => {
+    await invoke('select', { id });
+    await refreshModel();
+    panes.get(id)?.attach();
+  },
   select_all: () => {
     const a = document.activeElement;
-    if (a?.classList.contains('xterm-helper-textarea')) { term.selectAll(); return; }
+    const inPane = [...panes.values()].find((p) => p.el.contains(a));
+    if (inPane && a.classList.contains('xterm-helper-textarea')) { inPane.term.selectAll(); return; }
     if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) { a.select(); return; }
     if (a === $('list') && page === 'sessions') { invoke('mark', { mode: 'all' }); return; }
-    if (page === 'sessions') term.selectAll();
+    if (page === 'sessions') fp()?.term.selectAll();
   },
 };
 listen('menu', (e) => {
@@ -1129,7 +1401,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     invoke('nth', { n: +e.key });
     if (page !== 'sessions') showPage('sessions');
-    term.focus();
+    focusTerm();
   } else if (e.key === 'Escape' && (page === 'mcp' || page === 'board') && !document.querySelector('dialog[open]')
              && !e.target.closest?.('.bcol-add')) {
     showPage('sessions');
@@ -1138,9 +1410,10 @@ document.addEventListener('keydown', (e) => {
 
 listen('model', (e) => render(e.payload));
 listen('attach-ended', (e) => {
-  if (e.payload === attached) { streamOpen = false; attached = null; }
+  const p = panes.get(e.payload);
+  if (p) { p.streamOpen = false; p.attached = false; }
 });
-listen('reveal', () => { showPage('sessions'); term.focus(); });
+listen('reveal', () => { showPage('sessions'); focusTerm(); });
 
 invoke('model').then(render);
-term.focus();
+focusTerm();
