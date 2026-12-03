@@ -967,3 +967,8 @@ project ("just a tag is ok").
   `CLAUDE_CONFIG_DIR` to a temporary folder, never the real `~/.claude`.
 - The real `claude` was only run with a model name that doesn't exist, to check it accepts
   the flags (it stops before calling the model; no tokens).
+
+## M11 replanned: side by side
+- The owner wants several sessions open at once. Chosen over browser-style tabs because the
+  list already switches one session at a time; seeing 2–4 together is what's new. M11
+  becomes "side by side" (app only); review a worktree moves to M12 and the boss to M13.

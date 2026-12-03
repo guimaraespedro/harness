@@ -145,23 +145,34 @@ Rework (after trying it): the owner wanted a Trello-like board instead of a list
 
 ## M11
 
-> Read SPEC.md and CLAUDE.md. M0–M10 are done. Build milestone M11: reviewing worktree
+> Read SPEC.md and CLAUDE.md. M0–M10 are done. Build milestone M11: side by side in the app —
+> up to 4 sessions in panes (2, 3 in a row, 2×2), opened from right-click / a multi-selection /
+> dragging from the list, one focused pane that gets the keys, each session sized to its own
+> pane, draggable dividers, ⌘W closes a pane without stopping the session, and the layout
+> remembered after quitting. Keep the layout rules (which pane, sizes, what happens when a
+> session goes away) in Rust and unit-test them; test several attach streams at once against
+> the real daemon with the fake agent; check every acceptance step in app screenshots.
+> Update TRY-IT.md for M11 and commit.
+
+## M12
+
+> Read SPEC.md and CLAUDE.md. M0–M11 are done. Build milestone M12: reviewing worktree
 > sessions — the Changes view (app tab, dashboard `D`), merge into the base branch (refused
 > cleanly when the main folder is dirty or on conflicts, never left half-merged), open PR via
 > `gh` when available, and discard (session + worktree + branch, with a confirm counting what
 > is lost). Move a linked card (M9) to Done on merge or PR. Tests use throwaway git repos in a temp
-> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M11 and commit.
+> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M12 and commit.
 
-## M12
+## M13
 
-> Read SPEC.md and CLAUDE.md. M0–M11 are done. Build milestone M12: the boss. Add a local
+> Read SPEC.md and CLAUDE.md. M0–M12 are done. Build milestone M13: the boss. Add a local
 > stdio MCP server (rmcp) run by the harness binary that talks to the daemon over the socket
 > and exposes the tools in SPEC.md, with the Watch / Ask / Act permission levels enforced by
 > the daemon (not by the boss). Ask-mode approvals show in the app and the dashboard and as a
 > notification. Launch the boss as Claude Code with that server added via a launch-time flag
 > in the Claude adapter (look up the current flag; never edit my config). Test the tools
 > and every permission level by calling the MCP server directly with the fake agent; do one
-> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M12 and commit.
+> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M13 and commit.
 
 ---
 

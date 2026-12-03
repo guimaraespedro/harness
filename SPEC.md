@@ -341,7 +341,7 @@ A Trello-like board in its own tab: cards I can keep for myself or start an agen
   the card is done, the card goes back to *To do* (and can be started again).
 - `harness todo add "<title>"` (tagged with the current folder's project, `--personal` for
   none), `harness todo ls` and `harness todo done <n>` / `move <n> <column>`, so scripts
-  (and M12's boss) can use the board.
+  (and M13's boss) can use the board.
 - The dashboard and the app show the same board live, like sessions.
 - **Accept:** I add cards in the app, some tagged with a project and some not, start one in
   a worktree and watch it move to *In progress*, then *To review* when the agent finishes;
@@ -376,7 +376,47 @@ Find out what the open sessions did without reading each one's terminal.
   the fake agent as the summarizing CLI too. I drag the left pane wider, quit and reopen the
   app, and it's still that wide.
 
-### M11 — review a worktree
+### M11 — side by side
+See several sessions at once in the app, each in its own pane I can type into.
+
+```
+┌─ list ────────┬─ fix-login ● ────────────── × ┬─ migrate-db ! ───────────── × ┐
+│ ● fix-login   │ ⏺ I added a test for the…     │ Allow edit to db/schema.sql?  │
+│ ! migrate-db  │                               │  1 Yes  2 No                  │
+│ ◐ refactor    ├─ refactor-api ◐ ──────────── × ┼─ dev-server ❯ ───────────── × ┤
+│ ❯ dev-server  │ working…                      │ $ npm run dev                 │
+│               │ > _                           │ ready on :3000                │
+└───────────────┴───────────────────────────────┴───────────────────────────────┘
+```
+
+- **Opening:** right-click a session → "Open beside" adds it as a pane next to what's
+  showing. With several selected (⌘-click / Shift-click, as in M8), right-click → "Open side
+  by side" shows exactly those. I can also drag a session from the list onto the terminal
+  area. Up to 4 panes: 2 side by side, 3 in a row, 4 in a 2×2 grid.
+- **Each pane** is a full live terminal (same as today: scrolling, selecting, copying,
+  mouse for agents that use it) with a small header: name, status dot, its MCP bar hidden
+  behind a button, and × to close the pane. Closing a pane never stops the session.
+- **Typing goes to one pane at a time:** the one I clicked last, shown with a highlighted
+  border. ⌥⌘←/→/↑/↓ move between panes. Clicking a session in the list puts it in the
+  focused pane (or just focuses it if it's already showing).
+- **Sizing:** each session is sized to its own pane and follows it when the window or the
+  list is resized. Panes share the space equally; the lines between them can be dragged,
+  and double-clicking a line makes them equal again.
+- ⌘W closes the focused pane; with one pane left the app looks as it does today. A session
+  that's killed or removed elsewhere leaves its pane, and the others take its space.
+- **Remembered:** after quitting and reopening, the same sessions are open in the same
+  layout (any that no longer exist are skipped).
+- **Notifications:** no notification for a session I can see in any pane while the app is
+  in front. A notification for a session not showing opens it in the focused pane.
+- The session header's buttons (Summarize, rename, kill) work per pane. The terminal
+  dashboard is unchanged.
+- **Accept:** I open Claude, Codex, a second Claude and a terminal in a 2×2 grid, give
+  each agent a prompt and answer a permission question in one pane while the others keep
+  updating live. Resizing the window resizes all four sessions correctly. I close one pane
+  and the other three fill the space; the closed session is still running in the list. I
+  quit and reopen the app: the same three panes are back.
+
+### M12 — review a worktree
 Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.
 
 - Worktree sessions get a **Changes** view (app: a "Changes" tab next to the terminal;
@@ -396,7 +436,7 @@ Finish what a worktree session did: look at it, then merge it, open a PR, or thr
   changes are in my main folder. Another one I discard, and its worktree and branch are gone.
   Merging while my main folder has uncommitted changes is refused and nothing changes.
 
-### M12 — the boss
+### M13 — the boss
 An agent that runs the others. It's a normal Claude Code session that harness gives extra
 tools, so I can say "start these three cards in parallel and tell me when they're done".
 
