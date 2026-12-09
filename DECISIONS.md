@@ -1003,3 +1003,16 @@ project ("just a tag is ok").
 - **Notifications** are skipped for every session showing in a pane while the app is in
   front (not only the focused one).
 - The terminal dashboard is unchanged, as planned.
+
+## M12 replanned: PR reviews
+- The owner wants one button that has an agent review every open PR assigned to them or
+  opened by them. M12 becomes "PR reviews"; review a worktree moves to M13, the boss to M14
+  (and gets a tool to read the reviews).
+- "Assigned to me" = my review is requested directly, or I'm an assignee. Team review
+  requests are left out (in a big org they'd flood the list).
+- Reviews only on the button (tokens), redone only when the PR has new commits.
+- Nothing is posted to GitHub without a confirm, and never as approve / request changes:
+  it's outward-facing and in the owner's name.
+- Reviews run in a temporary worktree of a local clone rather than from the diff alone, so
+  the agent can read the surrounding code and run tests. A repo with no local folder asks
+  for one; harness doesn't clone repos by itself.

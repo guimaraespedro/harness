@@ -341,7 +341,7 @@ A Trello-like board in its own tab: cards I can keep for myself or start an agen
   the card is done, the card goes back to *To do* (and can be started again).
 - `harness todo add "<title>"` (tagged with the current folder's project, `--personal` for
   none), `harness todo ls` and `harness todo done <n>` / `move <n> <column>`, so scripts
-  (and M13's boss) can use the board.
+  (and M14's boss) can use the board.
 - The dashboard and the app show the same board live, like sessions.
 - **Accept:** I add cards in the app, some tagged with a project and some not, start one in
   a worktree and watch it move to *In progress*, then *To review* when the agent finishes;
@@ -416,7 +416,63 @@ See several sessions at once in the app, each in its own pane I can type into.
   and the other three fill the space; the closed session is still running in the list. I
   quit and reopen the app: the same three panes are back.
 
-### M12 — review a worktree
+### M12 — PR reviews
+One button and an agent reviews every open pull request that's waiting for me: the ones
+I'm asked to review and the ones I opened.
+
+```
+ [Sessions | Board | Reviews 5]                          [Review all]   checked 2m ago
+ FOR ME TO REVIEW
+ ✓ hevy#1423  Add workout streaks     @ana    2 issues · 1 question         12m
+ ◐ hevy#1431  Bump RN to 0.80         @joao   reviewing…
+ · api#88     Rate-limit login        @ana    not reviewed yet
+ MINE
+ ✓ hevy#1419  Fix login redirect              looks good                    1h
+ ↻ hevy#1402  Streak widget                   new commits since the review
+ ! web#301    New pricing page                no folder for hevyapp/web — Choose…
+```
+
+- **Reviews** is a tab next to Sessions and Board in the app (⌘P), and a screen in the
+  dashboard (`P`). It lists my open PRs on GitHub in two groups: **For me to review**
+  (my review is requested — me, not just a team I'm in — or I'm an assignee) and **Mine**
+  (I opened it; drafts included). Found with `gh` as the account it's logged in to; if `gh`
+  isn't installed or logged in, the tab says so and what to run. The list refreshes when I
+  open the tab and every 10 minutes; nothing is reviewed until I press the button.
+- **Review all** reviews every listed PR that hasn't been reviewed at its latest commit.
+  Each PR also has its own "Review" / "Review again". At most 3 run at once; the rest show
+  "waiting". A PR with new commits since its review shows ↻ and is redone by the next
+  Review all; an unchanged one is never redone (it costs tokens). A notification when
+  they're all done: "5 PRs reviewed — 2 have issues".
+- **Where it runs:** in a local copy of the repo. harness matches the PR's repo to a folder
+  I use (a project whose git remote is that repo); if there's none, the PR says so with
+  "Choose folder…", asked once per repo and remembered. Each review gets its own temporary
+  worktree at the PR's latest commit, so my working folder and branches are never touched.
+  The worktree is removed when the PR is merged or closed.
+- **Who reviews:** the agent CLI I already use, run in the background without a terminal,
+  like Summarize (a setting, Claude Code by default). It gets the PR's title, description
+  and diff against its base, and may read the surrounding code and run read-only commands
+  (e.g. the tests). It never edits files, pushes, or posts anything. The instructions it's
+  given are built in and can be changed in settings.
+- **The review:** a one-line verdict (*looks good* / *has issues* / *needs a decision*), a
+  short "what this PR does", then findings — each with file and line, what's wrong, why it
+  matters, and how serious (*bug*, *risk*, *nit*, *question*). Clicking a PR opens it; "Open
+  on GitHub" opens the PR in my browser. Kept per PR and commit, so it survives restarts.
+- **Discuss:** opens the review as a normal session in the review's worktree (continuing
+  the reviewer's own conversation when the CLI can, else starting one with the review as
+  its first prompt), so I can ask "why is that a bug?" or go deeper. It's listed under the
+  repo's project, named after the PR.
+- **Post to GitHub:** never automatic. "Post…" shows exactly what will be posted (I can
+  untick findings and edit the text) and, after I confirm, posts it with `gh` as one review
+  comment — never an approval or "request changes".
+- If a review fails (CLI missing, PR too big, timeout), that PR says why and the others go on.
+- **Accept:** I press Review all; within a few minutes every PR waiting for my review and
+  every PR I opened shows a verdict and findings with file:line, and nothing has appeared
+  on GitHub. I push a commit to one of my PRs, refresh, press again: only that one is
+  redone. I discuss one finding in a session, and post another review and see it on the PR
+  as a comment. A PR in a repo I have no folder for asks me for one, once. Tests use a fake
+  `gh` and the fake agent; nothing ever touches real GitHub.
+
+### M13 — review a worktree
 Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.
 
 - Worktree sessions get a **Changes** view (app: a "Changes" tab next to the terminal;
@@ -436,14 +492,15 @@ Finish what a worktree session did: look at it, then merge it, open a PR, or thr
   changes are in my main folder. Another one I discard, and its worktree and branch are gone.
   Merging while my main folder has uncommitted changes is refused and nothing changes.
 
-### M13 — the boss
+### M14 — the boss
 An agent that runs the others. It's a normal Claude Code session that harness gives extra
 tools, so I can say "start these three cards in parallel and tell me when they're done".
 
 - **The tools** (a small local MCP server harness starts for it, over stdio, no network):
   list sessions (with status), summarize sessions (M10), read a session's screen and recent history,
   send a session a message, start a session (tool, folder, prompt, worktree), wait until
-  sessions are done or waiting, and read / add / update / move the board's cards.
+  sessions are done or waiting, read / add / update / move the board's cards, and read the
+  PR reviews (M12).
 - **Starting one:** "New boss" (app) / `b` (dashboard) starts Claude Code in the project
   with those tools added at launch (never by editing my config). It's listed at the top of
   the project with a `★` instead of a status dot, and works like any session (type into it,

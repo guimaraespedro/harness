@@ -156,23 +156,37 @@ Rework (after trying it): the owner wanted a Trello-like board instead of a list
 
 ## M12
 
-> Read SPEC.md and CLAUDE.md. M0–M11 are done. Build milestone M12: reviewing worktree
+> Read SPEC.md and CLAUDE.md. M0–M11 are done. Build milestone M12: PR reviews — the Reviews
+> tab (app ⌘P, dashboard `P`) listing my open PRs from `gh` (review requested of me or
+> assigned to me, and mine), Review all / Review per PR run headless through the reviewing
+> CLI's adapter (reuse M10's headless runner; look up the current `claude -p` flags for
+> read-only tools and resuming, note them in DECISIONS.md), each in a temporary worktree at
+> the PR's head, at most 3 at once, cached per PR + commit. Repo → folder matching with a
+> remembered "Choose folder…", Discuss as a normal session, and Post… via `gh` only after a
+> confirm. Keep the list/grouping/"needs review" rules in harness-core and unit-test them.
+> Tests use a fake `gh` (canned PR lists, records what would be posted), the fake agent as
+> reviewer and throwaway git repos; never call real GitHub. App screenshots for every
+> acceptance step. Update TRY-IT.md for M12 and commit.
+
+## M13
+
+> Read SPEC.md and CLAUDE.md. M0–M12 are done. Build milestone M13: reviewing worktree
 > sessions — the Changes view (app tab, dashboard `D`), merge into the base branch (refused
 > cleanly when the main folder is dirty or on conflicts, never left half-merged), open PR via
 > `gh` when available, and discard (session + worktree + branch, with a confirm counting what
 > is lost). Move a linked card (M9) to Done on merge or PR. Tests use throwaway git repos in a temp
-> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M12 and commit.
+> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M13 and commit.
 
-## M13
+## M14
 
-> Read SPEC.md and CLAUDE.md. M0–M12 are done. Build milestone M13: the boss. Add a local
+> Read SPEC.md and CLAUDE.md. M0–M13 are done. Build milestone M14: the boss. Add a local
 > stdio MCP server (rmcp) run by the harness binary that talks to the daemon over the socket
 > and exposes the tools in SPEC.md, with the Watch / Ask / Act permission levels enforced by
 > the daemon (not by the boss). Ask-mode approvals show in the app and the dashboard and as a
 > notification. Launch the boss as Claude Code with that server added via a launch-time flag
 > in the Claude adapter (look up the current flag; never edit my config). Test the tools
 > and every permission level by calling the MCP server directly with the fake agent; do one
-> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M13 and commit.
+> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M14 and commit.
 
 ---
 
