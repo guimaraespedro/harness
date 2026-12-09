@@ -3,6 +3,60 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M12: PR reviews
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+You need `gh` logged in (`gh auth status`; if not: `brew install gh`, then `gh auth login`),
+and a session open in your `hevy` folder at least once so harness knows where that repo is
+cloned (or pick it with **Choose folder…**).
+
+**In the app** (`harness app`):
+
+1. **Open the tab.** Click **Reviews** (or ⌘P). Within a few seconds you see your open PRs
+   in two groups: **For me to review** (your review is requested, or you're an assignee)
+   and **Mine**. The badge on the tab counts them.
+
+2. **Review all.** Click **Review all (N)**. Rows show ◐ while being reviewed (3 at a
+   time; the rest say "waiting"). After a few minutes each has a verdict and a count
+   ("1 issue · 1 question", "looks good"), and a notification says "N PRs reviewed — M
+   have issues". Nothing appears on GitHub.
+
+3. **Read one.** Click a PR: verdict, what it does, and each finding with its file and line.
+   **Open on GitHub** opens the PR in your browser.
+
+4. **Only what changed.** Click **Review all** again: nothing runs (the button says 0). Push
+   a commit to one of your PRs, click **Refresh**: that one shows ↻ "new commits since the
+   review", and **Review all (1)** reviews only it.
+
+5. **Discuss.** On a reviewed PR, click **Discuss**: a session named "Review hevy#123"
+   opens, continuing the reviewer's own conversation, in a separate checkout of the PR.
+   Ask "why is that a bug?". Your own `hevy` folder and branches are untouched (`git
+   status` there is unchanged).
+
+6. **Post.** Click **Post…**, untick a finding (the text updates) or edit the text, click
+   **Post to GitHub**, confirm. It appears on the PR as a comment from you (never an
+   approval or "request changes"), and the review says "posted … ago".
+
+7. **No folder.** A PR in a repo harness doesn't know shows **Choose folder…**; pick your
+   clone of it (a folder that isn't a clone of that repo is refused with the reason). It's
+   asked once per repo.
+
+**In the dashboard** (`harness`): press `P`. Same list; `a` review all, `⏎` read one, `d`
+discuss, `p` post (Space unticks findings), `o` open on GitHub, `f` choose folder, `R`
+refresh, `Esc` back.
+
+**Settings (optional)**, in `~/.harness/config.json`:
+`"review": {"model": "opus"}` to pick the reviewer's model, or `"instructions": "…"` to
+replace what it's told (keep the answer format).
+
 ## How to try it — M11: side by side
 
 **Before you start (once):** update the command line and the app (this stops the

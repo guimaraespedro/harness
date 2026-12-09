@@ -10,6 +10,7 @@ use harness_app::notify;
 use harness_client::Client;
 use harness_core::paths::Paths;
 use harness_core::protocol::Event;
+use harness_core::review::ReviewsReport;
 use harness_core::{BoardFilter, Column, SessionInfo, SessionState, Status, TodoOp};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,11 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
+        Self::with(Vec::new())
+    }
+
+    /// With more variables for the daemon.
+    fn with(extra: Vec<(String, String)>) -> Self {
         let home = tempfile::Builder::new().prefix("ha").tempdir().unwrap();
         let work = tempfile::Builder::new().prefix("proj").tempdir().unwrap();
         let fake = bin("fakeagent");
@@ -64,7 +70,10 @@ impl Env {
                 "CLAUDE_CONFIG_DIR".to_string(),
                 home.path().join("claude").display().to_string(),
             ),
-        ];
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect();
         let client = Client::new(Paths::at(home.path()))
             .with_daemon_exe(bin("harness"))
             .with_daemon_env(daemon_env);
@@ -756,4 +765,166 @@ fn side_by_side_panes_from_the_daemon() {
     ui.layout = layout.clone();
     ui.save(env.home.path()).unwrap();
     assert_eq!(UiState::load(env.home.path()).layout, layout);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A fake "GitHub" repo (bare) with one PR (#1) adding a line with BUG, and a clone of it
+/// at `clone` whose origin says github.com/`repo` (rewritten to the bare repo by git).
+fn fake_github(root: &Path, repo: &str, clone: &Path) -> String {
+    let bare = root.join("remote.git");
+    let work = root.join("remote-work");
+    git(
+        root,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git(root, &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+    git(&work, &["config", "user.email", "t@example.com"]);
+    git(&work, &["config", "user.name", "t"]);
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    std::fs::write(work.join("app.txt"), "one\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "init"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    git(&work, &["checkout", "-q", "-b", "pr1"]);
+    std::fs::write(work.join("app.txt"), "one\nreturn days + 1; // BUG\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "pr 1"]);
+    git(&work, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let url = format!("https://github.com/{repo}.git");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(clone, &["remote", "set-url", "origin", &url]);
+    git(
+        clone,
+        &["config", &format!("url.{}.insteadOf", bare.display()), &url],
+    );
+    head
+}
+
+#[test]
+fn reviews_tab_from_the_daemon() {
+    use harness_app::reviews::{post_text, step, view};
+    let gh = tempfile::Builder::new().prefix("gh").tempdir().unwrap();
+    let env = Env::with(vec![
+        ("HARNESS_GH_BIN".into(), bin("fakegh").display().to_string()),
+        ("FAKEGH_DIR".into(), gh.path().display().to_string()),
+    ]);
+    let clone = env.work.path().join("app");
+    let head = fake_github(env.work.path(), "acme/app", &clone);
+    let node = |repo: &str, n: u64, title: &str, author: &str, head: &str| {
+        serde_json::json!({
+            "number": n, "title": title, "url": format!("https://github.com/{repo}/pull/{n}"),
+            "isDraft": false, "headRefOid": head, "baseRefName": "main",
+            "headRefName": format!("feature/{n}"), "body": "",
+            "updatedAt": "2026-12-01T10:00:00Z", "author": {"login": author},
+            "repository": {"nameWithOwner": repo}
+        })
+    };
+    let answer = serde_json::json!({"data": {
+        "viewer": {"login": "me"},
+        "requested": {"nodes": [node("acme/app", 1, "Add streaks", "ana", &head)]},
+        "assigned": {"nodes": []},
+        "mine": {"nodes": [node("acme/api", 7, "Mine", "me", "abc")]},
+    }});
+    std::fs::write(gh.path().join("search.json"), answer.to_string()).unwrap();
+    env.client.connect_or_start().unwrap();
+    let mut agent_env = harness_client::client_env();
+    for (k, v) in [
+        ("HARNESS_CLAUDE_BIN", bin("fakeagent").display().to_string()),
+        ("HARNESS_GH_BIN", bin("fakegh").display().to_string()),
+        ("FAKEGH_DIR", gh.path().display().to_string()),
+        ("FAKEAGENT_HEADLESS_MS", "50".to_string()),
+        (
+            "CLAUDE_CONFIG_DIR",
+            env.home.path().join("claude").display().to_string(),
+        ),
+    ] {
+        agent_env.insert(k.to_string(), v);
+    }
+
+    // The list, grouped; no folder known for either repo yet.
+    env.client.reviews(true, agent_env.clone()).unwrap();
+    let mut report = ReviewsReport::default();
+    wait_until("the PR list", || {
+        report = env.client.reviews(false, agent_env.clone()).unwrap();
+        !report.checking && report.checked_at > 0
+    });
+    let now = report.checked_at + 5;
+    let v = view(Some(&report), None, now);
+    assert_eq!(v.login, "me");
+    assert_eq!(v.count, 2);
+    assert_eq!(v.checked, "checked 5s ago");
+    let titles: Vec<_> = v.groups.iter().map(|g| g.title).collect();
+    assert_eq!(titles, ["For me to review", "Mine"]);
+    let d = v.detail.as_ref().unwrap();
+    assert_eq!(d.key, "acme/app#1");
+    assert!(d.needs_folder && !d.can_review && !d.can_post);
+    assert_eq!(
+        step(Some(&report), Some("acme/app#1"), 1).as_deref(),
+        Some("acme/api#7")
+    );
+
+    // A folder that isn't a clone of the repo is refused, with a reason.
+    let refused = env.client.review_folder("acme/app", env.work.path());
+    assert!(refused.is_err(), "{refused:?}");
+
+    // The real clone is taken; reviewing finds the BUG line.
+    report = env.client.review_folder("acme/app", &clone).unwrap();
+    let v = view(Some(&report), Some("acme/app#1"), now);
+    assert!(v.detail.as_ref().unwrap().can_review);
+    env.client
+        .review(&["acme/app#1".to_string()], false, agent_env.clone())
+        .unwrap();
+    wait_until("the review", || {
+        report = env.client.reviews(false, agent_env.clone()).unwrap();
+        report.busy() == 0
+            && report
+                .find("acme/app#1")
+                .is_some_and(|p| p.review.is_some())
+    });
+    let v = view(Some(&report), Some("acme/app#1"), now);
+    let row = &v.groups[0].rows[0];
+    assert_eq!((row.mark, row.class), ("✓", "warn"));
+    assert_eq!(row.status, "1 issue");
+    let d = v.detail.unwrap();
+    assert_eq!(d.verdict_class, "bad");
+    assert_eq!(d.findings.len(), 1);
+    assert_eq!(d.findings[0].severity, "bug");
+    assert_eq!(d.findings[0].place, "app.txt:2");
+    assert!(d.can_post && d.can_discuss);
+
+    // The text to post follows the ticks; posting goes through `gh`.
+    let all = post_text(Some(&report), "acme/app#1", &[0]).unwrap();
+    let none = post_text(Some(&report), "acme/app#1", &[]).unwrap();
+    assert!(
+        all.contains("app.txt:2") && !none.contains("app.txt:2"),
+        "{all}\n{none}"
+    );
+    env.client
+        .review_post("acme/app#1", &none, agent_env.clone())
+        .unwrap();
+    let posted = std::fs::read_to_string(gh.path().join("posted.jsonl")).unwrap();
+    assert!(
+        posted.contains("acme/app/pull/1") && !posted.contains("app.txt:2"),
+        "{posted}"
+    );
+    report = env.client.reviews(false, agent_env).unwrap();
+    let d = view(Some(&report), Some("acme/app#1"), now).detail.unwrap();
+    assert!(d.posted.is_some(), "{d:?}");
 }

@@ -14,6 +14,7 @@
         <div class="tabs" role="tablist">
           <button class="tab on" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
           <button class="tab" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
+          <button class="tab" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
         </div>
       </div>
       <div id="filter-row">
@@ -77,10 +78,34 @@
         <div class="tabs" role="tablist">
           <button class="tab" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
           <button class="tab on" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
+          <button class="tab" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
         </div>
         <div id="board-filters" data-tauri-drag-region></div>
       </header>
       <div id="board-cols" tabindex="0"></div>
+    </section>
+
+    <!-- PR reviews (M12): my open PRs on GitHub, each reviewed by an agent on request. -->
+    <section id="reviews-page" hidden>
+      <header class="board-head" data-tauri-drag-region>
+        <div class="tabs" role="tablist">
+          <button class="tab" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
+          <button class="tab" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
+          <button class="tab on" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
+        </div>
+        <div id="rv-bar" data-tauri-drag-region>
+          <button id="rv-all" class="primary" title="Review every PR that has no review of its latest commit">Review all</button>
+          <span id="rv-checked"></span>
+          <button id="rv-refresh" title="Check GitHub again">Refresh</button>
+          <span class="spacer" data-tauri-drag-region></span>
+          <span id="rv-login"></span>
+        </div>
+      </header>
+      <div id="rv-msg" hidden></div>
+      <div id="rv-body">
+        <nav id="rv-list" tabindex="0" aria-label="Pull requests"></nav>
+        <section id="rv-detail" aria-label="Review"></section>
+      </div>
     </section>
   </div>
 
@@ -98,6 +123,21 @@
         <button type="button" id="card-start" title="Start an agent on this card">▶ Start agent</button>
         <button type="button" id="card-cancel">Cancel</button>
         <button type="submit" id="card-save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="post-dialog">
+    <form id="post-form" method="dialog">
+      <h2 id="post-title">Post the review to GitHub</h2>
+      <p class="note">Posted as one comment from your GitHub account — never an approval or "request changes". Untick what you'd rather not post; you can edit the text.</p>
+      <div id="post-items"></div>
+      <label>Text <textarea id="post-body" rows="9" spellcheck="true"></textarea></label>
+      <p id="post-confirm" class="confirm" hidden></p>
+      <p id="post-error" class="error"></p>
+      <div class="buttons">
+        <button type="button" id="post-cancel">Cancel</button>
+        <button type="submit" id="post-ok" class="primary">Post to GitHub</button>
       </div>
     </form>
   </dialog>

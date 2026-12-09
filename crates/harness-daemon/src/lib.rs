@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod notify;
+pub mod reviews;
 pub mod server;
 pub mod session;
 pub mod store;

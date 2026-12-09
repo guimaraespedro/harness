@@ -7,6 +7,7 @@
 #   scripts/appcheck.sh start        build (release, with the `automation` feature), start a
 #                                    sandboxed daemon and open the app
 #   scripts/appcheck.sh env          print the exports for running `harness` in the sandbox
+#                                    (`gh` is the fake one: PRs from $FAKEGH_DIR/search.json)
 #                                    (eval "$(scripts/appcheck.sh env)"; harness new claude …)
 #   scripts/appcheck.sh js  < file   run JavaScript in the page (wrapped in { } for you)
 #   scripts/appcheck.sh shot NAME    save a screenshot to target/appcheck/shots/NAME.png
@@ -34,6 +35,10 @@ sandbox_env() {
   # Where the fake agent saves conversations as Claude Code; never the real ~/.claude.
   echo "export CLAUDE_CONFIG_DIR='$HOME_DIR/claude'"
   echo "export HARNESS_NOTIFY_LOG='$HOME_DIR/notifications.log'"
+  # PR reviews (M12): a fake `gh` fed from files in the sandbox; never GitHub. A wrapper,
+  # because the daemon runs `gh` with the app's (login shell's) environment.
+  echo "export HARNESS_GH_BIN='$BOX/gh'"
+  echo "export FAKEGH_DIR='$HOME_DIR/fakegh'"
   echo "export PATH='$REL':\"\$PATH\""
 }
 
@@ -43,7 +48,9 @@ start)
   cargo build --release -p harness-app --features automation
   [ -d "$REL/bundle/harness.app" ] || scripts/build-app.sh
   rm -rf "$APP" "$AUTO"
-  mkdir -p "$BOX/shots" "$AUTO" "$HOME_DIR"
+  mkdir -p "$BOX/shots" "$AUTO" "$HOME_DIR" "$HOME_DIR/fakegh"
+  printf '#!/bin/sh\nFAKEGH_DIR=%s exec %s "$@"\n' "'$HOME_DIR/fakegh'" "'$REL/fakegh'" > "$BOX/gh"
+  chmod +x "$BOX/gh"
   cp -R "$REL/bundle/harness.app" "$APP"
   cp "$REL/harness-app" "$APP/Contents/MacOS/harness-app"
   cp "$REL/harness" "$APP/Contents/MacOS/harness"

@@ -1,6 +1,5 @@
 ---
 source: crates/harness-tui/src/dashboard.rs
-assertion_line: 3293
 expression: "draw(&app, 80, 20)"
 ---
 "┌ harne┌ Keys ──────────────────────────────────────────────────────────┐──────┐"
@@ -19,7 +18,7 @@ expression: "draw(&app, 80, 20)"
 "│      │  /        filter sessions (esc clears)                         │      │"
 "├──────│  T        the board: cards to do, in progress, to review, done │──────┤"
 "│ MCP  │  S  s     catch up: what every session here / this one did     │8)    │"
-"├──────│  m        MCP servers                                          │──────┤"
-"│ ⏎ typ│  q        quit (agents keep running)                           │er    │"
-"└──────│  any key closes                                                │──────┘"
-"● runni└────────────────────────────────────────────────────────────────┘l keys "
+"├──────│  P        PR reviews: an agent reviews your open PRs           │──────┤"
+"│ ⏎ typ│  m        MCP servers                                          │er    │"
+"└──────│  q        quit (agents keep running)                           │──────┘"
+"● runni└── any key closes ──────────────────────────────────────────────┘l keys "

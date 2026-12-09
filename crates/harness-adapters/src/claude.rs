@@ -116,14 +116,35 @@ impl Adapter for Claude {
             opts.prompt.clone(),
             "--output-format".into(),
             "text".into(),
-            "--no-session-persistence".into(),
+        ];
+        match &opts.session_id {
+            // Saved under a known id, so the review can be continued with `--resume`.
+            Some(id) => args.extend(["--session-id".into(), id.clone()]),
+            None => args.push("--no-session-persistence".into()),
+        }
+        args.extend([
             "--strict-mcp-config".into(),
             "--disable-slash-commands".into(),
-        ];
+        ]);
         if let Some(m) = &opts.model {
             args.extend(["--model".into(), m.clone()]);
         }
-        args.extend(["--tools".into(), String::new()]);
+        if opts.read_only_tools {
+            // Reading files and read-only git commands; anything else is refused without
+            // asking (there's nobody to ask).
+            args.extend([
+                "--permission-mode".into(),
+                "dontAsk".into(),
+                "--tools".into(),
+                "Read,Grep,Glob,Bash".into(),
+            ]);
+            // Takes several values: last.
+            args.push("--allowedTools".into());
+            args.extend(READ_ONLY_TOOLS.iter().map(|t| t.to_string()));
+        } else {
+            // `--tools` takes several values, so it goes last.
+            args.extend(["--tools".into(), String::new()]);
+        }
         Some(SpawnSpec {
             program: program(),
             args,
@@ -138,6 +159,20 @@ impl Adapter for Claude {
         Some(conversation(&text))
     }
 }
+
+/// What a headless run with `read_only_tools` (a PR review) may use without asking.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git blame:*)",
+    "Bash(git grep:*)",
+    "Bash(git status:*)",
+    "Bash(git ls-files:*)",
+];
 
 // ---------------------------------------------------------------------------------------
 // Saved conversations
@@ -792,6 +827,7 @@ mod tests {
                 prompt: "Summarize".into(),
                 model: Some("haiku".into()),
                 cwd: PathBuf::from("/tmp/x"),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(&spec.args[..2], ["-p", "Summarize"]);
@@ -800,6 +836,36 @@ mod tests {
         // `--tools` takes several values: last, with nothing after its "" (no tools).
         assert_eq!(&spec.args[spec.args.len() - 2..], ["--tools", ""]);
         assert_eq!(spec.cwd, PathBuf::from("/tmp/x"));
+
+        // A PR review: saved under a known id, read-only tools, nothing asked.
+        let spec = Claude
+            .headless(&HeadlessOpts {
+                prompt: "Review".into(),
+                cwd: PathBuf::from("/tmp/wt"),
+                read_only_tools: true,
+                session_id: Some("0b5c-uuid".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--session-id", "0b5c-uuid"]));
+        assert!(!spec.args.contains(&"--no-session-persistence".to_string()));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--tools", "Read,Grep,Glob,Bash"]));
+        let allowed = spec
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert_eq!(&spec.args[allowed + 1..], READ_ONLY_TOOLS);
     }
 
     #[test]

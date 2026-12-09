@@ -27,7 +27,13 @@
 //! **Headless** (`-p` / `--print` among the arguments, like `claude -p`): reads stdin to the
 //! end and prints a summary of it in harness's summary format (`Asked:`, `Did:`, `Now:`,
 //! `Needs you:`), then exits. Input containing `summary-fail` makes it fail (exit 3).
+//! Input starting with `Pull request:` (a PR review, M12) gets a review in harness's review
+//! format instead: a `[bug]` finding for every added line containing `BUG` (with its file
+//! and line), `Verdict: has issues` if there are any, else `looks good`; `What it does`
+//! names the changed files and the commit checked out in its folder. Input containing
+//! `review-fail` makes it fail (exit 3).
 //! `$FAKEAGENT_HEADLESS_LOG`: a file it appends one line to per run.
+//! `$FAKEAGENT_HEADLESS_ARGS`: a file it appends `{"cwd": …, "args": […]}` to per run.
 //! `$FAKEAGENT_HEADLESS_MS`: how long it "thinks" first (default 300).
 //!
 //! It fires the same hooks, through the same channel, as the CLI it imitates. Which one is
@@ -488,7 +494,22 @@ fn headless() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
+    if let Ok(log) = std::env::var("FAKEAGENT_HEADLESS_ARGS") {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+        {
+            let _ = writeln!(f, "{}", json!({ "cwd": cwd, "args": args }));
+        }
+    }
     std::thread::sleep(Duration::from_millis(ms));
+    if input.starts_with("Pull request:") {
+        review(&input);
+        return;
+    }
     if input.contains("summary-fail") {
         eprintln!("fakeagent: failed on purpose");
         std::process::exit(3);
@@ -537,6 +558,79 @@ fn headless() {
     }
     println!("Now: {status}; the screen ends with \"{last}\"");
     println!("Needs you: {needs}");
+}
+
+/// A PR review of the diff on stdin, in harness's review format.
+fn review(input: &str) {
+    if input.contains("review-fail") {
+        eprintln!("fakeagent: review failed on purpose");
+        std::process::exit(3);
+    }
+    let files: Vec<&str> = input
+        .split_once("--- Files changed ---")
+        .map(|(_, rest)| rest)
+        .unwrap_or("")
+        .lines()
+        .take_while(|l| !l.starts_with("--- Diff ---"))
+        .filter_map(|l| l.split_once(" | ").map(|(f, _)| f.trim()))
+        .collect();
+    // `+` lines with BUG in them, with their place in the new file.
+    let mut bugs = Vec::new();
+    let (mut file, mut line) = (String::new(), 0u32);
+    let diff = input
+        .split_once("--- Diff ---")
+        .map(|(_, d)| d)
+        .unwrap_or("");
+    for l in diff.lines() {
+        if let Some(f) = l.strip_prefix("+++ b/") {
+            file = f.to_string();
+        } else if let Some(h) = l.strip_prefix("@@ ") {
+            // @@ -a,b +c,d @@
+            line = h
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix('+'))
+                .and_then(|p| p.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1);
+        } else if l.starts_with("+++") || l.starts_with("---") {
+        } else if let Some(added) = l.strip_prefix('+') {
+            if added.contains("BUG") {
+                bugs.push(format!(
+                    "- [bug] {file}:{line} — adds a BUG marker. It would ship broken. Remove it."
+                ));
+            }
+            line += 1;
+        } else if !l.starts_with('-') {
+            line += 1;
+        }
+    }
+    let head = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    println!(
+        "Verdict: {}",
+        if bugs.is_empty() {
+            "looks good"
+        } else {
+            "has issues"
+        }
+    );
+    println!(
+        "What it does: Changes {} file(s): {}. Checked out at {head}.",
+        files.len(),
+        files.join(", ")
+    );
+    if bugs.is_empty() {
+        println!("Findings: none");
+    } else {
+        println!("Findings:");
+        for b in bugs {
+            println!("{b}");
+        }
+    }
 }
 
 fn main() {

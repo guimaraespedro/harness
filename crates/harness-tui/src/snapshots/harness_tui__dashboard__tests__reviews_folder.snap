@@ -1,0 +1,16 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 100, 12)"
+---
+"┌ harness ─ PR reviews ─ @me ─ checked 2m ago ─────────────────────────────────────────────────────┐"
+"│ `gh` isn't logged in to GitHub. Run `gh auth login` in a terminal.                               │"
+"│ The folder hevyapp/hevy is cloned in (any folder inside the clone works):                        │"
+"│                                                                                                  │"
+"│ › /src/hevy                                                                                      │"
+"│                                                                                                  │"
+"│ /x isn't a clone of hevyapp/hevy                                                                 │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"├──────────────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ ⏎ use this folder  esc cancel                                                                    │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"

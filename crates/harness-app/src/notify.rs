@@ -28,7 +28,18 @@ pub struct Note {
 /// in one of the app's panes while it's in front, and not for a session someone is attached
 /// to elsewhere (e.g. typing into it in the terminal dashboard).
 pub fn decide(ev: &Event, ctx: &Context) -> Option<Note> {
-    let Event::NeedsYou { session: s, status } = ev;
+    let (s, status) = match ev {
+        Event::NeedsYou { session, status } => (session, status),
+        // "Review all" finished: unless the app is in front (the list shows it). Clicking
+        // it opens the Reviews tab.
+        Event::ReviewsDone { text } => {
+            return (ctx.enabled && !ctx.focused).then(|| Note {
+                title: "harness · PR reviews".into(),
+                body: text.clone(),
+                session: REVIEWS_TARGET.into(),
+            });
+        }
+    };
     if !ctx.enabled || s.is_terminal() {
         return None;
     }
@@ -52,6 +63,9 @@ pub fn decide(ev: &Event, ctx: &Context) -> Option<Note> {
         session: s.id.clone(),
     })
 }
+
+/// What a notification about PR reviews opens (instead of a session id).
+pub const REVIEWS_TARGET: &str = "reviews";
 
 /// Tests set this to a file: notifications are appended to it (`title\tbody\tsession`
 /// lines) instead of being shown.
@@ -283,7 +297,9 @@ mod tests {
     #[test]
     fn never_for_terminals() {
         let mut e = ev("t1", 0, Status::Done);
-        let Event::NeedsYou { session, .. } = &mut e;
+        let Event::NeedsYou { session, .. } = &mut e else {
+            unreachable!()
+        };
         session.kind = SessionKind::Terminal;
         assert!(decide(&e, &ctx(None, false)).is_none());
     }

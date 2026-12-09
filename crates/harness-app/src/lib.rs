@@ -17,5 +17,6 @@ pub mod mcp_page;
 pub mod model;
 pub mod notify;
 pub mod panes;
+pub mod reviews;
 
 pub use app::run;

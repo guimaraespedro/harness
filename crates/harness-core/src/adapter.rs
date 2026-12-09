@@ -98,8 +98,15 @@ pub struct HeadlessOpts {
     pub prompt: String,
     /// Model to use (the CLI's own name for it), if not the CLI's default.
     pub model: Option<String>,
-    /// Folder to run it in (a scratch folder, so no project's settings or hooks apply).
+    /// Folder to run it in (a scratch folder, so no project's settings or hooks apply; for
+    /// a PR review, the checkout being reviewed).
     pub cwd: PathBuf,
+    /// Let it read files in `cwd` and run read-only git commands (a PR review), instead of
+    /// no tools at all. It may never change anything.
+    pub read_only_tools: bool,
+    /// Save the conversation under this id (a UUID), so it can be continued later as a
+    /// normal session (`resume`). `None`: don't save it.
+    pub session_id: Option<String>,
 }
 
 /// Where a CLI's per-folder hooks (installed in the user's project) should send events.

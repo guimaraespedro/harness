@@ -3,6 +3,7 @@
 
 use harness_core::paths::Paths;
 use harness_core::protocol::{encode_line, Event};
+use harness_core::review::ReviewsReport;
 use harness_core::{
     McpReport, Request, Response, ScreenSnapshot, SessionInfo, SessionSummary, Todo, TodoOp,
 };
@@ -248,6 +249,83 @@ impl Client {
             Response::Summaries { summaries } => Ok(summaries),
             other => unexpected(other),
         }
+    }
+
+    /// The Reviews tab (M12). With `refresh` (or when the list is old) the PR list is
+    /// fetched again in the background with `gh`, run with `env`; poll to see it arrive.
+    pub fn reviews(
+        &self,
+        refresh: bool,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<ReviewsReport> {
+        match self.request(&Request::Reviews { refresh, env }, false)? {
+            Response::Reviews { report } => Ok(report),
+            other => unexpected(other),
+        }
+    }
+
+    /// Review `prs` (`owner/name#n`), or with `all` every PR that needs it, in the
+    /// background with the reviewing CLI run with `env`.
+    pub fn review(
+        &self,
+        prs: &[String],
+        all: bool,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<ReviewsReport> {
+        let req = Request::Review {
+            prs: prs.to_vec(),
+            all,
+            env,
+        };
+        match self.request(&req, false)? {
+            Response::Reviews { report } => Ok(report),
+            other => unexpected(other),
+        }
+    }
+
+    /// Remember `folder` as the local clone of GitHub repo `repo` (`owner/name`).
+    pub fn review_folder(&self, repo: &str, folder: &Path) -> anyhow::Result<ReviewsReport> {
+        let req = Request::ReviewFolder {
+            repo: repo.to_string(),
+            folder: folder.to_path_buf(),
+        };
+        match self.request(&req, false)? {
+            Response::Reviews { report } => Ok(report),
+            other => unexpected(other),
+        }
+    }
+
+    /// The session discussing PR `pr`'s review (opened if needed).
+    pub fn review_discuss(
+        &self,
+        pr: &str,
+        cols: u16,
+        rows: u16,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<SessionInfo> {
+        self.create(&Request::ReviewDiscuss {
+            pr: pr.to_string(),
+            env,
+            cols,
+            rows,
+        })
+    }
+
+    /// Post `body` on PR `pr` as a review comment.
+    pub fn review_post(
+        &self,
+        pr: &str,
+        body: &str,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        expect_ok(self.request(
+            &Request::ReviewPost {
+                pr: pr.to_string(),
+                body: body.to_string(),
+                env,
+            },
+            false,
+        )?)
     }
 
     /// Start a session (a `Request::New`).

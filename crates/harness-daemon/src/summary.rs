@@ -23,7 +23,7 @@ pub const MAX_PARALLEL: usize = 4;
 /// A summarizing CLI that hasn't answered by then is stopped.
 pub const TIMEOUT: Duration = Duration::from_secs(180);
 /// Longest summary kept (a CLI that ignores the format shouldn't flood the panel).
-const MAX_SUMMARY_CHARS: usize = 2_000;
+pub const MAX_SUMMARY_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Default)]
 struct Entry {
@@ -148,6 +148,7 @@ pub async fn run_headless(
     env: &BTreeMap<String, String>,
     stdin: String,
     timeout: Duration,
+    max_chars: usize,
 ) -> Result<String, String> {
     let name = std::path::Path::new(&spec.program)
         .file_name()
@@ -211,7 +212,7 @@ pub async fn run_headless(
     if stdout.is_empty() {
         return Err(format!("`{name}` answered with nothing"));
     }
-    Ok(harness_core::summary::clip(&stdout, MAX_SUMMARY_CHARS))
+    Ok(harness_core::summary::clip(&stdout, max_chars))
 }
 
 /// The last few non-empty lines of an error output, on one line.
@@ -241,18 +242,39 @@ mod tests {
     #[tokio::test]
     async fn runs_with_stdin_and_reports_failures() {
         let env = BTreeMap::new();
-        let ok = run_headless(spec("tr a-z A-Z"), &env, "hello".into(), TIMEOUT).await;
+        let ok = run_headless(
+            spec("tr a-z A-Z"),
+            &env,
+            "hello".into(),
+            TIMEOUT,
+            MAX_SUMMARY_CHARS,
+        )
+        .await;
         assert_eq!(ok.unwrap(), "HELLO");
-        let failed =
-            run_headless(spec("echo nope >&2; exit 4"), &env, String::new(), TIMEOUT).await;
+        let failed = run_headless(
+            spec("echo nope >&2; exit 4"),
+            &env,
+            String::new(),
+            TIMEOUT,
+            MAX_SUMMARY_CHARS,
+        )
+        .await;
         assert_eq!(failed.unwrap_err(), "`sh` failed (exit code 4): nope");
-        let empty = run_headless(spec("cat >/dev/null"), &env, "x".into(), TIMEOUT).await;
+        let empty = run_headless(
+            spec("cat >/dev/null"),
+            &env,
+            "x".into(),
+            TIMEOUT,
+            MAX_SUMMARY_CHARS,
+        )
+        .await;
         assert_eq!(empty.unwrap_err(), "`sh` answered with nothing");
         let slow = run_headless(
             spec("sleep 5"),
             &env,
             String::new(),
             Duration::from_millis(200),
+            MAX_SUMMARY_CHARS,
         )
         .await;
         assert!(slow.unwrap_err().contains("didn't answer within"));
@@ -261,7 +283,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             ..Default::default()
         };
-        let err = run_headless(missing, &env, String::new(), TIMEOUT)
+        let err = run_headless(missing, &env, String::new(), TIMEOUT, MAX_SUMMARY_CHARS)
             .await
             .unwrap_err();
         assert!(err.starts_with("`claude` isn't installed"), "{err}");
@@ -279,6 +301,7 @@ mod tests {
             &env,
             String::new(),
             TIMEOUT,
+            MAX_SUMMARY_CHARS,
         )
         .await;
         assert_eq!(out.unwrap(), "[none] /usr/bin:/bin");

@@ -7,9 +7,11 @@ use crate::env::{agent_env, fallback_env, login_shell_env, mac_locale, user_shel
 use crate::model::{board_view, BoardView, ListState, ListView};
 use crate::notify::{self, Notifier};
 use crate::panes::{self, Axis, Dir, Layout, PanesView, MAX_PANES};
+use crate::reviews::ReviewsView;
 use harness_client::{client_env, Client};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
+use harness_core::review::ReviewsReport;
 use harness_core::{
     BoardFilter, McpReport, Request, ScreenSnapshot, SessionInfo, SessionSummary, Todo, TodoOp,
     TERMINAL_TOOL,
@@ -29,6 +31,11 @@ const POLL: Duration = Duration::from_millis(300);
 /// How often the MCP report is fetched (the daemon caches it; checks run in the
 /// background).
 const MCP_POLL: Duration = Duration::from_secs(2);
+/// How often the PR reviews are fetched while the Reviews tab is open (the daemon answers
+/// from memory; it asks GitHub itself only when the list is ten minutes old).
+const REVIEWS_POLL: Duration = Duration::from_secs(2);
+/// … and while it isn't (for the tab's badge).
+const REVIEWS_POLL_IDLE: Duration = Duration::from_secs(15);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -54,6 +61,8 @@ pub struct Model {
     pub filter: String,
     /// The summary panel (Summarize), if open.
     pub catch_up: Option<PanelView>,
+    /// The Reviews tab (M12).
+    pub reviews: ReviewsView,
 }
 
 pub struct Shared {
@@ -69,6 +78,11 @@ pub struct Shared {
     panel: Mutex<Option<Panel>>,
     summaries: Mutex<HashMap<String, SessionSummary>>,
     mcp: Mutex<Option<McpReport>>,
+    /// PR reviews (M12): the daemon's report, the PR selected in the tab, and whether the
+    /// tab is open (it's then fetched more often).
+    reviews: Mutex<Option<ReviewsReport>>,
+    review_sel: Mutex<Option<String>>,
+    reviews_open: AtomicBool,
     daemon: Mutex<DaemonView>,
     /// The sessions side by side; the focused pane is `list.selected`.
     layout: Mutex<Layout>,
@@ -106,6 +120,9 @@ impl Shared {
             panel: Mutex::new(None),
             summaries: Mutex::new(HashMap::new()),
             mcp: Mutex::new(None),
+            reviews: Mutex::new(None),
+            review_sel: Mutex::new(None),
+            reviews_open: AtomicBool::new(false),
             daemon: Mutex::new(DaemonView::Starting),
             saved_layout: Mutex::new(layout.clone()),
             layout: Mutex::new(layout),
@@ -178,6 +195,11 @@ impl Shared {
         let catch_up = lock(&self.panel)
             .as_ref()
             .map(|p| panel_view(p, &sessions, &lock(&self.summaries), now_secs()));
+        let reviews = crate::reviews::view(
+            lock(&self.reviews).as_ref(),
+            lock(&self.review_sel).as_deref(),
+            now_secs(),
+        );
         Model {
             panes,
             list: view,
@@ -185,6 +207,7 @@ impl Shared {
             daemon: lock(&self.daemon).clone(),
             filter: list.filter.clone(),
             catch_up,
+            reviews,
         }
     }
 
@@ -307,15 +330,35 @@ impl Shared {
         }
     }
 
-    /// Follow the daemon: the session and to-do lists every 300 ms, MCP every 2 s.
+    /// The PR reviews, now (`refresh`: have the daemon ask GitHub again).
+    fn fetch_reviews(&self, client: &Client, refresh: bool) -> Result<(), String> {
+        let report = client.reviews(refresh, self.agent_env()).map_err(err)?;
+        *lock(&self.reviews) = Some(report);
+        Ok(())
+    }
+
+    /// Follow the daemon: the session and to-do lists every 300 ms, MCP every 2 s, PR
+    /// reviews every 2 s while their tab is open (else every 15 s, for the badge).
     fn poller(self: Arc<Self>) {
         let mut last_mcp: Option<Instant> = None;
+        let mut last_reviews: Option<Instant> = None;
         loop {
             if let Ok(client) = self.client() {
                 let due = last_mcp.is_none_or(|t| t.elapsed() >= MCP_POLL);
                 self.poll_once(&client, due);
                 if due {
                     last_mcp = Some(Instant::now());
+                }
+                let every = if self.reviews_open.load(Ordering::SeqCst) {
+                    REVIEWS_POLL
+                } else {
+                    REVIEWS_POLL_IDLE
+                };
+                if last_reviews.is_none_or(|t| t.elapsed() >= every) {
+                    if let Err(e) = self.fetch_reviews(&client, false) {
+                        tracing::debug!("fetching reviews: {e}");
+                    }
+                    last_reviews = Some(Instant::now());
                 }
             }
             self.publish();
@@ -417,8 +460,16 @@ impl Shared {
         })
     }
 
-    /// Show the window on a session (a notification was clicked).
+    /// Show the window on a session (a notification was clicked), or on the Reviews tab
+    /// (the "PRs reviewed" notification).
     fn reveal(&self, id: &str) {
+        if id == notify::REVIEWS_TARGET {
+            if let Some(app) = lock(&self.app).clone() {
+                show_window(&app);
+                let _ = app.emit("show-reviews", ());
+            }
+            return;
+        }
         lock(&self.list).selected = Some(id.to_string());
         self.publish();
         if let Some(app) = lock(&self.app).clone() {
@@ -961,6 +1012,135 @@ fn close_catch_up(state: St<'_>) {
 }
 
 // ---------------------------------------------------------------------------------------
+// PR reviews (M12)
+
+/// The Reviews tab opened (the list is fetched from GitHub again) or closed.
+#[tauri::command]
+async fn reviews_open(state: St<'_>, open: bool) -> Result<(), String> {
+    let shared = state.inner().clone();
+    shared.reviews_open.store(open, Ordering::SeqCst);
+    if !open {
+        return Ok(());
+    }
+    blocking(move || {
+        let client = shared.client()?;
+        let res = shared.fetch_reviews(&client, true);
+        shared.publish();
+        res
+    })
+    .await
+}
+
+/// The refresh button: ask GitHub again.
+#[tauri::command]
+async fn reviews_refresh(state: St<'_>) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let client = shared.client()?;
+        let res = shared.fetch_reviews(&client, true);
+        shared.publish();
+        res
+    })
+    .await
+}
+
+/// Show PR `key`'s review.
+#[tauri::command]
+fn review_select(state: St<'_>, key: String) {
+    *lock(&state.review_sel) = Some(key);
+    state.publish();
+}
+
+/// ↑ / ↓ in the PR list.
+#[tauri::command]
+fn review_step(state: St<'_>, delta: i32) {
+    let current = state.model().reviews.detail.map(|d| d.key);
+    let next = crate::reviews::step(lock(&state.reviews).as_ref(), current.as_deref(), delta);
+    if next.is_some() {
+        *lock(&state.review_sel) = next;
+    }
+    state.publish();
+}
+
+/// "Review all" (`all`), or "Review" / "Review again" on the PRs `keys`.
+#[tauri::command]
+async fn review_start(state: St<'_>, keys: Vec<String>, all: bool) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let report = shared
+            .client()?
+            .review(&keys, all, shared.agent_env())
+            .map_err(err)?;
+        *lock(&shared.reviews) = Some(report);
+        shared.publish();
+        Ok(())
+    })
+    .await
+}
+
+/// "Choose folder…": `folder` is the local clone of `repo` (refused if it isn't).
+#[tauri::command]
+async fn review_folder(state: St<'_>, repo: String, folder: String) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let report = shared
+            .client()?
+            .review_folder(&repo, &expand_tilde(folder.trim()))
+            .map_err(err)?;
+        *lock(&shared.reviews) = Some(report);
+        shared.publish();
+        Ok(())
+    })
+    .await
+}
+
+/// "Discuss": the session discussing PR `key`'s review (opened if needed), selected so it
+/// shows in the focused pane. Returns its id.
+#[tauri::command]
+async fn review_discuss(
+    state: St<'_>,
+    key: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let client = shared.client()?;
+        let s = client
+            .review_discuss(&key, cols.max(2), rows.max(1), shared.agent_env())
+            .map_err(err)?;
+        lock(&shared.list).selected = Some(s.id.clone());
+        shared.refresh();
+        let _ = shared.fetch_reviews(&client, false);
+        shared.publish();
+        Ok(s.id)
+    })
+    .await
+}
+
+/// What "Post…" would post for PR `key`, with the findings whose index is in `keep`.
+#[tauri::command]
+fn review_post_text(state: St<'_>, key: String, keep: Vec<usize>) -> Option<String> {
+    crate::reviews::post_text(lock(&state.reviews).as_ref(), &key, &keep)
+}
+
+/// "Post to GitHub": `body` as one review comment on PR `key`.
+#[tauri::command]
+async fn review_post(state: St<'_>, key: String, body: String) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let client = shared.client()?;
+        client
+            .review_post(&key, &body, shared.agent_env())
+            .map_err(err)?;
+        let _ = shared.fetch_reviews(&client, false);
+        shared.publish();
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------
 // Side by side
 
 /// "Open Beside": a pane for `id` next to the focused one.
@@ -1143,6 +1323,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let view = SubmenuBuilder::new(app, "View")
         .item(&item("sessions", "Sessions", Some("CmdOrCtrl+0"))?)
         .item(&item("board", "Board", Some("CmdOrCtrl+B"))?)
+        .item(&item("reviews", "PR Reviews", Some("CmdOrCtrl+P"))?)
         .item(&item("mcp", "MCP Servers", Some("CmdOrCtrl+M"))?)
         .separator()
         .item(&item(
@@ -1250,6 +1431,15 @@ pub fn run() {
             set_split,
             equal_split,
             hide_window,
+            reviews_open,
+            reviews_refresh,
+            review_select,
+            review_step,
+            review_start,
+            review_folder,
+            review_discuss,
+            review_post_text,
+            review_post,
         ])
         .setup({
             let shared = Arc::clone(&shared);

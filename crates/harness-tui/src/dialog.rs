@@ -997,22 +997,33 @@ impl Dialog {
                     ("/", "filter sessions (esc clears)"),
                     ("T", "the board: cards to do, in progress, to review, done"),
                     ("S  s", "catch up: what every session here / this one did"),
+                    ("P", "PR reviews: an agent reviews your open PRs"),
                     ("m", "MCP servers"),
                     ("q", "quit (agents keep running)"),
                 ];
                 let area = centered(screen, 66, keys.len() as u16 + 4);
                 let inner = frame(buf, area, " Keys ");
-                for (i, (k, what)) in keys.iter().enumerate() {
+                // On a short window the hint goes on the bottom border, so no key is hidden.
+                let room = inner.height as usize >= keys.len() + 2;
+                let rows = if room {
+                    inner.height.saturating_sub(1)
+                } else {
+                    inner.height
+                };
+                for (i, (k, what)) in keys.iter().enumerate().take(rows as usize) {
                     Line::from(vec![
                         Span::styled(format!(" {k:<9}"), bold),
                         Span::raw(*what),
                     ])
                     .render(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), buf);
                 }
-                Line::styled(" any key closes", dim).render(
-                    Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
-                    buf,
-                );
+                let hint_y = if room {
+                    inner.y + inner.height - 1
+                } else {
+                    area.y + area.height - 1
+                };
+                Line::styled(" any key closes ", dim)
+                    .render(Rect::new(inner.x + 1, hint_y, 16.min(inner.width), 1), buf);
             }
         }
     }

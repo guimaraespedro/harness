@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let model = null;
-let page = 'sessions'; // or 'mcp', 'board'
+let page = 'sessions'; // or 'mcp', 'board', 'reviews'
 let renaming = null; // { id, where: 'list' | 'header' } while a name is being edited
 
 // ---------------------------------------------------------------------------------------
@@ -145,6 +145,9 @@ class Pane {
     this.term.reset();
     this.setBanner(null);
   }
+
+  // Give this pane's terminal the keyboard.
+  focusTerm() { this.term.focus(); }
 
   markFocused() {
     for (const p of panes.values()) p.el.classList.toggle('focused', p === this);
@@ -458,6 +461,7 @@ function render(m) {
   renderPanes();
   renderCatchUp(prev);
   if (page === 'board') renderBoard();
+  if (page === 'reviews') renderReviews();
 }
 
 function rowHtml(r, selected) {
@@ -809,14 +813,24 @@ let mcpTimer = null;
 let mcpOpen = new Set();
 let mcpData = null;
 function showPage(p) {
+  const was = page;
   page = p;
   $('mcp-page').hidden = p !== 'mcp';
   $('board-page').hidden = p !== 'board';
+  $('reviews-page').hidden = p !== 'reviews';
   renderTabs();
   if (model) renderCatchUp(model);
   clearTimeout(mcpTimer);
+  if (was === 'reviews' && p !== 'reviews') invoke('reviews_open', { open: false }).catch(() => {});
   if (p === 'mcp') loadMcp(false);
   else if (p === 'board') { renderBoard(true); $('board-cols').focus(); }
+  else if (p === 'reviews') {
+    rvShownKey = null;
+    renderReviews();
+    $('rv-list').focus();
+    // Opening the tab asks GitHub again (in the background).
+    invoke('reviews_open', { open: true }).catch((e) => rvMessage(String(e), true));
+  }
   else {
     if (model) renderPanes();
     setTimeout(() => { for (const x of panes.values()) x.fit.fit(); if (!renaming && $('catchup').hidden) focusTerm(); }, 0);
@@ -894,11 +908,19 @@ function renderTabs() {
   document.querySelectorAll('.tab[data-tab="board"]').forEach((el) => {
     el.title = b && b.review ? `Board (⌘B) · ${b.review} to review` : 'Board (⌘B)';
   });
-  const on = page === 'board' ? 'board' : 'sessions';
+  const r = model?.reviews;
+  document.querySelectorAll('.rv-count').forEach((el) => {
+    el.textContent = r && r.count ? String(r.count) : '';
+    el.classList.toggle('review', !!(r && r.to_review));
+  });
+  document.querySelectorAll('.tab[data-tab="reviews"]').forEach((el) => {
+    el.title = r && r.to_review ? `PR reviews (⌘P) · ${r.to_review} to review` : 'PR reviews (⌘P)';
+  });
+  const on = page === 'board' || page === 'reviews' ? page : 'sessions';
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === on));
 }
 document.querySelectorAll('.tab').forEach((t) => {
-  t.onclick = () => showPage(t.dataset.tab === 'board' ? 'board' : 'sessions');
+  t.onclick = () => showPage(['board', 'reviews'].includes(t.dataset.tab) ? t.dataset.tab : 'sessions');
 });
 
 function boardColumns() { return model ? model.board.columns : []; }
@@ -1200,6 +1222,213 @@ $('card-dialog').addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------------------------------
+// PR reviews: my open PRs on GitHub (asked for review, or mine), each reviewed by an agent
+// when asked. What's shown comes from Rust (`model.reviews`); this draws it and turns
+// clicks into commands.
+
+let rvShownKey = null;   // the PR whose review is drawn on the right
+let rvShownJson = '';    // … and how it was drawn (don't redraw an unchanged one: keeps a selection)
+function rvMessage(text, error) {
+  const b = $('rv-msg');
+  if (!text) { b.hidden = true; b.innerHTML = ''; return; }
+  fillBanner(b, text, [{ label: 'OK', run: () => rvMessage(null) }], error);
+}
+
+function renderReviews() {
+  if (page !== 'reviews' || !model) return;
+  const r = model.reviews;
+  $('rv-all').textContent = r.to_review ? `Review all (${r.to_review})` : 'Review all';
+  $('rv-all').disabled = !r.to_review;
+  $('rv-checked').textContent = r.busy ? `${r.checked} · ${r.busy} reviewing` : r.checked;
+  $('rv-checked').classList.toggle('busy', r.checking || r.busy > 0);
+  $('rv-refresh').disabled = r.checking;
+  $('rv-login').textContent = r.login ? `@${r.login}` : '';
+  const list = $('rv-list');
+  const scroll = list.scrollTop;
+  let html = r.problem ? `<div class="rv-problem"><b>Can't list your PRs.</b> ${esc(r.problem)}</div>` : '';
+  if (!r.loaded) html += '<div class="list-note">Asking GitHub…</div>';
+  else if (!r.groups.length && !r.problem) {
+    html += `<div class="list-note">${r.checking ? 'Asking GitHub…' : 'No open pull requests waiting for you, and none of your own.'}</div>`;
+  }
+  for (const g of r.groups) {
+    html += `<div class="rv-group">${esc(g.title)} <span class="n">${g.rows.length}</span></div>`;
+    for (const row of g.rows) html += rvRowHtml(row);
+  }
+  list.innerHTML = html;
+  list.scrollTop = scroll;
+  renderReviewDetail(r.detail);
+}
+function rvRowHtml(row) {
+  const status = row.needs_folder
+    ? `<button class="rv-choose" data-repo="${esc(row.repo)}" title="Where is ${esc(row.repo)} cloned on this Mac?">Choose folder…</button><span class="rv-nofolder">no folder for ${esc(row.repo)}</span>`
+    : `<span class="rv-status ${row.class}">${esc(row.status)}</span>`;
+  return `<div class="rv-row${row.selected ? ' selected' : ''}" data-key="${esc(row.key)}" title="${esc(row.key)} · ${esc(row.title)}">
+    <span class="rv-mark ${row.class}">${esc(row.mark)}</span>
+    <div class="rv-main"><div class="rv-l1"><span class="rv-short">${esc(row.short)}</span><span class="rv-title">${esc(row.title)}</span>${row.draft ? '<span class="rv-draft">draft</span>' : ''}</div>
+      <div class="rv-l2"><span class="rv-author">@${esc(row.author)}</span>${status}</div></div>
+    <span class="rv-age">${esc(row.age)}</span></div>`;
+}
+const SEV_TITLE = { bug: 'A bug', risk: 'A risk', question: 'A question for the author', nit: 'A small thing' };
+function renderReviewDetail(d) {
+  const el = $('rv-detail');
+  const json = JSON.stringify(d);
+  if (json === rvShownJson && el.innerHTML) return;
+  const moved = (d?.key || null) !== rvShownKey;
+  rvShownJson = json;
+  rvShownKey = d?.key || null;
+  const scroll = el.scrollTop;
+  if (!d) { el.innerHTML = '<div class="list-note">Pick a pull request on the left.</div>'; return; }
+  const meta = [`@${d.author}`, d.branches, d.group, d.draft ? 'draft' : ''].filter(Boolean).map(esc).join(' · ');
+  const busy = d.state === 'working' || d.state === 'waiting';
+  const btn = (id, label, on, title, cls = '') => `<button id="${id}" class="${cls}" ${on ? '' : 'disabled'} title="${esc(title)}">${esc(label)}</button>`;
+  let body = '';
+  if (d.needs_folder) {
+    body += `<div class="rv-box"><p>harness doesn't know where <b>${esc(d.repo)}</b> is cloned on this Mac. Choose its folder once; reviews run in a separate checkout, so your folder and branches are never touched.</p>
+      <button class="rv-choose primary" data-repo="${esc(d.repo)}">Choose folder…</button></div>`;
+  }
+  if (d.error) body += `<div class="rv-error"><b>The review failed.</b> ${esc(d.error)}</div>`;
+  if (busy) body += `<div class="rv-working">${d.state === 'working' ? 'Reviewing… (this can take a few minutes)' : 'Waiting for a free reviewer…'}</div>`;
+  if (d.verdict || d.what || d.findings.length || d.other) {
+    const stale = busy || d.outdated ? ' stale' : '';
+    body += `<div class="rv-review${stale}">`;
+    if (d.verdict) body += `<div class="rv-verdict ${d.verdict_class}">${esc(d.verdict)}</div>`;
+    if (d.what) body += `<h3>What it does</h3><p class="rv-what">${esc(d.what)}</p>`;
+    body += `<h3>Findings <span class="n">${d.findings.length}</span></h3>`;
+    body += d.findings.length
+      ? `<ol class="rv-findings">${d.findings.map((f) => `<li><span class="sev sev-${f.severity}" title="${esc(SEV_TITLE[f.severity] || '')}">${esc(f.severity)}</span>${f.place ? `<code>${esc(f.place)}</code>` : ''}<span class="ftext">${esc(f.text)}</span></li>`).join('')}</ol>`
+      : '<p class="rv-none">Nothing to report.</p>';
+    if (d.other) body += `<h3>Also said</h3><pre class="rv-other">${esc(d.other)}</pre>`;
+    body += '</div>';
+  } else if (!busy && !d.needs_folder && !d.error) {
+    body += '<p class="rv-none">Not reviewed yet. <b>Review</b> has an agent read the change and the code around it; nothing is posted anywhere.</p>';
+  }
+  const notes = [d.reviewed, d.posted, d.discussing ? 'a session is discussing it' : ''].filter(Boolean);
+  el.innerHTML = `<div class="rv-dhead">
+      <div class="rv-dtitle"><span class="rv-short">${esc(d.short)}</span> ${esc(d.title)}</div>
+      <div class="rv-dmeta">${meta}</div>
+      <div class="rv-actions">
+        ${btn('rv-review', d.review_label, d.can_review, d.needs_folder ? 'Choose its folder first' : 'Have the agent review it (only this PR)', 'primary')}
+        ${btn('rv-discuss', d.discussing ? 'Go to discussion' : 'Discuss', d.can_discuss, 'Open the review as a session, to ask about it or go deeper')}
+        ${btn('rv-post', 'Post…', d.can_post, 'Post the review on GitHub as a comment (you check it first)')}
+        ${btn('rv-open', 'Open on GitHub', !!d.url, d.url)}
+        <span class="spacer"></span><span class="rv-notes">${notes.map(esc).join(' · ')}</span>
+      </div></div>
+    <div class="rv-dbody">${body}</div>`;
+  el.scrollTop = moved ? 0 : scroll;
+}
+function rvDetail() { return model?.reviews.detail || null; }
+
+async function rvChooseFolder(repo) {
+  const picked = await invoke('pick_folder', { start: model?.list.home || '' }).catch(() => null);
+  if (!picked) return;
+  try { await invoke('review_folder', { repo, folder: picked }); rvMessage(null); }
+  catch (e) { rvMessage(String(e), true); }
+}
+async function rvStart(keys, all) {
+  try { await invoke('review_start', { keys, all }); } catch (e) { rvMessage(String(e), true); }
+}
+$('rv-all').onclick = () => rvStart([], true);
+$('rv-refresh').onclick = () => invoke('reviews_refresh').catch((e) => rvMessage(String(e), true));
+$('rv-list').addEventListener('click', (e) => {
+  const choose = e.target.closest('.rv-choose');
+  if (choose) { rvChooseFolder(choose.dataset.repo); return; }
+  const row = e.target.closest('.rv-row');
+  if (row) { invoke('review_select', { key: row.dataset.key }); $('rv-list').focus(); }
+});
+$('rv-list').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    invoke('review_step', { delta: e.key === 'ArrowDown' ? 1 : -1 });
+  }
+});
+$('rv-detail').addEventListener('click', async (e) => {
+  const d = rvDetail();
+  if (!d) return;
+  const choose = e.target.closest('.rv-choose');
+  if (choose) { rvChooseFolder(choose.dataset.repo); return; }
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.id === 'rv-review') rvStart([d.key], false);
+  else if (b.id === 'rv-open') invoke('open_url', { url: d.url });
+  else if (b.id === 'rv-post') openPost(d);
+  else if (b.id === 'rv-discuss') {
+    b.disabled = true;
+    b.textContent = 'Opening…';
+    try {
+      await invoke('review_discuss', { key: d.key, ...termSize() });
+      showPage('sessions');
+      focusTerm();
+    } catch (err) {
+      rvMessage(String(err), true);
+      rvShownJson = '';
+      renderReviews();
+    }
+  }
+});
+
+// Post…: tick the findings to post, edit the text, confirm, post.
+let postKey = null;
+let postEdited = false;
+let postConfirming = false;
+function postKeep() {
+  return [...document.querySelectorAll('#post-items input')].filter((c) => c.checked).map((c) => +c.dataset.i);
+}
+async function postRegenerate() {
+  if (postEdited || !postKey) return;
+  const text = await invoke('review_post_text', { key: postKey, keep: postKeep() }).catch(() => null);
+  if (text != null) $('post-body').value = text;
+}
+function postReset() {
+  postConfirming = false;
+  $('post-confirm').hidden = true;
+  $('post-ok').textContent = 'Post to GitHub';
+  $('post-ok').disabled = false;
+}
+function openPost(d) {
+  postKey = d.key;
+  postEdited = false;
+  postReset();
+  $('post-title').textContent = `Post the review on ${d.short}`;
+  $('post-error').textContent = '';
+  $('post-items').innerHTML = d.findings.length
+    ? d.findings.map((f, i) => `<label class="check"><input type="checkbox" data-i="${i}" checked><span><span class="sev sev-${f.severity}">${esc(f.severity)}</span>${f.place ? `<code>${esc(f.place)}</code>` : ''}${esc(f.text)}</span></label>`).join('')
+    : '<div class="note">No findings: just the verdict and what it does.</div>';
+  $('post-items').hidden = false;
+  $('post-body').value = '';
+  $('post-dialog').showModal();
+  postRegenerate().then(() => $('post-body').focus());
+}
+$('post-items').addEventListener('change', () => { postReset(); postRegenerate(); });
+$('post-body').addEventListener('input', () => { postEdited = true; postReset(); });
+$('post-cancel').onclick = () => $('post-dialog').close();
+$('post-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const d = model?.reviews.groups.flatMap((g) => g.rows).find((r) => r.key === postKey);
+  const body = $('post-body').value;
+  if (!body.trim()) { $('post-error').textContent = "There's nothing to post."; return; }
+  if (!postConfirming) {
+    postConfirming = true;
+    $('post-confirm').hidden = false;
+    $('post-confirm').textContent = `This posts the text above on ${d ? d.short : postKey} as a comment, from your GitHub account. Everyone on the PR sees it.`;
+    $('post-ok').textContent = 'Yes, post it';
+    return;
+  }
+  $('post-ok').disabled = true;
+  $('post-ok').textContent = 'Posting…';
+  $('post-error').textContent = '';
+  try {
+    await invoke('review_post', { key: postKey, body });
+    $('post-confirm').textContent = 'Posted.';
+    $('post-ok').textContent = 'Posted';
+    setTimeout(() => { if ($('post-dialog').open) $('post-dialog').close(); }, 900);
+  } catch (err) {
+    $('post-error').textContent = String(err);
+    postReset();
+  }
+});
+listen('show-reviews', () => showPage('reviews'));
+
+// ---------------------------------------------------------------------------------------
 // Catch up: a short summary per session (what it was asked, what it did, where it is, and
 // whether it needs you), written in the background by the user's agent CLI. Rust decides
 // what's shown (`catch_up` in the model); this draws it.
@@ -1289,7 +1518,7 @@ async function applySidebar(want) {
   if (seq !== sidebarSeq) return null; // a newer one is on its way
   const root = document.documentElement.style;
   root.setProperty('--sidebar-w', `${w}px`);
-  root.setProperty('--tabs-w', `${Math.max(tabsMin, Math.min(210, w - 100))}px`);
+  root.setProperty('--tabs-w', `${Math.max(tabsMin, Math.min(270, w - 100))}px`);
   return w;
 }
 let resizing = false;
@@ -1353,6 +1582,7 @@ const actions = {
   filter: () => { $('filter').focus(); $('filter').select(); },
   mcp: () => showPage('mcp'),
   board: () => showPage(page === 'board' ? 'sessions' : 'board'),
+  reviews: () => showPage(page === 'reviews' ? 'sessions' : 'reviews'),
   sessions: () => showPage('sessions'),
   summarize_project: () => summarize('summarize_project'),
   summarize_session: () => { const c = model?.list.current; if (c) summarize('summarize_session', { id: c.id }); },
@@ -1402,7 +1632,7 @@ document.addEventListener('keydown', (e) => {
     invoke('nth', { n: +e.key });
     if (page !== 'sessions') showPage('sessions');
     focusTerm();
-  } else if (e.key === 'Escape' && (page === 'mcp' || page === 'board') && !document.querySelector('dialog[open]')
+  } else if (e.key === 'Escape' && (page === 'mcp' || page === 'board' || page === 'reviews') && !document.querySelector('dialog[open]')
              && !e.target.closest?.('.bcol-add')) {
     showPage('sessions');
   }

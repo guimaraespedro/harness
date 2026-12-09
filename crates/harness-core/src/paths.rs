@@ -79,6 +79,11 @@ impl Paths {
         self.home.join("worktrees")
     }
 
+    /// Worktrees PR reviews run in (M12), one per pull request.
+    pub fn reviews_dir(&self) -> PathBuf {
+        self.home.join("reviews")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.json")
     }

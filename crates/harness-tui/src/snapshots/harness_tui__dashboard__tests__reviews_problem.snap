@@ -1,0 +1,16 @@
+---
+source: crates/harness-tui/src/dashboard.rs
+expression: "draw(&app, 100, 12)"
+---
+"┌ harness ─ PR reviews ─ @me ─ checked 2m ago ─────────────────────────────────────────────────────┐"
+"│ `gh` isn't logged in to GitHub. Run `gh auth login` in a terminal.                               │"
+"│ For me to review                                                                                 │"
+"│›✓ hevy#1423    Add workout streaks          @ana         1 issue · 1 question                 12m│"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"├──────────────────────────────────────────────────────────────────────────────────────────────────┤"
+"│ a review all (0)  ⏎ read  r review  d discuss  p post…  o open  f folder  R refresh  esc back    │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"

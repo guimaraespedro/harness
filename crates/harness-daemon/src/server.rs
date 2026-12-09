@@ -1,6 +1,7 @@
 //! The daemon: owns sessions and serves clients over the Unix socket.
 
 use crate::notify::{Notifier, SafePoint};
+use crate::reviews::Reviews;
 use crate::session::{NewSession, Output, Session};
 use crate::store::Store;
 use crate::summary::{Outcome, Summaries};
@@ -16,7 +17,7 @@ use harness_core::{
     SessionKind, SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
 };
 use harness_mcp::{McpManager, SessionRef};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,10 @@ pub struct Daemon {
     summaries: Summaries,
     /// Summarizing CLIs running at once.
     summary_slots: Arc<tokio::sync::Semaphore>,
+    /// PR reviews (M12).
+    reviews: Reviews,
+    /// Reviewing CLIs running at once.
+    review_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Everything needed to start (or restart) an agent process for a session.
@@ -119,6 +124,10 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         resume_lock: Mutex::new(()),
         summaries: Summaries::default(),
         summary_slots: Arc::new(tokio::sync::Semaphore::new(crate::summary::MAX_PARALLEL)),
+        reviews: Reviews::default(),
+        review_slots: Arc::new(tokio::sync::Semaphore::new(
+            harness_core::review::MAX_PARALLEL,
+        )),
     });
     daemon.cleanup_stale_hooks();
     // Files generated for sessions of a previous run; those sessions are gone.
@@ -488,7 +497,11 @@ impl Daemon {
             return Ok(());
         }
 
-        let resp = self.handle_request(req);
+        let resp = match req {
+            Request::ReviewFolder { repo, folder } => self.review_folder(&repo, &folder).await,
+            Request::ReviewPost { pr, body, env } => self.review_post(&pr, &body, &env).await,
+            req => self.handle_request(req),
+        };
         write.write_all(&encode_line(&resp)?).await?;
         Ok(())
     }
@@ -610,6 +623,22 @@ impl Daemon {
                 },
             },
             Request::Summarize { ids, start, env } => self.summarize(ids, start, env),
+            Request::Reviews { refresh, env } => {
+                self.check_prs(refresh, env);
+                self.reviews_report()
+            }
+            Request::Review { prs, all, env } => self.review(prs, all, env),
+            Request::ReviewDiscuss {
+                pr,
+                env,
+                cols,
+                rows,
+            } => match self.review_discuss(&pr, env, rows, cols) {
+                Ok(s) => Response::Created { session: s.info() },
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
+            },
             Request::Shutdown => {
                 self.shutdown.notify_one();
                 Response::Ok
@@ -617,7 +646,9 @@ impl Daemon {
             Request::Attach { .. }
             | Request::Mcp { .. }
             | Request::Kill { .. }
-            | Request::Watch { .. } => Response::Error {
+            | Request::Watch { .. }
+            | Request::ReviewFolder { .. }
+            | Request::ReviewPost { .. } => Response::Error {
                 message: "handled separately".into(),
             },
         }
@@ -749,6 +780,7 @@ impl Daemon {
                 prompt,
                 model: settings.model.clone(),
                 cwd,
+                ..Default::default()
             })
             .ok_or_else(|| {
                 format!(
@@ -761,7 +793,385 @@ impl Daemon {
             .acquire()
             .await
             .map_err(|e| e.to_string())?;
-        crate::summary::run_headless(spec, env, input, crate::summary::TIMEOUT).await
+        crate::summary::run_headless(
+            spec,
+            env,
+            input,
+            crate::summary::TIMEOUT,
+            crate::summary::MAX_SUMMARY_CHARS,
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------------------
+    // PR reviews (M12)
+
+    fn reviews_report(&self) -> Response {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let report = self
+            .reviews
+            .report(&self.store, |id| sessions.contains_key(id));
+        Response::Reviews { report }
+    }
+
+    /// Fetch the PR list again in the background if asked to, or if it's old.
+    fn check_prs(self: &Arc<Self>, force: bool, env: BTreeMap<String, String>) {
+        if !self.reviews.begin_check(force, crate::session::now_secs()) {
+            return;
+        }
+        let d = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = crate::reviews::fetch_list(&env).await;
+            let ok = result.is_ok();
+            if let Err(why) = &result {
+                tracing::info!("listing PRs failed: {why}");
+            }
+            d.reviews.finish_check(result, crate::session::now_secs());
+            if ok {
+                d.find_review_folders(&env).await;
+                d.drop_closed_reviews(&env).await;
+            }
+        });
+    }
+
+    /// Repos with PRs but no folder yet: look for a clone among the folders harness knows
+    /// (sessions' projects, the board's projects, other repos' folders) and remember it.
+    async fn find_review_folders(&self, env: &BTreeMap<String, String>) {
+        let mut folders = self.store.review_folders().unwrap_or_default();
+        // A remembered folder that's gone is forgotten (it's asked for again).
+        let missing: Vec<String> = folders
+            .iter()
+            .filter(|(_, f)| !f.is_dir())
+            .map(|(r, _)| r.clone())
+            .collect();
+        for repo in &missing {
+            folders.remove(repo);
+        }
+        let report = match self.reviews_report() {
+            Response::Reviews { report } => report,
+            _ => return,
+        };
+        let wanted: BTreeSet<String> = report
+            .prs
+            .iter()
+            .map(|r| r.pr.repo.clone())
+            .filter(|r| !folders.contains_key(r))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let mut candidates: BTreeSet<PathBuf> = self
+            .all_sessions()
+            .iter()
+            .map(|s| match &s.worktree {
+                Some(wt) => wt.repo.clone(),
+                None => harness_core::listing::project_root(&s.cwd),
+            })
+            .collect();
+        candidates.extend(
+            self.store
+                .todos()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| t.project),
+        );
+        candidates.extend(folders.values().cloned());
+        let reviews_dir = self.paths.reviews_dir();
+        for folder in candidates {
+            if folder.starts_with(&reviews_dir) || !folder.is_dir() {
+                continue;
+            }
+            for (_, repo) in crate::reviews::remotes_of(&folder, env).await {
+                if wanted.contains(&repo) && !folders.contains_key(&repo) {
+                    tracing::info!(%repo, folder = %folder.display(), "found the clone for PR reviews");
+                    if let Err(e) = self.store.set_review_folder(&repo, &folder) {
+                        tracing::warn!("saving the review folder failed: {e:#}");
+                    }
+                    folders.insert(repo, folder.clone());
+                }
+            }
+        }
+    }
+
+    /// Saved reviews of PRs that left the list: if the PR was merged or closed, its review
+    /// and worktree go (unless a session is open in the worktree; then next time).
+    async fn drop_closed_reviews(&self, env: &BTreeMap<String, String>) {
+        let vanished = self.reviews.vanished(&self.store);
+        if vanished.is_empty() {
+            return;
+        }
+        let closed = match crate::reviews::closed(&vanished, env).await {
+            Ok(c) => c,
+            Err(why) => {
+                tracing::info!("checking closed PRs failed: {why}");
+                return;
+            }
+        };
+        let saved = self.store.pr_reviews().unwrap_or_default();
+        let folders = self.store.review_folders().unwrap_or_default();
+        for key in closed {
+            let Some(r) = saved.get(&key) else { continue };
+            let in_use = self
+                .all_sessions()
+                .iter()
+                .any(|s| s.is_running() && s.cwd.starts_with(&r.worktree));
+            if in_use {
+                continue;
+            }
+            let repo = key.rsplit_once('#').map(|(r, _)| r).unwrap_or(&key);
+            crate::reviews::remove_worktree(
+                folders.get(repo).map(PathBuf::as_path),
+                &r.worktree,
+                env,
+            )
+            .await;
+            if let Err(e) = self.store.delete_pr_review(&key) {
+                tracing::warn!(pr = %key, "deleting the review failed: {e:#}");
+            }
+            tracing::info!(pr = %key, "PR closed: its review and worktree are gone");
+        }
+    }
+
+    /// Review `prs` (or, with `all`, every PR that needs it) in the background.
+    fn review(
+        self: &Arc<Self>,
+        prs: Vec<String>,
+        all: bool,
+        env: BTreeMap<String, String>,
+    ) -> Response {
+        let keys: Vec<String> = if all {
+            match self.reviews_report() {
+                Response::Reviews { report } => report
+                    .prs
+                    .iter()
+                    .filter(|r| r.needs_review())
+                    .map(|r| r.pr.key())
+                    .collect(),
+                other => return other,
+            }
+        } else {
+            prs
+        };
+        for key in keys {
+            if self.reviews.begin(&key) {
+                let d = Arc::clone(self);
+                let env = env.clone();
+                tokio::spawn(async move { d.review_job(key, env).await });
+            }
+        }
+        self.reviews_report()
+    }
+
+    async fn review_job(self: Arc<Self>, key: String, env: BTreeMap<String, String>) {
+        let outcome = self.run_review(&key, &env).await;
+        if let Err(why) = &outcome {
+            tracing::info!(pr = %key, "review failed: {why}");
+        }
+        if let Some(text) = self.reviews.finish(&key, outcome) {
+            self.notify_reviews_done(&text);
+        }
+    }
+
+    /// Review one PR: get it into a worktree, ask the reviewing CLI, save what it said.
+    /// `Ok(true)` if the review found issues.
+    async fn run_review(&self, key: &str, env: &BTreeMap<String, String>) -> Result<bool, String> {
+        let _slot = self
+            .review_slots
+            .acquire()
+            .await
+            .map_err(|e| e.to_string())?;
+        self.reviews.working(key);
+        let pr = self
+            .reviews
+            .pr(key)
+            .ok_or_else(|| "it isn't in the list any more".to_string())?;
+        let folder = self
+            .store
+            .review_folders()
+            .map_err(|e| format!("{e:#}"))?
+            .remove(&pr.repo)
+            .ok_or_else(|| format!("no folder for {}: choose one first", pr.repo))?;
+        let settings = Settings::load_or_default(&self.paths.config_file()).review;
+        let registry = Registry::load(&self.paths.config_file()).map_err(|e| format!("{e:#}"))?;
+        let tool = settings.tool.clone();
+        let adapter = registry.get(&tool).ok_or_else(|| {
+            format!("the reviewing tool `{tool}` (config.json \"review\") isn't a known tool")
+        })?;
+        let worktree = self.paths.reviews_dir().join(pr.worktree_name());
+        let prepared = {
+            let lock = self.reviews.clone_lock(&folder);
+            let _one_at_a_time = lock.lock().await;
+            crate::reviews::prepare(&folder, &pr, &worktree, env).await?
+        };
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let spec = adapter
+            .headless(&harness_core::HeadlessOpts {
+                prompt: settings
+                    .instructions
+                    .clone()
+                    .filter(|i| !i.trim().is_empty())
+                    .unwrap_or_else(harness_core::review::instructions),
+                model: settings.model.clone(),
+                cwd: worktree.clone(),
+                read_only_tools: true,
+                session_id: Some(conversation.clone()),
+            })
+            .ok_or_else(|| {
+                format!(
+                    "`{tool}` can't review PRs; set \"review\": {{\"tool\": \"claude\"}} in {}",
+                    self.paths.config_file().display()
+                )
+            })?;
+        let input = harness_core::review::input(&pr, &prepared.stat, &prepared.diff);
+        let text = crate::summary::run_headless(
+            spec,
+            env,
+            input,
+            crate::reviews::TIMEOUT,
+            crate::reviews::MAX_REVIEW_CHARS,
+        )
+        .await?;
+        let issues = harness_core::review::parse(&text).has_issues();
+        let saved = crate::store::SavedReview {
+            sha: prepared.sha,
+            text,
+            at: crate::session::now_secs(),
+            tool,
+            conversation: Some(conversation),
+            worktree,
+            session: None,
+            posted_at: None,
+        };
+        self.store
+            .save_pr_review(key, &saved)
+            .map_err(|e| format!("saving the review failed: {e:#}"))?;
+        Ok(issues)
+    }
+
+    /// "5 PRs reviewed — 2 have issues": to watching clients (the Mac app shows it), and as
+    /// the daemon's own notification when none of them shows notifications.
+    fn notify_reviews_done(&self, text: &str) {
+        let _ = self.events.send(Event::ReviewsDone {
+            text: text.to_string(),
+        });
+        let settings = Settings::load_or_default(&self.paths.config_file());
+        let app_notifies = self.notifying_watchers.load(Ordering::SeqCst) > 0;
+        if settings.notifications.os && !app_notifies {
+            self.notifier.show("harness · PR reviews", text);
+        }
+    }
+
+    /// `Request::ReviewFolder`: remember the clone of `repo`.
+    async fn review_folder(&self, repo: &str, folder: &Path) -> Response {
+        let env: BTreeMap<String, String> = BTreeMap::new();
+        match crate::reviews::check_folder(repo, folder, &env).await {
+            Ok(top) => match self.store.set_review_folder(repo, &top) {
+                Ok(()) => self.reviews_report(),
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
+            },
+            Err(message) => Response::Error { message },
+        }
+    }
+
+    /// `Request::ReviewPost`: post the review on GitHub as a comment.
+    async fn review_post(&self, key: &str, body: &str, env: &BTreeMap<String, String>) -> Response {
+        let Some(pr) = self.reviews.pr(key) else {
+            return Response::Error {
+                message: format!("{key} isn't in the list"),
+            };
+        };
+        if body.trim().is_empty() {
+            return Response::Error {
+                message: "there's nothing to post".into(),
+            };
+        }
+        match crate::reviews::post(&pr.url, body, env).await {
+            Ok(()) => {
+                if let Err(e) = self
+                    .store
+                    .set_review_posted(key, crate::session::now_secs())
+                {
+                    tracing::warn!(pr = %key, "saving the posted mark failed: {e:#}");
+                }
+                tracing::info!(pr = %key, "review posted");
+                Response::Ok
+            }
+            Err(message) => Response::Error { message },
+        }
+    }
+
+    /// `Request::ReviewDiscuss`: the session discussing a PR's review — the one already
+    /// open, or a new one in the review's worktree that continues the reviewer's
+    /// conversation (or, if its CLI can't, starts with the review as its first prompt).
+    fn review_discuss(
+        self: &Arc<Self>,
+        key: &str,
+        env: BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> anyhow::Result<Arc<Session>> {
+        let pr = self
+            .reviews
+            .pr(key)
+            .ok_or_else(|| anyhow::anyhow!("{key} isn't in the list"))?;
+        let saved = self
+            .store
+            .pr_review(key)?
+            .ok_or_else(|| anyhow::anyhow!("{} hasn't been reviewed yet", pr.short()))?;
+        if let Some(open) = saved.session.as_deref().and_then(|id| self.find(id).ok()) {
+            return Ok(open);
+        }
+        if !saved.worktree.is_dir() {
+            anyhow::bail!(
+                "the checkout this review ran in is gone; review {} again",
+                pr.short()
+            );
+        }
+        let registry = Registry::load(&self.paths.config_file())?;
+        let adapter = registry
+            .get(&saved.tool)
+            .ok_or_else(|| anyhow::anyhow!("the tool `{}` is no longer configured", saved.tool))?;
+        let name = harness_core::review::discuss_name(&pr);
+        let opts = LaunchOpts {
+            cwd: saved.worktree.clone(),
+            env,
+            ..Default::default()
+        };
+        let can_continue = saved
+            .conversation
+            .as_deref()
+            .is_some_and(|c| adapter.resume(c, &opts).is_some());
+        let session = if can_continue {
+            self.start(StartPlan {
+                id: self.fresh_id(),
+                name,
+                auto_title: false,
+                tool: saved.tool.clone(),
+                adapter,
+                opts,
+                rows,
+                cols,
+                worktree: None,
+                created_at: None,
+                native_id: saved.conversation.clone(),
+                history: Vec::new(),
+            })?
+        } else {
+            self.new_session(
+                saved.tool.clone(),
+                LaunchOpts {
+                    prompt: Some(harness_core::review::discuss_prompt(&pr, &saved.text)),
+                    ..opts
+                },
+                Some(name),
+                (rows, cols),
+                None,
+            )?
+        };
+        self.store.set_review_session(key, Some(&session.id))?;
+        Ok(session)
     }
 
     /// Move cards whose agent started working again or finished (see `auto_move`).

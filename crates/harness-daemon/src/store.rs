@@ -5,6 +5,7 @@
 use harness_core::todo::{clean_notes, clean_text, reorder, AgentStep, Column};
 use harness_core::{SessionInfo, SessionKind, SessionState, Status, Todo, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,6 +13,24 @@ const SCHEMA_VERSION: i64 = 5;
 
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+/// A PR's latest review, as saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedReview {
+    /// The commit reviewed.
+    pub sha: String,
+    pub text: String,
+    pub at: u64,
+    /// The reviewing CLI.
+    pub tool: String,
+    /// Its saved conversation id, if it kept one.
+    pub conversation: Option<String>,
+    /// The worktree it ran in.
+    pub worktree: PathBuf,
+    /// The session discussing it.
+    pub session: Option<String>,
+    pub posted_at: Option<u64>,
 }
 
 /// A session as saved in the database.
@@ -88,6 +107,25 @@ impl Store {
                 key     TEXT NOT NULL,
                 text    TEXT NOT NULL,
                 at      INTEGER NOT NULL
+            );
+            -- M12: PR reviews. The local clone of each GitHub repo, and the latest review
+            -- of each PR (`owner/name#n`): the commit reviewed, what the reviewer said, the
+            -- reviewer's saved conversation (to continue it), the worktree it ran in, the
+            -- session discussing it, and when it was posted to GitHub.
+            CREATE TABLE IF NOT EXISTS review_folders (
+                repo   TEXT PRIMARY KEY,
+                folder TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pr_reviews (
+                pr           TEXT PRIMARY KEY,
+                sha          TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                at           INTEGER NOT NULL,
+                tool         TEXT NOT NULL,
+                conversation TEXT,
+                worktree     TEXT NOT NULL,
+                session      TEXT,
+                posted_at    INTEGER
             );",
         )?;
         if version < 2 {
@@ -220,6 +258,103 @@ impl Store {
              ON CONFLICT(session) DO UPDATE SET key = ?2, text = ?3, at = ?4",
             params![session, key, text, at as i64],
         )?;
+        Ok(())
+    }
+
+    /// The local clone of each GitHub repo (`owner/name` → folder).
+    pub fn review_folders(&self) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT repo, folder FROM review_folders")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                PathBuf::from(r.get::<_, String>(1)?),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_review_folder(&self, repo: &str, folder: &Path) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT INTO review_folders (repo, folder) VALUES (?1, ?2)
+             ON CONFLICT(repo) DO UPDATE SET folder = ?2",
+            params![repo, folder.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    /// Every saved PR review, by PR key.
+    pub fn pr_reviews(&self) -> anyhow::Result<BTreeMap<String, SavedReview>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT pr, sha, text, at, tool, conversation, worktree, session, posted_at
+             FROM pr_reviews",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SavedReview {
+                    sha: r.get(1)?,
+                    text: r.get(2)?,
+                    at: r.get::<_, i64>(3)? as u64,
+                    tool: r.get(4)?,
+                    conversation: r.get(5)?,
+                    worktree: PathBuf::from(r.get::<_, String>(6)?),
+                    session: r.get(7)?,
+                    posted_at: r.get::<_, Option<i64>>(8)?.map(|t| t as u64),
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn pr_review(&self, pr: &str) -> anyhow::Result<Option<SavedReview>> {
+        Ok(self.pr_reviews()?.remove(pr))
+    }
+
+    /// A new review of `pr` replaces the old one (its discussing session and "posted" mark
+    /// belong to the old one).
+    pub fn save_pr_review(&self, pr: &str, r: &SavedReview) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT INTO pr_reviews (pr, sha, text, at, tool, conversation, worktree, session,
+                                     posted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(pr) DO UPDATE SET sha = ?2, text = ?3, at = ?4, tool = ?5,
+                conversation = ?6, worktree = ?7, session = ?8, posted_at = ?9",
+            params![
+                pr,
+                r.sha,
+                r.text,
+                r.at as i64,
+                r.tool,
+                r.conversation,
+                r.worktree.to_string_lossy(),
+                r.session,
+                r.posted_at.map(|t| t as i64)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_review_session(&self, pr: &str, session: Option<&str>) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE pr_reviews SET session = ?2 WHERE pr = ?1",
+            params![pr, session],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_review_posted(&self, pr: &str, at: u64) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE pr_reviews SET posted_at = ?2 WHERE pr = ?1",
+            params![pr, at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pr_review(&self, pr: &str) -> anyhow::Result<()> {
+        self.conn()
+            .execute("DELETE FROM pr_reviews WHERE pr = ?1", [pr])?;
         Ok(())
     }
 
@@ -548,6 +683,45 @@ mod tests {
         );
         store.remove("a").unwrap();
         assert_eq!(store.summary("a").unwrap(), None);
+    }
+
+    #[test]
+    fn pr_reviews_and_folders() {
+        let store = Store::in_memory().unwrap();
+        assert!(store.review_folders().unwrap().is_empty());
+        store
+            .set_review_folder("acme/app", Path::new("/src/a"))
+            .unwrap();
+        store
+            .set_review_folder("acme/app", Path::new("/src/b"))
+            .unwrap();
+        assert_eq!(
+            store.review_folders().unwrap().get("acme/app"),
+            Some(&PathBuf::from("/src/b"))
+        );
+        let r = SavedReview {
+            sha: "abc".into(),
+            text: "Verdict: looks good".into(),
+            at: 5,
+            tool: "claude".into(),
+            conversation: Some("uuid".into()),
+            worktree: "/h/reviews/acme-app-1".into(),
+            session: None,
+            posted_at: None,
+        };
+        store.save_pr_review("acme/app#1", &r).unwrap();
+        store.set_review_session("acme/app#1", Some("s1")).unwrap();
+        store.set_review_posted("acme/app#1", 9).unwrap();
+        let got = store.pr_review("acme/app#1").unwrap().unwrap();
+        assert_eq!(
+            (got.session.as_deref(), got.posted_at),
+            (Some("s1"), Some(9))
+        );
+        // A new review replaces the old one, session and posted mark included.
+        store.save_pr_review("acme/app#1", &r).unwrap();
+        assert_eq!(store.pr_review("acme/app#1").unwrap(), Some(r));
+        store.delete_pr_review("acme/app#1").unwrap();
+        assert!(store.pr_reviews().unwrap().is_empty());
     }
 
     fn info(id: &str, state: SessionState) -> SessionInfo {

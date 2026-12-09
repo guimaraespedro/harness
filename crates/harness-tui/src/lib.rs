@@ -9,4 +9,5 @@ pub mod dialog;
 pub mod keys;
 pub mod mcp;
 pub mod pane;
+pub mod reviews;
 pub mod terminal;

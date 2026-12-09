@@ -3,7 +3,8 @@
 //!
 //! ```json
 //! { "notifications": { "bell": true, "os": true }, "enter": "pane",
-//!   "summarize": { "tool": "claude", "model": "haiku" } }
+//!   "summarize": { "tool": "claude", "model": "haiku" },
+//!   "review": { "tool": "claude", "model": "opus" } }
 //! ```
 
 use serde::Deserialize;
@@ -19,6 +20,35 @@ pub struct Settings {
     /// Which CLI writes session summaries (M10).
     #[serde(default)]
     pub summarize: SummarizeSettings,
+    /// Which CLI reviews pull requests (M12).
+    #[serde(default)]
+    pub review: ReviewSettings,
+}
+
+/// `"review": { "tool": "claude", "model": "opus", "instructions": "…" }`: the agent CLI
+/// that reviews pull requests (run headless through its adapter), optionally its model, and
+/// instructions to use instead of the built-in ones.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewSettings {
+    #[serde(default = "claude")]
+    pub tool: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Replaces the built-in review instructions (keep the answer format in them, or the
+    /// review shows as plain text).
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            tool: claude(),
+            model: None,
+            instructions: None,
+        }
+    }
 }
 
 /// `"summarize": { "tool": "claude", "model": "haiku" }`: the agent CLI that writes
@@ -138,6 +168,15 @@ mod tests {
             (s.tool.as_str(), s.model.as_deref()),
             ("claude", Some("haiku"))
         );
+        std::fs::write(
+            &f,
+            r#"{"review":{"model":"opus","instructions":"Be terse."}}"#,
+        )
+        .unwrap();
+        let r = Settings::load(&f).unwrap().review;
+        assert_eq!(r.tool, "claude");
+        assert_eq!(r.model.as_deref(), Some("opus"));
+        assert_eq!(r.instructions.as_deref(), Some("Be terse."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

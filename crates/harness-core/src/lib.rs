@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod modes;
 pub mod paths;
 pub mod protocol;
+pub mod review;
 pub mod session;
 pub mod summary;
 pub mod title;

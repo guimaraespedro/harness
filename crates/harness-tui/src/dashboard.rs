@@ -14,9 +14,11 @@ use crate::dialog::{
 use crate::keys::{Input, KeyParser, Mouse, PaneChunk, PaneInput};
 use crate::mcp::{self, McpView};
 use crate::pane::{PaneTerm, DASHBOARD_MODES};
+use crate::reviews::{self as reviews_screen, ReviewsView};
 use crate::terminal;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use harness_core::config::EnterOpens;
+use harness_core::review::ReviewsReport;
 use harness_core::todo::{board_projects, can_start, linked_session};
 use harness_core::{
     format_age, BoardFilter, Column, McpReport, ScreenSnapshot, SessionInfo, SessionState,
@@ -47,6 +49,8 @@ const ACCENT: Color = Color::Cyan;
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 /// How often MCP status is fetched (the daemon does the checking).
 const MCP_REFRESH: Duration = Duration::from_secs(1);
+/// How often the Reviews screen asks the daemon where the reviews are.
+const REVIEWS_REFRESH: Duration = Duration::from_secs(1);
 
 /// What the dashboard needs from the daemon.
 pub trait DaemonApi {
@@ -82,6 +86,26 @@ pub trait DaemonApi {
     /// Session summaries; `start` (re)writes the missing and changed ones in the
     /// background.
     fn summarize(&self, ids: &[String], start: bool) -> anyhow::Result<Vec<SessionSummary>>;
+    /// PR reviews (M12); `refresh` fetches the PR list again in the background.
+    fn reviews(&self, _refresh: bool) -> anyhow::Result<ReviewsReport> {
+        anyhow::bail!("PR reviews aren't available")
+    }
+    /// Review `prs` (`owner/name#n`), or with `all` every PR that needs it.
+    fn review(&self, _prs: &[String], _all: bool) -> anyhow::Result<ReviewsReport> {
+        anyhow::bail!("PR reviews aren't available")
+    }
+    /// Remember `folder` as the local clone of `repo`.
+    fn review_folder(&self, _repo: &str, _folder: &Path) -> anyhow::Result<ReviewsReport> {
+        anyhow::bail!("PR reviews aren't available")
+    }
+    /// The session discussing a PR's review (opened at `cols` x `rows` if needed).
+    fn review_discuss(&self, _pr: &str, _cols: u16, _rows: u16) -> anyhow::Result<SessionInfo> {
+        anyhow::bail!("PR reviews aren't available")
+    }
+    /// Post `body` on PR `pr` as a review comment.
+    fn review_post(&self, _pr: &str, _body: &str) -> anyhow::Result<()> {
+        anyhow::bail!("PR reviews aren't available")
+    }
 }
 
 pub use harness_core::listing::project_root;
@@ -104,6 +128,8 @@ pub enum View {
     Board,
     /// `S` / `s`: catch up on what sessions did.
     CatchUp(CatchUpView),
+    /// `P`: PR reviews.
+    Reviews(ReviewsView),
 }
 
 pub struct App {
@@ -114,6 +140,11 @@ pub struct App {
     pub summaries: HashMap<String, SessionSummary>,
     /// Where the user is on the board (kept when leaving it).
     pub board: BoardView,
+    /// The Reviews screen's PRs, as the daemon last reported them.
+    pub reviews: Option<ReviewsReport>,
+    /// Couldn't ask the daemon about reviews.
+    pub reviews_error: Option<String>,
+    reviews_fetched: Option<Instant>,
     /// Root of the selected project tab.
     pub project: Option<PathBuf>,
     pub selected: Option<String>,
@@ -187,6 +218,27 @@ pub enum Action {
     Todo(Vec<TodoOp>),
     /// (Re)write these sessions' summaries.
     Summarize(Vec<String>),
+    /// Ask where the PR reviews are (`true`: fetch the PR list again).
+    FetchReviews(bool),
+    /// Review these PRs, or (`all`) every one that needs it.
+    Review {
+        prs: Vec<String>,
+        all: bool,
+    },
+    /// Remember a repo's local folder.
+    ReviewFolder {
+        repo: String,
+        folder: PathBuf,
+    },
+    /// Open the session discussing a PR's review.
+    Discuss(String),
+    /// Post a review on GitHub.
+    PostReview {
+        pr: String,
+        body: String,
+    },
+    /// Open a URL in the browser.
+    OpenUrl(String),
 }
 
 impl App {
@@ -198,6 +250,9 @@ impl App {
             todos: Vec::new(),
             summaries: HashMap::new(),
             board: BoardView::default(),
+            reviews: None,
+            reviews_error: None,
+            reviews_fetched: None,
             project: Some(project_root(start_dir)),
             selected: None,
             preview: None,
@@ -551,6 +606,10 @@ impl App {
             let mut view = view.clone();
             return self.on_catch_up_key(&mut view, key);
         }
+        if let View::Reviews(view) = &self.view {
+            let mut view = view.clone();
+            return self.on_reviews_key(&mut view, key);
+        }
         if let View::Mcp(view) = &self.view {
             let mut view = view.clone();
             let back = self.on_mcp_key(&mut view, key);
@@ -689,6 +748,7 @@ impl App {
                 self.open_board();
                 Action::None
             }
+            KeyCode::Char('P') => self.open_reviews(),
             KeyCode::Char('S') => self.open_catch_up(false),
             KeyCode::Char('s') => self.open_catch_up(true),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -822,6 +882,100 @@ impl App {
         }
         self.view = View::CatchUp(view.clone());
         action
+    }
+
+    /// `P`: the Reviews screen; the PR list is fetched again.
+    pub fn open_reviews(&mut self) -> Action {
+        let selected = self
+            .reviews
+            .as_ref()
+            .and_then(|r| reviews_screen::fix_selection(None, None, r));
+        self.view = View::Reviews(ReviewsView {
+            selected,
+            ..Default::default()
+        });
+        Action::FetchReviews(true)
+    }
+
+    /// Keys on the Reviews screen.
+    fn on_reviews_key(&mut self, view: &mut ReviewsView, key: KeyEvent) -> Action {
+        let default_folder = self
+            .project
+            .clone()
+            .unwrap_or_else(|| self.start_dir.clone());
+        let outcome = reviews_screen::on_key(
+            view,
+            self.reviews.as_ref(),
+            key,
+            &default_folder,
+            &self.home,
+        );
+        self.view = View::Reviews(view.clone());
+        use reviews_screen::Outcome;
+        match outcome {
+            Outcome::None => Action::None,
+            Outcome::Back => {
+                self.view = View::Sessions;
+                Action::None
+            }
+            Outcome::Refresh => {
+                self.show_message("checking GitHub for your PRs…");
+                Action::FetchReviews(true)
+            }
+            Outcome::ReviewAll => Action::Review {
+                prs: Vec::new(),
+                all: true,
+            },
+            Outcome::Review(key) => Action::Review {
+                prs: vec![key],
+                all: false,
+            },
+            Outcome::Discuss(key) => Action::Discuss(key),
+            Outcome::Open(url) => Action::OpenUrl(url),
+            Outcome::Post { pr, body } => Action::PostReview { pr, body },
+            Outcome::Folder { repo, folder } => Action::ReviewFolder { repo, folder },
+            Outcome::Message(m) => {
+                self.show_message(m);
+                Action::None
+            }
+        }
+    }
+
+    /// The daemon's latest PR reviews, keeping the selection on the Reviews screen.
+    pub fn set_reviews(&mut self, report: ReviewsReport) {
+        if let View::Reviews(view) = &mut self.view {
+            let sel = reviews_screen::fix_selection(
+                view.selected.as_deref(),
+                self.reviews.as_ref(),
+                &report,
+            );
+            if sel != view.selected && !matches!(view.mode, reviews_screen::Mode::Folder { .. }) {
+                view.mode = reviews_screen::Mode::List;
+            }
+            view.selected = sel;
+        }
+        self.reviews = Some(report);
+        self.reviews_error = None;
+    }
+
+    /// The daemon refused a folder for a repo: say why under the input.
+    pub fn folder_refused(&mut self, why: String) {
+        if let View::Reviews(ReviewsView {
+            mode: reviews_screen::Mode::Folder { error, .. },
+            ..
+        }) = &mut self.view
+        {
+            *error = Some(why);
+        } else {
+            self.show_message(why);
+        }
+    }
+
+    /// A folder was accepted: back to the list.
+    pub fn folder_accepted(&mut self) {
+        if let View::Reviews(view) = &mut self.view {
+            view.mode = reviews_screen::Mode::List;
+        }
     }
 
     /// Fresh summaries from the daemon.
@@ -1189,6 +1343,17 @@ impl App {
                 self.set_summaries(s);
             }
         }
+        if matches!(self.view, View::Reviews(_))
+            && self
+                .reviews_fetched
+                .is_none_or(|t| t.elapsed() >= REVIEWS_REFRESH)
+        {
+            self.reviews_fetched = Some(Instant::now());
+            match api.reviews(false) {
+                Ok(r) => self.set_reviews(r),
+                Err(e) => self.reviews_error = Some(format!("{e:#}")),
+            }
+        }
         if let Ok(t) = api.todos() {
             self.set_todos(t);
         }
@@ -1429,6 +1594,19 @@ pub fn render(frame: &mut Frame, app: &App, now: u64) {
             now,
         };
         catchup::render(buf, area, view, &data, app.current_message());
+        if let Some(d) = &app.dialog {
+            d.render(buf, area);
+        }
+        return;
+    }
+    if let View::Reviews(view) = &app.view {
+        let data = reviews_screen::ScreenData {
+            report: app.reviews.as_ref(),
+            error: app.reviews_error.as_deref(),
+            home: &app.home,
+            now,
+        };
+        reviews_screen::render(buf, area, view, &data, app.current_message());
         if let Some(d) = &app.dialog {
             d.render(buf, area);
         }
@@ -2401,6 +2579,81 @@ impl Ui<'_> {
                     match self.api.summarize(&ids, true) {
                         Ok(s) => self.app.set_summaries(s),
                         Err(e) => self.app.show_message(format!("{e:#}")),
+                    }
+                    Action::None
+                }
+                Action::FetchReviews(refresh) => {
+                    match self.api.reviews(refresh) {
+                        Ok(r) => self.app.set_reviews(r),
+                        Err(e) => self.app.reviews_error = Some(format!("{e:#}")),
+                    }
+                    Action::None
+                }
+                Action::Review { prs, all } => {
+                    match self.api.review(&prs, all) {
+                        Ok(r) => {
+                            let n = if all { r.busy() } else { prs.len() };
+                            self.app.set_reviews(r);
+                            let what = if n == 1 { "PR" } else { "PRs" };
+                            self.app.show_message(format!("reviewing {n} {what}…"));
+                        }
+                        Err(e) => self.app.show_message(format!("{e:#}")),
+                    }
+                    Action::None
+                }
+                Action::ReviewFolder { repo, folder } => {
+                    match self.api.review_folder(&repo, &folder) {
+                        Ok(r) => {
+                            self.app.folder_accepted();
+                            self.app.set_reviews(r);
+                            self.app
+                                .show_message(format!("{repo}: using {}", folder.display()));
+                        }
+                        Err(e) => self.app.folder_refused(format!("{e:#}")),
+                    }
+                    Action::None
+                }
+                Action::Discuss(pr) => {
+                    self.draw()?;
+                    let (cols, rows) = match (self.opts.enter, self.app.pane_size) {
+                        (EnterOpens::Pane, Some(size)) => size,
+                        _ => self.term_size(),
+                    };
+                    match self.api.review_discuss(&pr, cols, rows) {
+                        Ok(s) => {
+                            if let Ok(list) = self.api.sessions() {
+                                self.app.set_sessions(list);
+                            }
+                            self.app.go_to_session(&s.id);
+                            self.last_refresh = None;
+                            self.app.open(s.id)
+                        }
+                        Err(e) => {
+                            self.app.show_message(format!("{e:#}"));
+                            Action::None
+                        }
+                    }
+                }
+                Action::PostReview { pr, body } => {
+                    self.draw()?;
+                    match self.api.review_post(&pr, &body) {
+                        Ok(()) => {
+                            self.app.show_message("posted on GitHub as a comment");
+                            self.app.reviews_fetched = None;
+                        }
+                        Err(e) => self.app.show_message(format!("{e:#}")),
+                    }
+                    Action::None
+                }
+                Action::OpenUrl(url) => {
+                    let opened = std::process::Command::new("open")
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    if opened.is_err() {
+                        self.app.show_message(url);
                     }
                     Action::None
                 }
@@ -4054,6 +4307,48 @@ mod tests {
             at: NOW - 60,
             outdated: false,
         }
+    }
+
+    #[test]
+    fn reviews_screen() {
+        let mut app = sample_app();
+        assert!(matches!(app.on_key(key('P')), Action::FetchReviews(true)));
+        assert!(matches!(app.view, View::Reviews(_)));
+        insta::assert_snapshot!("reviews_screen_loading", draw(&app, 100, 16));
+        app.set_reviews(crate::reviews::tests::sample());
+        // The first PR is selected once the list arrives.
+        assert!(
+            matches!(&app.view, View::Reviews(v) if v.selected.as_deref() == Some("hevyapp/hevy#1423"))
+        );
+        insta::assert_snapshot!("reviews_screen", draw(&app, 100, 16));
+        assert!(matches!(
+            app.on_key(key('a')),
+            Action::Review { ref prs, all: true } if prs.is_empty()
+        ));
+        assert!(matches!(app.on_key(key('d')), Action::Discuss(ref k) if k == "hevyapp/hevy#1423"));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        insta::assert_snapshot!("reviews_detail", draw(&app, 100, 20));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        app.on_key(key('p'));
+        insta::assert_snapshot!("reviews_post", draw(&app, 100, 24));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        // A problem with gh is shown in red, the list stays.
+        let mut r = crate::reviews::tests::sample();
+        r.problem =
+            Some("`gh` isn't logged in to GitHub. Run `gh auth login` in a terminal.".into());
+        r.prs.truncate(1);
+        app.set_reviews(r);
+        insta::assert_snapshot!("reviews_problem", draw(&app, 100, 12));
+        // Choose a folder.
+        app.on_key(key('f'));
+        app.folder_refused("/x isn't a clone of hevyapp/hevy".into());
+        insta::assert_snapshot!("reviews_folder", draw(&app, 100, 12));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(
+            app.on_key(KeyEvent::from(KeyCode::Esc)),
+            Action::None
+        ));
+        assert_eq!(app.view, View::Sessions);
     }
 
     #[test]

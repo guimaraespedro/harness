@@ -1016,3 +1016,73 @@ project ("just a tag is ok").
 - Reviews run in a temporary worktree of a local clone rather than from the diff alone, so
   the agent can read the surrounding code and run tests. A repo with no local folder asks
   for one; harness doesn't clone repos by itself.
+
+## M12: PR reviews
+
+### Finding the PRs
+- One `gh api graphql` call (`harness_core::review::search_query`): `viewer.login` plus
+  three searches, `is:pr is:open archived:false` with `user-review-requested:@me`,
+  `assignee:@me` and `author:@me`, 50 each. `@me` works in GraphQL search (checked with
+  gh 2.86). A PR I opened is in *Mine* even if I'm also asked to review it.
+- The program is `$HARNESS_GH_BIN` or `gh` (tests use `fakegh`, a second binary in the
+  fakeagent crate). It runs with the client's environment (the app sends the login
+  shell's), with `GH_PROMPT_DISABLED=1`, and its failures are turned into what to do:
+  not installed → `brew install gh`; not logged in → `gh auth login`.
+- The list is fetched when a client asks with `refresh` (opening the tab / screen) or when
+  it's older than 10 minutes and a client asks at all; the UIs poll while showing it. The
+  daemon has no timer of its own: with nothing showing the tab, nobody needs the list.
+
+### Where a review runs
+- Each GitHub repo needs a local clone. On every refresh, repos without one are matched
+  against the folders harness knows (each session's project, the board's project tags,
+  other repos' folders) by their remotes' URLs (https, `git@github.com:`, `ssh://`);
+  a match is remembered in the database. Otherwise the PR shows "Choose folder…", and the
+  chosen folder must have a remote pointing at that repo (its top folder is remembered).
+- The PR is fetched into that clone with `git fetch <remote> refs/pull/<n>/head` (also
+  works for PRs from forks) and its base branch the same way, reading `FETCH_HEAD` after
+  each; nothing else is written to the clone (no branches, no refs). Fetches into one
+  clone happen one at a time.
+- The review runs in a detached worktree at `~/.harness/reviews/<owner>-<repo>-<n>`, moved
+  to the new head (`checkout --force`) when the PR changes. The diff given to the reviewer
+  is from the merge base with the PR's base branch, cut at 120,000 characters (it's told
+  so, and can run `git diff` itself).
+- When a PR leaves the list, harness asks GitHub whether it's still open (one query with
+  an alias per PR). Merged or closed: its review and worktree are removed, unless a
+  session is running in that worktree (then on a later refresh). Still open (e.g. after
+  I posted my review, GitHub stops listing it as "review requested"): kept.
+
+### The reviewer
+- Setting `"review": {"tool": "claude", "model": null, "instructions": null}` in
+  `config.json`, like `summarize`. Claude Code, checked against 2.1.340 (flags accepted
+  with a model that doesn't exist, so no tokens were spent): `claude -p "<instructions>"
+  --output-format text --session-id <uuid> --strict-mcp-config --disable-slash-commands
+  [--model M] --permission-mode dontAsk --tools Read,Grep,Glob,Bash --allowedTools Read
+  Grep Glob "Bash(git diff:*)" "Bash(git log:*)" … `, the PR on stdin, in the worktree.
+  `dontAsk` refuses anything not allowed instead of waiting for an answer nobody gives.
+- It doesn't run the tests: they would run code from someone else's PR on this Mac.
+  The spec said "e.g. the tests"; changed to read-only git commands.
+- The conversation is saved under a UUID harness picks (`--session-id`), so **Discuss**
+  starts a normal session with `claude --resume <uuid>` in the same worktree (Claude finds
+  conversations by folder). A CLI without resume gets the review as its first prompt.
+  The Discuss session has no worktree attached as far as harness is concerned, so killing
+  it never offers to delete the review's checkout.
+- At most 3 reviews at once, 15 minutes each. The answer format (`Verdict:`, `What it
+  does:`, `Findings:` with `- [bug] file:line — …`) is parsed forgivingly
+  (`harness_core::review::parse`); anything else it says is shown as is.
+- "Review all" reviews every PR with a folder whose latest commit has no review (failed
+  ones are retried); the PRs started together make one batch and one notification when
+  the last finishes ("5 PRs reviewed — 2 have issues"), shown by the app when it's open,
+  else by the daemon. Reviews are saved per PR with the commit they're of, so they
+  survive restarts.
+
+### Posting
+- `gh pr review <url> --comment --body-file -`: always a comment, never approve / request
+  changes. The body is the verdict, what it does, the findings I kept, and a line saying an
+  AI agent wrote it. Posting is remembered ("posted 5m ago").
+
+### The two UIs
+- The dashboard's post confirm lets you untick findings but not edit the text (no
+  multi-line editor in the dashboard); the app's Post… dialog does both.
+- The app polls the list every 2 s while the Reviews tab is showing and every 15 s
+  otherwise (for the badge); the dashboard only while its `P` screen is open.
+- A notification about finished reviews opens the Reviews tab when clicked.

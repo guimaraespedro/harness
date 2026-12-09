@@ -450,8 +450,8 @@ I'm asked to review and the ones I opened.
   The worktree is removed when the PR is merged or closed.
 - **Who reviews:** the agent CLI I already use, run in the background without a terminal,
   like Summarize (a setting, Claude Code by default). It gets the PR's title, description
-  and diff against its base, and may read the surrounding code and run read-only commands
-  (e.g. the tests). It never edits files, pushes, or posts anything. The instructions it's
+  and diff against its base, and may read the surrounding code and run read-only git
+  commands (it never runs the PR's code). It never edits files, pushes, or posts anything. The instructions it's
   given are built in and can be changed in settings.
 - **The review:** a one-line verdict (*looks good* / *has issues* / *needs a decision*), a
   short "what this PR does", then findings — each with file and line, what's wrong, why it

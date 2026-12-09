@@ -7,6 +7,7 @@
 //! connection as a `Resize` request.
 
 use crate::mcp::McpReport;
+use crate::review::ReviewsReport;
 use crate::session::{ScreenSnapshot, SessionInfo};
 use crate::summary::SessionSummary;
 use crate::todo::{Todo, TodoOp};
@@ -120,6 +121,48 @@ pub enum Request {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    /// The Reviews tab (M12): my open PRs and their reviews. With `refresh`, or when the
+    /// list is older than ten minutes, `gh` (in `env`) is asked again in the background.
+    /// Answers `Response::Reviews`.
+    Reviews {
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    /// Review PRs (`owner/name#n` keys) with the reviewing CLI, in the background; with
+    /// `all`, every PR that needs it (no review of its latest commit). Answers
+    /// `Response::Reviews`.
+    Review {
+        #[serde(default)]
+        prs: Vec<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    /// The local clone of a GitHub repo (`owner/name`), remembered for its PRs.
+    ReviewFolder {
+        repo: String,
+        folder: PathBuf,
+    },
+    /// Open a PR's review as a normal session, continuing the reviewer's conversation when
+    /// the CLI can. Answers `Response::Created` (the session already open, if there is one).
+    ReviewDiscuss {
+        pr: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Post `body` on the PR as one review comment (never an approval or "request
+    /// changes"), with `gh`.
+    ReviewPost {
+        pr: String,
+        body: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
     /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
     /// With `notifications`, this client shows "needs you" notifications itself (the Mac
     /// app): the daemon doesn't show its own while such a watch is open.
@@ -133,6 +176,7 @@ pub enum Request {
 /// Things the daemon tells watching clients as they happen (`Request::Watch`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // a few events a minute; not worth a Box
 pub enum Event {
     /// A session started waiting for the user, or finished a turn. Sent whether or not a
     /// client is attached to it (`session.attached` says how many are).
@@ -140,6 +184,9 @@ pub enum Event {
         session: SessionInfo,
         status: crate::session::Status,
     },
+    /// Every review "Review all" started is done (`text`: `5 PRs reviewed — 2 have
+    /// issues`).
+    ReviewsDone { text: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +224,9 @@ pub enum Response {
     },
     Summaries {
         summaries: Vec<SessionSummary>,
+    },
+    Reviews {
+        report: ReviewsReport,
     },
     Ok,
     Error {

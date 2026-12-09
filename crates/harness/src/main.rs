@@ -344,6 +344,36 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
     fn kill(&self, id: &str, delete_worktree: bool) -> anyhow::Result<()> {
         self.client.kill(id, delete_worktree)
     }
+
+    // `gh` and the reviewing CLI run with this terminal's environment (the daemon may also
+    // fetch the list by itself when it's old, so it's always sent).
+    fn reviews(&self, refresh: bool) -> anyhow::Result<harness_core::review::ReviewsReport> {
+        self.client.reviews(refresh, client_env())
+    }
+
+    fn review(
+        &self,
+        prs: &[String],
+        all: bool,
+    ) -> anyhow::Result<harness_core::review::ReviewsReport> {
+        self.client.review(prs, all, client_env())
+    }
+
+    fn review_folder(
+        &self,
+        repo: &str,
+        folder: &std::path::Path,
+    ) -> anyhow::Result<harness_core::review::ReviewsReport> {
+        self.client.review_folder(repo, folder)
+    }
+
+    fn review_discuss(&self, pr: &str, cols: u16, rows: u16) -> anyhow::Result<SessionInfo> {
+        self.client.review_discuss(pr, cols, rows, client_env())
+    }
+
+    fn review_post(&self, pr: &str, body: &str) -> anyhow::Result<()> {
+        self.client.review_post(pr, body, client_env())
+    }
 }
 
 /// Forward a hook payload to the daemon. Never fails loudly: a hook must not disturb the
