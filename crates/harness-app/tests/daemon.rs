@@ -311,14 +311,16 @@ fn list_model_from_the_daemon() {
     let proj = |id: &str| {
         v.projects
             .iter()
-            .find(|p| p.agents.iter().chain(&p.terminals).any(|r| r.id == id))
+            .find(|p| p.agents.iter().any(|r| r.id == id))
             .unwrap()
     };
     let p = proj(&a.id);
     assert_eq!(p.agents.len(), 1);
-    assert_eq!(p.terminals.len(), 1);
-    assert_eq!(p.terminals[0].id, t.id);
-    assert_eq!(p.terminals[0].tool, "sh");
+    // The terminal (started in the same folder) is in no project: it's listed on its own.
+    assert_eq!(p.count, 1);
+    assert_eq!(v.terminals.len(), 1);
+    assert_eq!(v.terminals[0].id, t.id);
+    assert_eq!(v.terminals[0].tool, "sh");
     assert_eq!(proj(&b.id).agents.len(), 1);
     assert_ne!(p.root, proj(&b.id).root);
 

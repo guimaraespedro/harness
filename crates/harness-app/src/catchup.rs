@@ -26,7 +26,8 @@ impl Panel {
         let needle = filter.trim().to_lowercase();
         let mut shown: Vec<&SessionInfo> = sessions
             .iter()
-            .filter(|s| project_root(&s.cwd) == root)
+            // Terminals belong to no project.
+            .filter(|s| !s.is_terminal() && project_root(&s.cwd) == root)
             .filter(|s| needle.is_empty() || matches_filter(s, &needle))
             .collect();
         if shown.is_empty() {
@@ -240,11 +241,14 @@ mod tests {
 
     #[test]
     fn a_project_panel_is_newest_activity_first_and_follows_the_filter() {
+        let mut term = session("t", "/nonexistent/hevy", Status::Running, 60);
+        term.kind = harness_core::SessionKind::Terminal;
         let sessions = vec![
             session("a", "/nonexistent/hevy", Status::Idle, 10),
             session("b", "/nonexistent/hevy", Status::Waiting, 30),
             session("c", "/nonexistent/other", Status::Running, 50),
             session("d", "/nonexistent/hevy", Status::Running, 20),
+            term, // a terminal belongs to no project
         ];
         let p = Panel::project(&sessions, Path::new("/nonexistent/hevy"), "").unwrap();
         assert_eq!(p.title, "hevy");

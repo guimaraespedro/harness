@@ -63,7 +63,9 @@ This uses your real Claude Code, so each message costs what it normally would.
 14. **Close many at once.** ⌘-click a few sessions: a bar at the bottom says *3 selected ·
     Close…*. Or right-click a project → *Close idle and finished here…*. One dialog lists
     them; untick any you want to keep.
-15. **Turn chats off (optional).** Click the gear at the bottom left and untick *New Claude
+15. **Terminals.** Click **New terminal**: it opens in your home folder and is listed under
+    *Terminals*, below the projects, not inside any of them.
+16. **Turn chats off (optional).** Click the gear at the bottom left and untick *New Claude
     sessions open as a chat* (or set `"chat": false` in `~/.harness/config.json`): new
     Claude sessions then start in the terminal view. The ⌘N dialog also has an **As a
     chat** checkbox.

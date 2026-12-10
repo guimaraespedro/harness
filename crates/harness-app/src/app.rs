@@ -1109,7 +1109,8 @@ async fn create(state: St<'_>, spec: CreateSpec) -> Result<String, String> {
 /// ⌘T: a terminal in the current project's folder.
 #[tauri::command]
 async fn new_terminal(state: St<'_>, cols: u16, rows: u16) -> Result<String, String> {
-    let folder = state.model().list.folder;
+    // Terminals belong to no project: they start in the home folder.
+    let folder = state.model().list.home;
     create(
         state,
         CreateSpec {

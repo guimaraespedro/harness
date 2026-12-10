@@ -90,7 +90,6 @@ pub struct CheckoutView {
     /// Live sessions in it (before the filter).
     pub count: usize,
     pub agents: Vec<Row>,
-    pub terminals: Vec<Row>,
     /// Past chats, newest first; those over 30 days old are under "Older".
     pub past: Vec<PastRow>,
     pub older: Vec<PastRow>,
@@ -341,7 +340,6 @@ pub struct ProjectView {
     /// Sessions "Clean up" would propose.
     pub cleanable: usize,
     pub agents: Vec<Row>,
-    pub terminals: Vec<Row>,
     /// Its checkouts with their sessions and past chats, in the order they're drawn.
     pub checkouts: Vec<CheckoutView>,
     /// A git repo ("+ New worktree…" is offered).
@@ -394,6 +392,8 @@ pub struct ListView {
     /// Sessions waiting for the user or done and not looked at, above the projects.
     pub needs: Vec<Row>,
     pub projects: Vec<ProjectView>,
+    /// Terminals: not part of any project, listed after them.
+    pub terminals: Vec<Row>,
     pub selected: Option<String>,
     pub current: Option<Current>,
     /// Sessions waiting for the user (the Dock badge).
@@ -691,7 +691,8 @@ impl ListState {
         &mut self,
         sessions: &'a [SessionInfo],
     ) -> Vec<(PathBuf, Vec<&'a SessionInfo>, Vec<&'a SessionInfo>)> {
-        let mut by_age: Vec<&SessionInfo> = sessions.iter().collect();
+        // Terminals belong to no project: they're listed on their own.
+        let mut by_age: Vec<&SessionInfo> = sessions.iter().filter(|s| !s.is_terminal()).collect();
         by_age.sort_by_key(|s| (s.created_at, s.id.clone()));
         let mut out: Vec<(PathBuf, Vec<&SessionInfo>, Vec<&SessionInfo>)> = Vec::new();
         for s in by_age {
@@ -875,7 +876,19 @@ impl ListState {
                     .filter(|c| c.open)
                     .flat_map(|c| c.shown.into_iter().map(|s| s.id.clone()))
             })
+            .chain(self.terminals(sessions).into_iter().map(|s| s.id.clone()))
             .collect()
+    }
+
+    /// The terminals, oldest first (those matching the search).
+    fn terminals<'a>(&self, sessions: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut t: Vec<&SessionInfo> = sessions
+            .iter()
+            .filter(|s| s.is_terminal() && (needle.is_empty() || matches_filter(s, &needle)))
+            .collect();
+        t.sort_by_key(|s| (s.created_at, s.id.clone()));
+        t
     }
 
     /// Open or close a checkout in the list.
@@ -985,16 +998,25 @@ impl ListState {
         self.marked = order[a..=b].iter().cloned().collect();
     }
 
-    /// ⌘A: every session shown in the selected session's project.
+    /// ⌘A: every session shown in the selected session's project (every terminal, when
+    /// a terminal is selected).
     pub fn mark_all(&mut self, sessions: &[SessionInfo]) {
-        let Some(root) = self
+        let Some(selected) = self
             .selected
             .as_ref()
             .and_then(|id| sessions.iter().find(|s| &s.id == id))
-            .map(|s| s.cwd.clone())
         else {
             return;
         };
+        if selected.is_terminal() {
+            self.marked = self
+                .terminals(sessions)
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect();
+            return;
+        }
+        let root = selected.cwd.clone();
         let root = self.root_of(&root);
         let shown: Vec<String> = self
             .groups(sessions)
@@ -1052,7 +1074,7 @@ impl ListState {
     pub fn cleanup_list(&mut self, sessions: &[SessionInfo], root: &Path) -> KillList {
         let mut found: Vec<&SessionInfo> = sessions
             .iter()
-            .filter(|s| cleanup_candidate(s) && self.root_of(&s.cwd) == root)
+            .filter(|s| cleanup_candidate(s) && !s.is_terminal() && self.root_of(&s.cwd) == root)
             .collect();
         found.sort_by(|a, b| display_order(a, b));
         let mut l = KillList::new(
@@ -1136,6 +1158,7 @@ impl ListState {
                 }
             }
         }
+        out.extend(self.terminals(sessions).into_iter().map(|s| s.id.clone()));
         out
     }
 
@@ -1167,12 +1190,15 @@ impl ListState {
             stopped: s.state == SessionState::Stopped,
             chat: s.chat,
             can_chat: !s.is_terminal() && can_chat(&s.tool),
-            place: self.place_of(&s.cwd).or_else(|| {
-                s.worktree.as_ref().map(|w| Place {
-                    worktree: true,
-                    label: w.branch.clone(),
-                })
-            }),
+            place: (!s.is_terminal())
+                .then(|| self.place_of(&s.cwd))
+                .flatten()
+                .or_else(|| {
+                    s.worktree.as_ref().map(|w| Place {
+                        worktree: true,
+                        label: w.branch.clone(),
+                    })
+                }),
         }
     }
 
@@ -1275,15 +1301,10 @@ impl ListState {
                 marked: marked.contains(&c.id),
             };
             let mut agents_all = Vec::new();
-            let mut terminals_all = Vec::new();
             let mut checkouts = Vec::new();
             for c in p.checkouts {
-                let (terms, agents): (Vec<&SessionInfo>, Vec<&SessionInfo>) =
-                    c.shown.iter().partition(|s| s.is_terminal());
-                let agents: Vec<Row> = agents.into_iter().map(|s| row(s, c.open)).collect();
-                let terminals: Vec<Row> = terms.into_iter().map(|s| row(s, c.open)).collect();
+                let agents: Vec<Row> = c.shown.iter().map(|s| row(s, c.open)).collect();
                 agents_all.extend(agents.iter().cloned());
-                terminals_all.extend(terminals.iter().cloned());
                 let (path, label, head, main, changes, ahead, dirty) = match &c.checkout {
                     Some(co) => (
                         co.path.display().to_string(),
@@ -1315,12 +1336,7 @@ impl ListState {
                         .iter()
                         .any(|o| past_open.as_deref() == Some(o.id.as_str()));
                 // Filtering: only the checkouts with something that matches.
-                if filtering
-                    && head
-                    && agents.is_empty()
-                    && terminals.is_empty()
-                    && c.past.is_empty()
-                    && c.older.is_empty()
+                if filtering && head && agents.is_empty() && c.past.is_empty() && c.older.is_empty()
                 {
                     continue;
                 }
@@ -1336,7 +1352,6 @@ impl ListState {
                     open: c.open,
                     count: c.count,
                     agents,
-                    terminals,
                     past: c.past.iter().map(past_row).collect(),
                     older: c.older.iter().map(past_row).collect(),
                     older_open,
@@ -1350,11 +1365,33 @@ impl ListState {
                 count: p.all.len(),
                 cleanable: p.all.iter().filter(|s| cleanup_candidate(s)).count(),
                 agents: agents_all,
-                terminals: terminals_all,
                 checkouts,
                 git: p.git,
             });
         }
+        let terminals: Vec<Row> = self
+            .terminals(sessions)
+            .into_iter()
+            .map(|s| {
+                let (glyph, class) = glyph(s);
+                shortcut += 1;
+                Row {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    tool: s.program(),
+                    glyph,
+                    class,
+                    label: s.status_label(),
+                    age: age(s, now),
+                    terminal: true,
+                    running: s.is_running(),
+                    branch: None,
+                    shortcut: (shortcut <= 9).then_some(shortcut),
+                    marked: marked.contains(&s.id),
+                    chat: false,
+                }
+            })
+            .collect();
         let current_session = self
             .selected
             .as_ref()
@@ -1365,13 +1402,14 @@ impl ListState {
                 .map(|h| h.display().to_string())
                 .unwrap_or_else(|| "/".into())
         };
+        // A terminal belongs to no project: nothing to start next to it.
         let folder = match current_session {
-            Some(s) => self.root_of(&s.cwd).display().to_string(),
-            None => home(),
+            Some(s) if !s.is_terminal() => self.root_of(&s.cwd).display().to_string(),
+            _ => home(),
         };
         let chat_folder = match current_session {
-            Some(s) => self.checkout_path(s),
-            None => home(),
+            Some(s) if !s.is_terminal() => self.checkout_path(s),
+            _ => home(),
         };
         for root in board_projects(todos) {
             let root_s = root.display().to_string();
@@ -1414,6 +1452,7 @@ impl ListState {
         ListView {
             needs,
             projects,
+            terminals,
             selected: self.selected.clone(),
             current,
             waiting: sessions.iter().filter(|s| is_waiting(s)).count(),
@@ -1574,7 +1613,11 @@ mod tests {
         assert_eq!(l.marked.len(), 1);
         // Shift-click: a range across what's shown, from the selected session.
         l.mark_range(&sessions, "t1");
-        assert_eq!(l.marked, ["a1", "a2", "a3", "t1"].map(String::from).into());
+        assert_eq!(
+            l.marked,
+            ["a1", "a2", "a3", "b1", "t1"].map(String::from).into(),
+            "terminals come after the projects"
+        );
         // ⌘A: the selected session's project only.
         l.marked.clear();
         l.select("b1");
@@ -1613,12 +1656,15 @@ mod tests {
         sessions.push(stopped);
         let mut l = ListState::new("/home/u");
         let v = l.view(&sessions, 100);
-        assert_eq!(v.projects[0].cleanable, 3);
+        assert_eq!(
+            v.projects[0].cleanable, 2,
+            "terminals aren't part of a project"
+        );
         assert_eq!(v.projects[1].cleanable, 0);
         let c = l.cleanup_list(&sessions, Path::new("/nonexistent/hevy"));
         assert_eq!(c.title, "Clean up hevy");
         let ids: Vec<&str> = c.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["a1", "a4", "t1"]);
+        assert_eq!(ids, ["a1", "a4"]);
         assert_eq!(c.items[1].branch.as_deref(), Some("harness/a4"));
         // Every project is offered to the new-session dialog, whatever the filter.
         l.filter = "name-b1".into();
@@ -1714,28 +1760,44 @@ mod tests {
     }
 
     #[test]
-    fn groups_by_project_needs_me_first_terminals_last() {
+    fn groups_by_project_needs_me_first_terminals_on_their_own() {
         let mut st = ListState::new("/nonexistent");
-        let v = st.view(&sample(), 100);
+        let sessions = sample();
+        let v = st.view(&sessions, 100);
         assert_eq!(v.projects.len(), 2);
         let hevy = &v.projects[0];
         assert_eq!(hevy.name, "hevy");
         assert_eq!(ids(&hevy.agents), ["a2", "a3", "a1"]);
-        assert_eq!(ids(&hevy.terminals), ["t1"]);
+        assert_eq!(
+            hevy.count, 3,
+            "a terminal isn't part of its folder's project"
+        );
         assert_eq!(hevy.waiting, 1);
         assert_eq!(hevy.agents[0].glyph, "!");
-        assert_eq!(hevy.terminals[0].glyph, "❯");
-        assert_eq!(hevy.terminals[0].tool, "zsh");
+        // Terminals: their own section, after the projects.
+        assert_eq!(ids(&v.terminals), ["t1"]);
+        assert_eq!(v.terminals[0].glyph, "❯");
+        assert_eq!(v.terminals[0].tool, "zsh");
+        assert_eq!(v.terminals[0].branch, None);
         assert_eq!(v.projects[1].agents[0].class, "done");
-        // Shortcuts number the rows top to bottom across projects.
+        // Shortcuts number the rows top to bottom: projects, then terminals.
         let keys: Vec<_> = hevy
             .agents
             .iter()
-            .chain(&hevy.terminals)
             .chain(&v.projects[1].agents)
+            .chain(&v.terminals)
             .map(|r| r.shortcut)
             .collect();
         assert_eq!(keys, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+        assert_eq!(st.order(&sessions), ["a2", "a3", "a1", "b1", "t1"]);
+        // A terminal selected: no project to offer, nothing about its folder's checkout.
+        st.select("t1");
+        let v = st.view(&sessions, 100);
+        assert_ne!(v.folder, "/nonexistent/hevy");
+        assert_ne!(v.chat_folder, "/nonexistent/hevy");
+        assert!(v.current.unwrap().place.is_none());
+        st.select("a2");
+        let v = st.view(&sessions, 100);
         assert_eq!(v.waiting, 1);
         // The first session shown is selected.
         assert_eq!(v.selected.as_deref(), Some("a2"));
@@ -1751,25 +1813,23 @@ mod tests {
         assert!(st.step(&sessions, 1));
         assert_eq!(st.selected.as_deref(), Some("a3"));
         st.step(&sessions, 10);
-        assert_eq!(st.selected.as_deref(), Some("b1"));
+        assert_eq!(st.selected.as_deref(), Some("t1"), "terminals come last");
         assert!(!st.step(&sessions, 1));
         assert!(st.nth(&sessions, 4));
-        assert_eq!(st.selected.as_deref(), Some("t1"));
+        assert_eq!(st.selected.as_deref(), Some("b1"));
         assert!(!st.nth(&sessions, 9));
 
         st.toggle_project(Path::new("/nonexistent/hevy"));
         let v = st.view(&sessions, 100);
         assert!(v.projects[0].collapsed);
         assert_eq!(v.projects[1].agents[0].shortcut, Some(1));
-        assert_eq!(st.order(&sessions), ["b1"]);
+        assert_eq!(st.order(&sessions), ["b1", "t1"]);
         st.toggle_project(Path::new("/nonexistent/hevy"));
 
         st.filter = "TERMINAL".into();
         let v = st.view(&sessions, 100);
-        assert_eq!(v.projects.len(), 1);
-        assert_eq!(ids(&v.projects[0].terminals), ["t1"]);
-        assert!(v.projects[0].agents.is_empty());
-        assert_eq!(v.projects[0].count, 4);
+        assert!(v.projects.is_empty());
+        assert_eq!(ids(&v.terminals), ["t1"]);
     }
 
     #[test]
@@ -1799,7 +1859,7 @@ mod tests {
         assert_eq!((p.agents[0].glyph, p.agents[0].class), ("·", "stopped"));
         assert_eq!(p.agents[0].age, "stopped");
         assert_eq!(
-            (p.terminals[0].class, p.terminals[0].label.as_str()),
+            (v.terminals[0].class, v.terminals[0].label.as_str()),
             ("ended", "exited (0)")
         );
         assert!(v.current.unwrap().stopped);
@@ -1876,7 +1936,7 @@ mod tests {
         assert_eq!(labels, ["main", "fix-login", "streaks"]);
         let (main, wt, streaks) = (&h.checkouts[0], &h.checkouts[1], &h.checkouts[2]);
         assert_eq!(ids(&main.agents), ["a2", "a3", "a1"]);
-        assert_eq!(ids(&main.terminals), ["t1"]);
+        assert_eq!(ids(&v.terminals), ["t1"]);
         let past_ids = |rows: &[PastRow]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         assert_eq!(past_ids(&main.past), ["p3"]);
         assert_eq!(past_ids(&main.older), ["p4"]);
@@ -1887,9 +1947,10 @@ mod tests {
         assert_eq!(wt.past[0].when, "1m");
         assert!(main.open && wt.open && !streaks.open);
         // Numbered top to bottom, checkout by checkout.
-        assert_eq!(wt.agents[0].shortcut, Some(5));
-        assert_eq!(v.projects[1].agents[0].shortcut, Some(6));
-        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "t1", "w1", "b1"]);
+        assert_eq!(wt.agents[0].shortcut, Some(4));
+        assert_eq!(v.projects[1].agents[0].shortcut, Some(5));
+        assert_eq!(v.terminals[0].shortcut, Some(6));
+        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "w1", "b1", "t1"]);
         // Only worktrees can be deleted.
         assert!(main.delete.is_none());
         let d = wt.delete.as_ref().unwrap();
@@ -1929,7 +1990,7 @@ mod tests {
         let v = l.view(&sessions, now);
         assert!(!v.projects[0].checkouts[1].open);
         assert_eq!(v.projects[0].checkouts[1].agents[0].shortcut, None);
-        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "t1", "b1"]);
+        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "b1", "t1"]);
         l.toggle_checkout(&sessions, Path::new("/nonexistent/wt/fix"));
         l.toggle_older(Path::new(hevy));
         assert!(l.view(&sessions, now).projects[0].checkouts[0].older_open);
@@ -2036,9 +2097,7 @@ mod tests {
         l.mark_range(&sessions, "p1");
         assert_eq!(
             l.marked,
-            ["a1", "t1", "p2", "w2", "w1", "p1"]
-                .map(String::from)
-                .into()
+            ["a1", "p2", "w2", "w1", "p1"].map(String::from).into()
         );
         // A past chat alone.
         l.marked.clear();

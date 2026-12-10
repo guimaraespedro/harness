@@ -1168,4 +1168,9 @@ project ("just a tag is ok").
   each one with a checkbox, so some can be unticked; closing keeps them as past chats,
   deleting past chats can't be undone. Chats that never got a message aren't kept as past
   chats (nothing to reopen).
+- Terminals belong to no project (the owner's call): in the app they have their own
+  "Terminals" section after the projects, start in the home folder (named "Terminal"),
+  show no branch or checkout, and are left out of a project's counts, Clean up, "close
+  here", ⌘A and Catch up. ⌘1–9 and ⌘↑↓ reach them after the projects. The terminal
+  dashboard is unchanged.
 

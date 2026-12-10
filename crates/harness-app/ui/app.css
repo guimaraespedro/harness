@@ -60,7 +60,8 @@ button.ib svg.i { width: 18px; height: 18px; }
 .search input::-webkit-search-cancel-button { filter: invert(.6); }
 .sec { display: flex; align-items: center; padding: 14px 16px 5px; color: var(--faint); font-size: 12px; font-weight: 600; }
 .sec .spacer { flex: 1; }
-.sec .sec-add { color: var(--faint); padding: 2px; margin: -2px -4px -2px 0; }
+.sec .sec-add, .sec .sec-term { color: var(--faint); padding: 2px; margin: -2px -4px -2px 0; }
+.terminals { margin-top: 6px; }
 #pages { flex: none; padding-bottom: 2px; }
 #pages .sec { padding-top: 4px; }
 .nav { display: flex; align-items: center; gap: 10px; width: calc(100% - 12px); margin: 0 6px; padding: 5px 10px;

@@ -194,3 +194,25 @@ fn terminal_comes_back_as_a_fresh_shell_after_daemon_restart() {
     t.type_text("\x1d");
     assert!(t.wait_exit().success());
 }
+
+/// The app starts terminals in the home folder (they belong to no project): those are
+/// called "Terminal", not after the user's name.
+#[test]
+fn a_terminal_in_the_home_folder_is_called_terminal() {
+    let mut env = shell_env();
+    let home = env
+        .workdir
+        .path()
+        .join("me")
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            let h = env.workdir.path().join("me");
+            std::fs::create_dir(&h).unwrap();
+            h.canonicalize().unwrap()
+        });
+    env.env.push(("HOME".into(), home.display().to_string()));
+    let out = env.cmd_in(&home, &["new", "shell", "--detach"]);
+    assert!(out.status.success(), "{out:?}");
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(session(&env, &id).unwrap()["name"], "Terminal");
+}

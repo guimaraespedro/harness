@@ -1458,8 +1458,13 @@ impl Daemon {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| tool.clone()),
         };
+        // A terminal in the home folder (the app's, which belong to no project): "Terminal".
+        let at_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == opts.cwd);
         let (name, auto_title) = match name.filter(|n| !n.trim().is_empty()) {
             Some(n) => (n.trim().to_string(), false),
+            None if adapter.kind() == SessionKind::Terminal && at_home => {
+                ("Terminal".to_string(), false)
+            }
             None if adapter.kind() == SessionKind::Terminal => (placeholder, false),
             None => match opts.prompt.as_deref().and_then(title_from_prompt) {
                 Some(t) => (t, false),

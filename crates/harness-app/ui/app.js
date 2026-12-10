@@ -623,10 +623,6 @@ function checkoutHtml(c, m) {
     // While a past chat is shown, it's the one highlighted.
     const sel = m.list.past ? null : m.list.selected;
     for (const r of c.agents) html += rowHtml(r, sel);
-    if (c.terminals.length) {
-      if (!c.head) html += '<div class="subhead">TERMINALS</div>';
-      for (const r of c.terminals) html += rowHtml(r, sel);
-    }
     for (const r of c.past) html += pastRowHtml(r);
     if (c.older.length) {
       html += `<div class="older-head" data-path="${esc(c.path)}"><span class="caret">${c.older_open ? '▾' : '▸'}</span>Older (${c.older.length})</div>`;
@@ -641,7 +637,7 @@ function renderList() {
   const list = $('list');
   const m = model;
   if (m.daemon.state === 'starting') { list.innerHTML = '<div class="list-note">Starting…</div>'; return; }
-  if (!m.list.projects.length) {
+  if (!m.list.projects.length && !m.list.terminals.length) {
     list.innerHTML = m.list.total ? '<div class="list-note">No sessions match the search.</div>' : '';
     return;
   }
@@ -654,7 +650,7 @@ function renderList() {
     for (const r of m.list.needs) html += rowHtml(r, sel);
     html += '</div>';
   }
-  html += `<div class="sec">Projects<span class="spacer"></span><button class="ib sec-add" title="New session in a folder… (⌘N)">${icon('plus')}</button></div>`;
+  if (m.list.projects.length) html += `<div class="sec">Projects<span class="spacer"></span><button class="ib sec-add" title="New session in a folder… (⌘N)">${icon('plus')}</button></div>`;
   for (const p of m.list.projects) {
     html += `<div class="project ${p.git ? 'git' : ''}"><div class="project-head" data-root="${esc(p.root)}" title="${esc(p.root)}">
       ${icon('repo')}<span class="pname">${esc(p.name)}</span>
@@ -665,6 +661,12 @@ function renderList() {
       for (const c of p.checkouts) html += checkoutHtml(c, m);
       if (p.git) html += `<div class="new-wt" data-root="${esc(p.root)}" title="A new branch and folder for parallel work, with a chat in it">${icon('plus')}New worktree…</div>`;
     }
+    html += '</div>';
+  }
+  // Terminals belong to no project: their own section, after the projects.
+  if (m.list.terminals.length) {
+    html += `<div class="terminals"><div class="sec">Terminals<span class="spacer"></span><button class="ib sec-term" title="New terminal (⌘T)">${icon('plus')}</button></div>`;
+    for (const r of m.list.terminals) html += rowHtml(r, sel);
     html += '</div>';
   }
   list.innerHTML = html;
@@ -737,6 +739,7 @@ $('list').addEventListener('click', (e) => {
   const clean = e.target.closest('.cleanup');
   if (clean) { askCleanup(clean.dataset.root); return; }
   if (e.target.closest('.sec-add')) { openNew(); return; }
+  if (e.target.closest('.sec-term')) { newTerminal(); return; }
   const coDel = e.target.closest('.co-del');
   if (coDel) { askDeleteWorktree(coDel.dataset.path); return; }
   const coNew = e.target.closest('.co-new');
@@ -852,8 +855,9 @@ function startRename(id, prefer) {
 
 function findRow(id) {
   for (const p of model?.list.projects || []) {
-    for (const r of [...p.agents, ...p.terminals]) if (r.id === id) return r;
+    for (const r of p.agents) if (r.id === id) return r;
   }
+  for (const r of model?.list.terminals || []) if (r.id === id) return r;
   return null;
 }
 
