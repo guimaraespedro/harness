@@ -240,6 +240,11 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
+    /// Forget past chats for good (their history too). Ids of sessions still in the list
+    /// are ignored.
+    ForgetChats {
+        ids: Vec<String>,
+    },
     /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
     /// With `notifications`, this client shows "needs you" notifications itself (the Mac
     /// app): the daemon doesn't show its own while such a watch is open.

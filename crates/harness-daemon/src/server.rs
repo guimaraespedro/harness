@@ -534,6 +534,31 @@ impl Daemon {
 
         let resp = match req {
             Request::Projects { roots } => self.projects(roots).await,
+            Request::ForgetChats { ids } => {
+                let live: Vec<String> = ids
+                    .into_iter()
+                    .filter(|id| {
+                        !self
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(id)
+                    })
+                    .collect();
+                let mut failed = None;
+                for id in &live {
+                    match self.store.forget(id) {
+                        Ok(()) => crate::chat::ChatSide::delete_saved(&self.paths.chats_dir(), id),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                match failed {
+                    None => Response::Ok,
+                    Some(e) => Response::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
             Request::DeleteCheckout { path, force } => {
                 match self.delete_checkout(&path, force).await {
                     Ok(()) => Response::Ok,
@@ -720,6 +745,7 @@ impl Daemon {
             Request::ChatOpen { .. }
             | Request::Projects { .. }
             | Request::DeleteCheckout { .. }
+            | Request::ForgetChats { .. }
             | Request::SwitchView { .. }
             | Request::Attach { .. }
             | Request::Mcp { .. }

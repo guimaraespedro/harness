@@ -388,6 +388,32 @@ fn closed_chats_are_kept_reopened_and_continued() {
     );
     let (_, past) = c.projects(vec![root.clone()]).unwrap();
     assert!(past.iter().all(|p| p.id != s.id), "no longer a past chat");
+
+    // Closing many at once, then clearing them from the past chats.
+    let more: Vec<String> = (0..3).map(|_| new_chat(&env, &root, None).id).collect();
+    for id in &more {
+        c.chat_send(id, "hi", vec![], client_env(&env)).unwrap();
+    }
+    wait_until("they all started talking", || {
+        more.iter()
+            .all(|id| session(&env, id).is_some_and(|i| i.native_id.is_some()))
+    });
+    for id in more.iter().chain([&s.id]) {
+        c.kill(id, false).unwrap();
+    }
+    let (_, past) = c.projects(vec![root.clone()]).unwrap();
+    assert_eq!(past.len(), 4, "{past:?}");
+    let mut ids = more.clone();
+    ids.push(s.id.clone());
+    c.forget_chats(ids).unwrap();
+    let (_, past) = c.projects(vec![root.clone()]).unwrap();
+    assert!(past.is_empty(), "{past:?}");
+    assert!(c.chat_open(&s.id).is_err(), "a forgotten chat is gone");
+    assert!(!env
+        .home
+        .path()
+        .join(format!("chats/{}.json", s.id))
+        .exists());
 }
 
 #[test]

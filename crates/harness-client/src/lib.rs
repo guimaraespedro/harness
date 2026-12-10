@@ -509,6 +509,11 @@ impl Client {
         })
     }
 
+    /// Forget past chats for good.
+    pub fn forget_chats(&self, ids: Vec<String>) -> anyhow::Result<()> {
+        expect_ok(self.request(&Request::ForgetChats { ids }, false)?)
+    }
+
     /// Delete a git worktree (its sessions are closed; its branch is kept).
     pub fn delete_checkout(&self, path: &Path, force: bool) -> anyhow::Result<()> {
         expect_ok(self.request(
