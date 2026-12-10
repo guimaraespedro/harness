@@ -232,6 +232,14 @@ pub enum Request {
         #[serde(default)]
         roots: Vec<PathBuf>,
     },
+    /// Delete a git worktree (never a project's main folder): its sessions are closed
+    /// (kept as past chats) and the folder removed; its branch and commits are kept.
+    /// Refused if it has uncommitted changes, unless `force` (they are lost).
+    DeleteCheckout {
+        path: PathBuf,
+        #[serde(default)]
+        force: bool,
+    },
     /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
     /// With `notifications`, this client shows "needs you" notifications itself (the Mac
     /// app): the daemon doesn't show its own while such a watch is open.

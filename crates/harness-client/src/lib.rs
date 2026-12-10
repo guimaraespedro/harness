@@ -509,6 +509,17 @@ impl Client {
         })
     }
 
+    /// Delete a git worktree (its sessions are closed; its branch is kept).
+    pub fn delete_checkout(&self, path: &Path, force: bool) -> anyhow::Result<()> {
+        expect_ok(self.request(
+            &Request::DeleteCheckout {
+                path: path.to_path_buf(),
+                force,
+            },
+            false,
+        )?)
+    }
+
     /// Projects' checkouts and every past chat.
     pub fn projects(
         &self,

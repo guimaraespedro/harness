@@ -563,3 +563,40 @@ fn a_chat_in_the_dashboards_pane() {
     assert!(t.wait_exit().success());
     assert!(session(&env, &s.id).unwrap().is_running());
 }
+
+#[test]
+fn deleting_a_worktree_closes_its_sessions_and_keeps_its_branch() {
+    let env = setup();
+    let root = repo(&env);
+    let c = client(&env);
+    let s = new_chat(&env, &root, Some("try-delete"));
+    let wt = s.cwd.clone();
+    {
+        let f = Follower::new(&env, &s.id);
+        c.chat_send(&s.id, "edit a.txt", vec![], client_env(&env))
+            .unwrap();
+        let ask = f.wait_ask("Edit");
+        c.chat_answer(&s.id, &ask, ChatAnswer::Allow).unwrap();
+        f.wait_idle();
+    }
+
+    // Never the main folder.
+    let err = c.delete_checkout(&root, true).unwrap_err();
+    assert!(err.to_string().contains("main folder"), "{err}");
+    // Not when work would be lost, unless asked to.
+    let err = c.delete_checkout(&wt, false).unwrap_err();
+    assert!(err.to_string().contains("uncommitted changes"), "{err}");
+    assert!(wt.exists() && session(&env, &s.id).is_some());
+
+    c.delete_checkout(&wt, true).unwrap();
+    assert!(!wt.exists(), "the folder is gone");
+    assert!(session(&env, &s.id).is_none(), "its session is closed");
+    let (projects, past) = c.projects(vec![root.clone()]).unwrap();
+    let p = projects.iter().find(|p| p.root == root).unwrap();
+    assert_eq!(p.checkouts.len(), 1, "only the main folder: {projects:?}");
+    assert!(past.iter().any(|p| p.id == s.id), "kept as a past chat");
+    assert!(
+        git(&root, &["branch", "--list", "try-delete"]).contains("try-delete"),
+        "the branch is kept"
+    );
+}

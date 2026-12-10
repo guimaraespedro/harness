@@ -78,6 +78,48 @@ pub fn list(root: &Path) -> Vec<Checkout> {
 }
 
 /// [`list`], remembered for a few seconds per project.
+/// The main folder of the repository `dir` is in (`None`: not in a git repository).
+pub fn main_folder(dir: &Path) -> Option<PathBuf> {
+    let porcelain = git(dir, &["worktree", "list", "--porcelain"])?;
+    let (path, _) = parse_worktree_list(&porcelain).into_iter().next()?;
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// The checkout has uncommitted changes or new files.
+pub fn is_dirty(dir: &Path) -> bool {
+    git(dir, &["status", "--porcelain"]).is_some_and(|s| !s.is_empty())
+}
+
+/// Remove the worktree `path` of the repository whose main folder is `main`. The branch is
+/// kept. With `force`, uncommitted changes in it are thrown away.
+pub fn remove(main: &Path, path: &Path, force: bool) -> anyhow::Result<()> {
+    let path_s = path.to_string_lossy().into_owned();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path_s);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(main)
+        .args(&args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("modified or untracked") {
+            anyhow::bail!("it has uncommitted changes");
+        }
+        anyhow::bail!("git couldn't remove it: {}", err.trim());
+    }
+    // harness's own worktrees sit one level down in ~/.harness/worktrees/<repo>/.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent); // only if empty
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Cache {
     known: Mutex<HashMap<PathBuf, (Instant, Vec<Checkout>)>>,

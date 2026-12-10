@@ -617,6 +617,55 @@ impl Daemon {
         Response::Projects { projects, past }
     }
 
+    /// Delete the git worktree at `path` (see `Request::DeleteCheckout`).
+    pub(super) async fn delete_checkout(&self, path: &Path, force: bool) -> anyhow::Result<()> {
+        let path = path.to_path_buf();
+        let p = path.clone();
+        let (main, real) = tokio::task::spawn_blocking(move || {
+            let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+            (crate::checkouts::main_folder(&real), real)
+        })
+        .await?;
+        let Some(main) = main else {
+            anyhow::bail!("{} isn't a git worktree", path.display());
+        };
+        if main == real {
+            anyhow::bail!("that's the project's main folder; only worktrees can be deleted");
+        }
+        // Close its sessions first (they're kept as past chats), and let them exit.
+        let inside: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| {
+                let cwd = s.cwd.canonicalize().unwrap_or_else(|_| s.cwd.clone());
+                cwd.starts_with(&real)
+            })
+            .cloned()
+            .collect();
+        if !force {
+            let r = real.clone();
+            let dirty = tokio::task::spawn_blocking(move || crate::checkouts::is_dirty(&r)).await?;
+            if dirty {
+                anyhow::bail!("it has uncommitted changes");
+            }
+        }
+        for s in &inside {
+            self.remove_session(&s.id, false).await?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while inside.iter().any(|s| !s.is_finished()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let m = main.clone();
+        tokio::task::spawn_blocking(move || crate::checkouts::remove(&m, &real, force)).await??;
+        self.checkouts.forget(&main);
+        self.checkouts.forget(&path);
+        tracing::info!(path = %path.display(), "worktree deleted");
+        Ok(())
+    }
+
     /// A chat shown as a terminal (the dashboard's pane, `harness attach`): the chat drawn
     /// as text with a one-line message box; Enter sends, `1`–`3` answer a question, Esc
     /// stops.

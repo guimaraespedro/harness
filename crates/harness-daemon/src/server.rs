@@ -534,6 +534,14 @@ impl Daemon {
 
         let resp = match req {
             Request::Projects { roots } => self.projects(roots).await,
+            Request::DeleteCheckout { path, force } => {
+                match self.delete_checkout(&path, force).await {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
             Request::SwitchView {
                 id,
                 chat,
@@ -711,6 +719,7 @@ impl Daemon {
             }
             Request::ChatOpen { .. }
             | Request::Projects { .. }
+            | Request::DeleteCheckout { .. }
             | Request::SwitchView { .. }
             | Request::Attach { .. }
             | Request::Mcp { .. }
