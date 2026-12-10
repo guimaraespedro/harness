@@ -1402,7 +1402,21 @@ async fn chat_set(
     mode: Option<String>,
 ) -> Result<(), String> {
     let shared = state.inner().clone();
-    blocking(move || shared.client()?.chat_set(&id, model, mode).map_err(err)).await
+    let config = state.paths.config_file();
+    blocking(move || {
+        shared
+            .client()?
+            .chat_set(&id, model, mode.clone())
+            .map_err(err)?;
+        // New chats start in the mode picked last (it's what the user works in).
+        if let Some(m) = mode {
+            if let Err(e) = crate::settings::set_chat_mode(&config, &m) {
+                tracing::warn!("remembering the chat mode failed: {e:#}");
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// `@` in the box: the files of `cwd` that match `query`, best first.

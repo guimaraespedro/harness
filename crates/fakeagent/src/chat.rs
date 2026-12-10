@@ -4,8 +4,9 @@
 //!
 //! Each user message is a list of steps separated by `; `:
 //! - `edit <file>`  write `changed` into `<file>` in its folder (asks first unless the
-//!   permission mode is `acceptEdits`)
-//! - `run <cmd>`    "run" a command (asks first); its output is `ran: <cmd>`
+//!   permission mode is `acceptEdits` or `auto`)
+//! - `run <cmd>`    "run" a command (asks first; in `auto` mode only `rm …`); its output is
+//!   `ran: <cmd>`
 //! - `read`         read two files and search for a word (no asking)
 //! - `ask`          ask a multiple-choice question (`Which color?`: Red / Blue)
 //! - `plan`         present a plan to approve
@@ -89,7 +90,8 @@ impl Chat {
             })),
             Some("set_permission_mode") => {
                 self.mode = req["mode"].as_str().unwrap_or("default").to_string();
-                ok(json!({}));
+                ok(json!({"mode": self.mode}));
+                out(json!({"type": "system", "subtype": "status", "permissionMode": self.mode}));
             }
             Some("set_model") => {
                 self.model = req["model"].as_str().unwrap_or("default").to_string();
@@ -243,7 +245,7 @@ impl Chat {
                 let old = std::fs::read_to_string(&path).unwrap_or_default();
                 let input = json!({"file_path": path.to_string_lossy(), "old_string": old, "new_string": "changed\n"});
                 let tid = self.tool_use("Edit", input.clone());
-                let allowed = if self.mode == "acceptEdits" {
+                let allowed = if self.mode == "acceptEdits" || self.mode == "auto" {
                     Some(json!({}))
                 } else {
                     self.permission(&tid, "Edit", &input)?
@@ -264,7 +266,14 @@ impl Chat {
                 let cmd = step["run ".len()..].trim().to_string();
                 let input = json!({"command": cmd, "description": "Run it"});
                 let tid = self.tool_use("Bash", input.clone());
-                match self.permission(&tid, "Bash", &input)? {
+                // Auto mode: only what looks risky (here: `rm`) is asked about.
+                let safe = self.mode == "auto" && !cmd.starts_with("rm");
+                let allowed = if safe {
+                    Some(json!({}))
+                } else {
+                    self.permission(&tid, "Bash", &input)?
+                };
+                match allowed {
                     Some(_) => self.tool_result(&tid, &format!("ran: {cmd}"), false),
                     None => self.tool_result(&tid, "The user doesn't want to proceed.", true),
                 }

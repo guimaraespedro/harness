@@ -11,6 +11,15 @@ pub fn set_chat(config: &Path, on: bool) -> anyhow::Result<()> {
     set_key(config, "chat", serde_json::Value::Bool(on))
 }
 
+/// Set `"chat_mode"`: the permission mode new chats start in (the one last picked).
+pub fn set_chat_mode(config: &Path, mode: &str) -> anyhow::Result<()> {
+    set_key(
+        config,
+        "chat_mode",
+        serde_json::Value::String(mode.to_string()),
+    )
+}
+
 fn set_key(config: &Path, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
     let mut doc = match std::fs::read_to_string(config) {
         Ok(text) if text.trim().is_empty() => serde_json::json!({}),
@@ -73,6 +82,17 @@ mod tests {
         assert_eq!(read(&config)["tools"], before["tools"]);
         // It's what harness reads.
         assert!(harness_core::config::Settings::load(&config).unwrap().chat);
+    }
+
+    #[test]
+    fn the_chat_mode_picked_last_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, r#"{"chat": true}"#).unwrap();
+        set_chat_mode(&config, "auto").unwrap();
+        assert_eq!(read(&config), json!({"chat": true, "chat_mode": "auto"}));
+        let s = harness_core::config::Settings::load(&config).unwrap();
+        assert_eq!(s.chat_mode.as_deref(), Some("auto"));
     }
 
     #[test]

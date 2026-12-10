@@ -39,8 +39,9 @@ This uses your real Claude Code, so each message costs what it normally would.
    box, unsent.
 7. **The box.** Type `@` and a few letters: pick a file. Type `/` at the start: Claude's
    commands are listed. Paste a screenshot (⌘V): it shows as a chip, sent with your
-   message. Below the box, change the model or the mode (*Ask before edits*, *Accept
-   edits*, *Plan*).
+   message. Below the box, change the model or the mode (*Ask before edits*, *Auto*,
+   *Accept edits*, *Plan*). Pick **Auto**: Claude runs what's safe by itself and only asks
+   about risky steps; the next chat you start is in Auto too.
 8. **Open as terminal.** With Claude idle, click **Open as terminal** in the header: the
    same conversation in Claude's own screen. Click **Open as chat** to come back; a line in
    the chat says where you switched.

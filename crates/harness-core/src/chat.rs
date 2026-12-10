@@ -1578,7 +1578,8 @@ pub fn answered_input(ask: &ChatAsk, answers: &BTreeMap<String, String>) -> Valu
 /// Display name of a permission mode.
 pub fn mode_label(mode: &str) -> String {
     match mode {
-        "default" | "" => "Ask before edits".into(),
+        "default" | "manual" | "" => "Ask before edits".into(),
+        "auto" => "Auto".into(),
         "acceptEdits" => "Accept edits".into(),
         "plan" => "Plan".into(),
         "bypassPermissions" => "Allow everything".into(),
@@ -1586,8 +1587,9 @@ pub fn mode_label(mode: &str) -> String {
     }
 }
 
-/// The modes offered under the box.
-pub const MODES: &[&str] = &["default", "acceptEdits", "plan"];
+/// The modes offered under the box. `auto`: Claude Code decides what's safe to run by
+/// itself (its classifier, with the user's `autoMode` rules) and asks about the rest.
+pub const MODES: &[&str] = &["default", "auto", "acceptEdits", "plan"];
 
 /// `12k / 200k (6%)`.
 pub fn context_label(used: u64, max: u64) -> String {

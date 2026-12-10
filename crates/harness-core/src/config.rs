@@ -27,6 +27,10 @@ pub struct Settings {
     /// tool's own terminal view instead of as a chat (M13).
     #[serde(default = "yes")]
     pub chat: bool,
+    /// The permission mode new chats start in: the one last picked in a chat (the app
+    /// writes it). `None`: Claude Code's own default.
+    #[serde(default)]
+    pub chat_mode: Option<String>,
 }
 
 impl Default for Settings {
@@ -37,6 +41,7 @@ impl Default for Settings {
             summarize: Default::default(),
             review: Default::default(),
             chat: true,
+            chat_mode: None,
         }
     }
 }

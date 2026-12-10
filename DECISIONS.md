@@ -1173,4 +1173,10 @@ project ("just a tag is ok").
   show no branch or checkout, and are left out of a project's counts, Clean up, "close
   here", ⌘A and Catch up. ⌘1–9 and ⌘↑↓ reach them after the projects. The terminal
   dashboard is unchanged.
+- Auto mode in the chat: the mode picker offers Claude Code's `auto` (it runs what its
+  classifier and the user's `autoMode` rules allow, and asks about the rest through the
+  same permission cards). Checked against Claude Code 2.1: `set_permission_mode` accepts
+  `auto`, and Claude reports every mode change as a `system/status` line, which the chat
+  follows. The mode last picked in the app is saved as `chat_mode` in `config.json` and new
+  chats start in it, since the owner works in auto mode.
 

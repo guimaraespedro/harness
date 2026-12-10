@@ -494,7 +494,7 @@ mod tests {
             .any(|m| m.value == "claude-opus-4-1"));
         assert_eq!(p.composer.mode, "plan");
         let labels: Vec<&str> = p.composer.modes.iter().map(|m| m.label.as_str()).collect();
-        assert_eq!(labels, ["Ask before edits", "Accept edits", "Plan"]);
+        assert_eq!(labels, ["Ask before edits", "Auto", "Accept edits", "Plan"]);
         // A past chat.
         let mut doc = ChatDoc::new(ChatStart {
             live: false,

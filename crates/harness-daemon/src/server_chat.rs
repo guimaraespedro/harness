@@ -33,7 +33,15 @@ impl Daemon {
             .unwrap_or_else(|| "The agent".into());
         let state = match ChatSide::load(&self.paths.chats_dir(), id) {
             Some(saved) => ChatState::restore(saved),
-            None => ChatState::new(model),
+            None => {
+                // A new chat starts in the mode last picked (e.g. auto), sent at start.
+                let mut st = ChatState::new(model);
+                let mode = Settings::load_or_default(&self.paths.config_file()).chat_mode;
+                if let Some(m) = mode.filter(|m| harness_core::chat::MODES.contains(&m.as_str())) {
+                    let _ = st.set_mode(&m);
+                }
+                st
+            }
         };
         let side = ChatSide::new(id, cwd, &agent, state);
         chats.insert(id.to_string(), Arc::clone(&side));

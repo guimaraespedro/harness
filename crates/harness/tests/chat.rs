@@ -190,6 +190,12 @@ impl Follower {
             .id
     }
 
+    fn wait_answer_tool_ok(&self, name: &str) {
+        self.wait(&format!("{name} ran"), |_, _| {
+            matches!(self.tool(name), Some((ToolState::Ok, _)))
+        });
+    }
+
     fn tool(&self, name: &str) -> Option<(ToolState, String)> {
         self.items().into_iter().rev().find_map(|i| match i.body {
             ChatBody::Tool {
@@ -625,4 +631,48 @@ fn deleting_a_worktree_closes_its_sessions_and_keeps_its_branch() {
         git(&root, &["branch", "--list", "try-delete"]).contains("try-delete"),
         "the branch is kept"
     );
+}
+
+/// Claude Code's auto mode: picked in the chat, Claude runs what's safe by itself and only
+/// asks about the rest; the chat shows the mode Claude reports, and new chats start in the
+/// mode picked last (`chat_mode`, which the app writes).
+#[test]
+fn auto_mode_and_new_chats_start_in_the_mode_picked_last() {
+    let env = setup();
+    let root = repo(&env);
+    let c = client(&env);
+    let s = new_chat(&env, &root, None);
+    let f = Follower::new(&env, &s.id);
+    c.chat_send(&s.id, "hello", vec![], client_env(&env))
+        .unwrap();
+    f.wait_idle();
+    c.chat_set(&s.id, None, Some("auto".into())).unwrap();
+    f.wait("Claude says it's in auto mode", |_, m| m.mode == "auto");
+    c.chat_send(
+        &s.id,
+        "edit a.txt; run npm test; run rm -rf build",
+        vec![],
+        client_env(&env),
+    )
+    .unwrap();
+    let ask = f.wait_ask("Bash");
+    let asks = f.meta().asks;
+    assert_eq!(asks.len(), 1, "only the risky command asks: {asks:?}");
+    assert_eq!(asks[0].input["command"], "rm -rf build");
+    c.chat_answer(&s.id, &ask, ChatAnswer::Allow).unwrap();
+    f.wait_idle();
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "changed\n",
+        "the edit went through without asking"
+    );
+
+    // The app remembers the mode picked; the next chat starts in it.
+    env.set_config(serde_json::json!({"chat_mode": "auto"}));
+    let next = new_chat(&env, &root, None);
+    let g = Follower::new(&env, &next.id);
+    c.chat_send(&next.id, "run npm test", vec![], client_env(&env))
+        .unwrap();
+    g.wait_answer_tool_ok("Bash");
+    assert_eq!(g.meta().mode, "auto");
 }

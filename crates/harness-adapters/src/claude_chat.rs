@@ -209,6 +209,14 @@ impl ChatCodec for Codec {
                 "compact_boundary" => vec![ChatEvent::Note {
                     text: "The conversation was compacted.".into(),
                 }],
+                // The permission mode changed (asked by us, or by Claude: approving a
+                // plan, a classifier fallback…).
+                "status" => m
+                    .get("permissionMode")
+                    .and_then(Value::as_str)
+                    .map(|mode| ChatEvent::Mode { mode: mode.into() })
+                    .into_iter()
+                    .collect(),
                 _ => Vec::new(),
             },
             "control_response" => {
@@ -416,6 +424,19 @@ mod tests {
     fn parse(lines: &[Value]) -> Vec<ChatEvent> {
         let mut c = Codec::default();
         lines.iter().flat_map(|l| c.parse(&l.to_string())).collect()
+    }
+
+    /// Seen from Claude Code 2.1 after `set_permission_mode` (e.g. to `auto`).
+    #[test]
+    fn mode_changes_are_reported() {
+        let ev = parse(&[json!({"type":"system","subtype":"status","permissionMode":"auto"})]);
+        assert_eq!(
+            ev,
+            [ChatEvent::Mode {
+                mode: "auto".into()
+            }]
+        );
+        assert!(parse(&[json!({"type":"system","subtype":"status"})]).is_empty());
     }
 
     #[test]
