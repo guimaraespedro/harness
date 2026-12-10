@@ -449,7 +449,7 @@ fn review_all_then_only_changed_ones_discuss_post_and_cleanup() {
         clean2
     );
 
-    // Discuss: a normal session in the review's worktree, continuing the reviewer's
+    // Discuss: a session in the review's worktree, continuing the reviewer's
     // conversation; asking again gives the same session.
     let s = client(&env)
         .review_discuss("acme/app#1", 80, 24, client_env(&env))
@@ -465,8 +465,12 @@ fn review_all_then_only_changed_ones_discuss_post_and_cleanup() {
         report(&env).find("acme/app#1").unwrap().session.as_deref(),
         Some(s.id.as_str())
     );
+    // It opens as a chat (M13), continuing the reviewer's own conversation.
+    assert!(s.chat);
     let mut term = env.terminal(&["attach", &s.id]);
-    term.wait_for("fakeagent resumed");
+    term.wait_for("type a message");
+    term.type_text("why is that a bug?\r");
+    term.wait_for("echo: why is that a bug?");
     term.type_text("\x1d");
     term.wait_exit();
 

@@ -118,6 +118,9 @@ pub struct SessionInfo {
     /// seen", not "hasn't begun").
     #[serde(default)]
     pub finished_turn: bool,
+    /// Runs as a chat (M13) rather than in the tool's own terminal view.
+    #[serde(default)]
+    pub chat: bool,
 }
 
 /// A git worktree harness created for a session (`w` / `harness new --worktree`).

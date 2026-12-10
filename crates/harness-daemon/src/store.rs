@@ -2,6 +2,7 @@
 //! the folders where hooks are installed, so a crashed daemon's hooks get cleaned up, and
 //! the board's cards.
 
+use harness_core::checkout::PastChat;
 use harness_core::todo::{clean_notes, clean_text, reorder, AgentStep, Column};
 use harness_core::{SessionInfo, SessionKind, SessionState, Status, Todo, WorktreeInfo};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -174,6 +175,15 @@ impl Store {
                  ALTER TABLE todos_v5 RENAME TO todos;",
             )?;
         }
+        if version < 6 {
+            // M13: chats, and past chats (sessions closed or ended are kept, with when
+            // they ended and the project they belonged to).
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN chat INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE sessions ADD COLUMN ended_at INTEGER;
+                 ALTER TABLE sessions ADD COLUMN project TEXT;",
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -189,13 +199,13 @@ impl Store {
         self.conn().execute(
             "INSERT INTO sessions (id, name, tool, cwd, command, created_at, state, exit_code,
                                    status, status_since, native_id, rows, cols, model, args,
-                                   auto_title, wt_repo, wt_branch, kind)
+                                   auto_title, wt_repo, wt_branch, kind, chat)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19)
+                     ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 name = ?2, command = ?5, state = ?7, exit_code = ?8, status = ?9,
                 status_since = ?10, native_id = ?11, rows = ?12, cols = ?13, model = ?14,
-                args = ?15, auto_title = ?16, wt_repo = ?17, wt_branch = ?18
+                args = ?15, auto_title = ?16, wt_repo = ?17, wt_branch = ?18, chat = ?20
              -- A removed session stays removed, even if a save was already on its way.
              WHERE sessions.state != 'removed'",
             params![
@@ -220,6 +230,7 @@ impl Store {
                     .map(|w| w.repo.to_string_lossy().into_owned()),
                 info.worktree.as_ref().map(|w| w.branch.clone()),
                 info.kind.as_str(),
+                info.chat,
             ],
         )?;
         Ok(())
@@ -227,9 +238,13 @@ impl Store {
 
     /// The user removed a session (`x`). Its row stays, marked `removed`, so a late save
     /// from the dying session can't bring it back.
-    pub fn remove(&self, id: &str) -> anyhow::Result<()> {
+    /// `project`: the project it belonged to (it's listed there as a past chat).
+    pub fn remove(&self, id: &str, project: &Path) -> anyhow::Result<()> {
         let conn = self.conn();
-        conn.execute("UPDATE sessions SET state = 'removed' WHERE id = ?1", [id])?;
+        conn.execute(
+            "UPDATE sessions SET state = 'removed', ended_at = ?2, project = ?3 WHERE id = ?1",
+            params![id, now_secs() as i64, project.to_string_lossy()],
+        )?;
         conn.execute("DELETE FROM summaries WHERE session = ?1", [id])?;
         Ok(())
     }
@@ -369,48 +384,114 @@ impl Store {
         )?;
         let mut stmt = conn.prepare(
             "SELECT id, name, tool, cwd, command, created_at, status, status_since, native_id,
-                    rows, cols, model, args, auto_title, wt_repo, wt_branch, kind
+                    rows, cols, model, args, auto_title, wt_repo, wt_branch, kind, chat
              FROM sessions WHERE state = 'stopped' ORDER BY created_at, id",
         )?;
+        let rows = stmt.query_map([], saved_session)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sessions that were closed or ended and can be continued (agents whose own
+    /// conversation id is known), newest first.
+    pub fn past_chats(&self) -> anyhow::Result<Vec<PastChat>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, tool, cwd, native_id, chat, model,
+                    COALESCE(ended_at, status_since), COALESCE(project, wt_repo)
+             FROM sessions
+             WHERE state IN ('removed', 'exited') AND kind = 'agent' AND native_id IS NOT NULL
+             ORDER BY COALESCE(ended_at, status_since) DESC, id",
+        )?;
         let rows = stmt.query_map([], |r| {
-            let command: String = r.get(4)?;
-            let status: String = r.get(6)?;
-            let args: String = r.get(12)?;
-            let worktree = match (r.get::<_, Option<String>>(14)?, r.get(15)?) {
-                (Some(repo), Some(branch)) => Some(WorktreeInfo {
-                    repo: PathBuf::from(repo),
-                    branch,
-                }),
-                _ => None,
-            };
-            let kind: String = r.get(16)?;
-            Ok(SavedSession {
-                info: SessionInfo {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    tool: r.get(2)?,
-                    cwd: PathBuf::from(r.get::<_, String>(3)?),
-                    command: serde_json::from_str(&command).unwrap_or_default(),
-                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
-                    state: SessionState::Stopped,
-                    attached: 0,
-                    status: Status::parse(&status).unwrap_or_default(),
-                    status_since: r.get::<_, i64>(7)?.max(0) as u64,
-                    native_id: r.get(8)?,
-                    model: r.get(11)?,
-                    args: serde_json::from_str(&args).unwrap_or_default(),
-                    auto_title: r.get(13)?,
-                    worktree,
-                    kind: SessionKind::parse(&kind).unwrap_or_default(),
-                    finished_turn: false,
-                },
-                rows: r.get(9)?,
-                cols: r.get(10)?,
+            let cwd = PathBuf::from(r.get::<_, String>(3)?);
+            let project = r
+                .get::<_, Option<String>>(8)?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| harness_core::listing::project_root(&cwd));
+            Ok(PastChat {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                tool: r.get(2)?,
+                cwd,
+                project,
+                native_id: r.get(4)?,
+                chat: r.get(5)?,
+                model: r.get(6)?,
+                ended_at: r.get::<_, i64>(7)?.max(0) as u64,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Bring a past chat back to the list (as stopped, to be resumed). `None` if there's no
+    /// such past chat.
+    pub fn reopen(&self, id: &str) -> anyhow::Result<Option<SavedSession>> {
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE sessions SET state = 'stopped', ended_at = NULL
+             WHERE id = ?1 AND state IN ('removed', 'exited') AND kind = 'agent'",
+            [id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, name, tool, cwd, command, created_at, status, status_since, native_id,
+                    rows, cols, model, args, auto_title, wt_repo, wt_branch, kind, chat
+             FROM sessions WHERE id = ?1",
+        )?;
+        Ok(stmt.query_row([id], saved_session).optional()?)
+    }
+
+    /// Forget a past chat for good.
+    pub fn forget(&self, id: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM sessions WHERE id = ?1 AND state IN ('removed', 'exited')",
+            [id],
+        )?;
+        Ok(())
+    }
+}
+
+fn saved_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedSession> {
+    let command: String = r.get(4)?;
+    let status: String = r.get(6)?;
+    let args: String = r.get(12)?;
+    let worktree = match (r.get::<_, Option<String>>(14)?, r.get(15)?) {
+        (Some(repo), Some(branch)) => Some(WorktreeInfo {
+            repo: PathBuf::from(repo),
+            branch,
+        }),
+        _ => None,
+    };
+    let kind: String = r.get(16)?;
+    Ok(SavedSession {
+        info: SessionInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            tool: r.get(2)?,
+            cwd: PathBuf::from(r.get::<_, String>(3)?),
+            command: serde_json::from_str(&command).unwrap_or_default(),
+            created_at: r.get::<_, i64>(5)?.max(0) as u64,
+            state: SessionState::Stopped,
+            attached: 0,
+            status: Status::parse(&status).unwrap_or_default(),
+            status_since: r.get::<_, i64>(7)?.max(0) as u64,
+            native_id: r.get(8)?,
+            model: r.get(11)?,
+            args: serde_json::from_str(&args).unwrap_or_default(),
+            auto_title: r.get(13)?,
+            worktree,
+            kind: SessionKind::parse(&kind).unwrap_or_default(),
+            finished_turn: false,
+            chat: r.get(17)?,
+        },
+        rows: r.get(9)?,
+        cols: r.get(10)?,
+    })
+}
+
+impl Store {
     pub fn session_state(&self, id: &str) -> anyhow::Result<Option<String>> {
         Ok(self
             .conn()
@@ -681,7 +762,7 @@ mod tests {
             store.summary("a").unwrap(),
             Some(("k2".into(), "Asked: y".into(), 20))
         );
-        store.remove("a").unwrap();
+        store.remove("a", Path::new("/p")).unwrap();
         assert_eq!(store.summary("a").unwrap(), None);
     }
 
@@ -746,6 +827,7 @@ mod tests {
             }),
             kind: SessionKind::Agent,
             finished_turn: false,
+            chat: false,
         }
     }
 
@@ -801,7 +883,7 @@ mod tests {
         store
             .save(&info("a", SessionState::Running), 24, 80)
             .unwrap();
-        store.remove("a").unwrap();
+        store.remove("a", Path::new("/p")).unwrap();
         // The session's exit handler saves it once more after the kill.
         store
             .save(&info("a", SessionState::Exited { code: None }), 24, 80)

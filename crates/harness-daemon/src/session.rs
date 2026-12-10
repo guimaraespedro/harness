@@ -1,5 +1,6 @@
 //! One agent process running in a PTY, owned by the daemon.
 
+use crate::chat::ChatSide;
 use crate::input::LineTracker;
 use crate::vt::{VirtualTerminal, Vt100Terminal};
 use harness_core::title::title_from_prompt;
@@ -94,6 +95,8 @@ pub struct Session {
     term: Mutex<TermState>,
     tx: broadcast::Sender<Output>,
     pty: Option<Pty>,
+    /// A chat (M13): its conversation, and its process while it runs.
+    pub chat: Option<Arc<ChatSide>>,
 }
 
 /// A session's name, and whether it's still a placeholder the first prompt replaces.
@@ -226,6 +229,7 @@ impl Session {
                 kind,
                 // A resumed conversation has finished turns behind it.
                 finished_turn: req.created_at.is_some(),
+                chat: false,
             },
             Some(req.adapter),
             req.uses_hooks,
@@ -235,6 +239,8 @@ impl Session {
                 master: Mutex::new(pair.master),
                 killer: Mutex::new(killer),
             }),
+            None,
+            true,
         ));
         if track_input {
             *lock(&session.typed) = Some(LineTracker::default());
@@ -295,6 +301,65 @@ impl Session {
         Ok(session)
     }
 
+    /// Start a chat (M13): the agent runs with pipes instead of a terminal, and what it
+    /// says goes to `on_events` (in order, on a background thread). `on_exit` runs once its
+    /// process has ended: its exit code, whether we stopped it, the end of its stderr.
+    pub fn spawn_chat(
+        req: NewSession,
+        side: Arc<ChatSide>,
+        codec: Box<dyn harness_core::ChatCodec>,
+        on_events: impl Fn(&Arc<Session>, Vec<harness_core::chat::ChatEvent>) + Send + 'static,
+        on_exit: impl FnOnce(&Arc<Session>, Option<i32>, bool, String) + Send + 'static,
+    ) -> anyhow::Result<Arc<Session>> {
+        let mut command = vec![req.spec.program.clone()];
+        command.extend(req.spec.args.iter().cloned());
+        let session = Arc::new(Session::new(
+            SessionInfo {
+                id: req.id,
+                name: req.name,
+                tool: req.tool,
+                cwd: req.spec.cwd.clone(),
+                command,
+                created_at: req.created_at.unwrap_or_else(now_secs),
+                state: SessionState::Running,
+                attached: 0,
+                status: Status::Idle,
+                status_since: now_secs(),
+                native_id: req.native_id,
+                model: req.model,
+                args: req.args,
+                auto_title: req.auto_title,
+                worktree: req.worktree,
+                kind: SessionKind::Agent,
+                finished_turn: req.created_at.is_some(),
+                chat: true,
+            },
+            Some(req.adapter),
+            true,
+            Box::new(Vt100Terminal::new(req.rows.max(1), req.cols.max(1))),
+            None,
+            Some(Arc::clone(&side)),
+            true,
+        ));
+        lock(&session.activity).hooks_seen = true;
+        let for_events = Arc::clone(&session);
+        let for_exit = Arc::clone(&session);
+        side.start(
+            &req.spec,
+            &req.client_env,
+            codec,
+            move |events| on_events(&for_events, events),
+            move |code, expected, stderr| {
+                let s = for_exit;
+                *lock(&s.state) = SessionState::Exited { code };
+                let _ = s.tx.send(Output::Exited(code));
+                on_exit(&s, code, expected, stderr);
+                s.finished.store(true, Ordering::SeqCst);
+            },
+        )?;
+        Ok(session)
+    }
+
     /// A session from a previous daemon run: no process, just its saved screen.
     pub fn restored(
         info: SessionInfo,
@@ -302,11 +367,12 @@ impl Session {
         rows: u16,
         cols: u16,
         saved_output: &[u8],
+        chat: Option<Arc<ChatSide>>,
     ) -> Arc<Session> {
         let mut vt = Vt100Terminal::new(rows.max(1), cols.max(1));
         vt.process(saved_output);
-        let uses_hooks = false;
-        let s = Session::new(info, adapter, uses_hooks, Box::new(vt), None);
+        let uses_hooks = chat.is_some();
+        let s = Session::new(info, adapter, uses_hooks, Box::new(vt), None, chat, false);
         // Kept (not re-flushed: not dirty) so a restarted terminal can show it again.
         lock(&s.term).raw.extend(saved_output);
         Arc::new(s)
@@ -318,6 +384,8 @@ impl Session {
         uses_hooks: bool,
         vt: Box<dyn VirtualTerminal>,
         pty: Option<Pty>,
+        chat: Option<Arc<ChatSide>>,
+        live: bool,
     ) -> Session {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Session {
@@ -338,7 +406,7 @@ impl Session {
             }),
             typed: Mutex::new(None),
             removed: AtomicBool::new(false),
-            finished: AtomicBool::new(pty.is_none()),
+            finished: AtomicBool::new(!live),
             state: Mutex::new(info.state),
             attached: AtomicUsize::new(0),
             output_seq: AtomicU64::new(0),
@@ -359,6 +427,7 @@ impl Session {
             }),
             tx,
             pty,
+            chat,
         }
     }
 
@@ -396,6 +465,10 @@ impl Session {
             return (Status::Idle, self.created_at, false);
         }
         let a = lock(&self.activity);
+        if self.chat.is_some() {
+            // Status comes from the chat itself, which says when a turn ends.
+            return (a.status, a.since, a.turn_done);
+        }
         let quiet = a.last_output.elapsed();
         if !self.uses_hooks || !a.hooks_seen {
             // No hooks: it worked (printed) and has gone quiet.
@@ -479,6 +552,7 @@ impl Session {
             worktree: self.worktree.clone(),
             kind: self.kind,
             finished_turn,
+            chat: self.chat.is_some(),
         }
     }
 
@@ -488,7 +562,7 @@ impl Session {
         if let Some(p) = &ev.prompt {
             out.changed |= self.title_from(p);
         }
-        let attached = self.attached.load(Ordering::SeqCst) > 0;
+        let attached = self.attached() > 0;
         let mut a = lock(&self.activity);
         out.changed |= !a.hooks_seen;
         a.hooks_seen = true;
@@ -525,7 +599,27 @@ impl Session {
 
     /// Clients currently attached.
     pub fn attached(&self) -> usize {
-        self.attached.load(Ordering::SeqCst)
+        self.attached.load(Ordering::SeqCst) + self.chat.as_ref().map_or(0, |c| c.viewers())
+    }
+
+    /// Someone is looking at it: anything finished is now seen. Returns whether that
+    /// changed its status.
+    pub fn seen(&self) -> bool {
+        let mut a = lock(&self.activity);
+        if a.status == Status::Done {
+            a.status = Status::Idle;
+            a.since = now_secs();
+            return true;
+        }
+        false
+    }
+
+    /// The agent did something (a chat event): it's been active just now.
+    pub fn touch(&self) {
+        let mut a = lock(&self.activity);
+        a.last_output = Instant::now();
+        a.last_output_secs = now_secs();
+        a.output_seen = true;
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -536,6 +630,10 @@ impl Session {
     pub fn resize(&self, rows: u16, cols: u16) {
         let (rows, cols) = (rows.max(1), cols.max(1));
         let mut term = lock(&self.term);
+        if self.chat.is_some() {
+            term.vt.resize(rows, cols); // only the size the chat is drawn at
+            return;
+        }
         if !self.is_running() {
             return; // keep the final screen as it was drawn
         }
@@ -626,11 +724,17 @@ impl Session {
 
     /// How much the session has printed (see `output_seq`).
     pub fn output_seq(&self) -> u64 {
-        self.output_seq.load(Ordering::SeqCst)
+        match &self.chat {
+            Some(c) => c.meta().rev,
+            None => self.output_seq.load(Ordering::SeqCst),
+        }
     }
 
     /// Its output so far as plain text lines (scrollback, then the main screen).
     pub fn plain_history(&self) -> String {
+        if let Some(c) = &self.chat {
+            return c.plain();
+        }
         let term = lock(&self.term);
         let raw: Vec<u8> = term.raw.iter().copied().collect();
         let (rows, cols) = term.vt.size();
@@ -643,10 +747,19 @@ impl Session {
     }
 
     pub fn snapshot(&self, scroll: usize) -> ScreenSnapshot {
+        if let Some(c) = &self.chat {
+            let (rows, cols) = self.size();
+            return c.screen(rows, cols, scroll);
+        }
         lock(&self.term).vt.snapshot(scroll)
     }
 
     pub fn kill(&self) {
+        if let Some(c) = &self.chat {
+            if self.is_running() {
+                c.kill();
+            }
+        }
         if let Some(pty) = &self.pty {
             if let Err(e) = lock(&pty.killer).kill() {
                 tracing::warn!(session = %self.id, "kill failed: {e}");

@@ -248,6 +248,34 @@ pub trait Adapter: Send + Sync {
     fn saved_conversation(&self, _native_id: &str, _ctx: &McpContext) -> Option<Vec<String>> {
         None
     }
+
+    /// How to run this CLI as a chat (M13): without a terminal, its messages, tool calls
+    /// and questions as data. `None` if it can't (its sessions stay terminals).
+    fn chat(&self) -> Option<&dyn ChatProtocol> {
+        None
+    }
+}
+
+/// A CLI that can run as a chat: started with pipes instead of a terminal, one message per
+/// line each way.
+pub trait ChatProtocol: Send + Sync {
+    /// The command for a new chat, or (with `resume`, its own conversation id) one that
+    /// continues an earlier conversation.
+    fn spawn(&self, opts: &LaunchOpts, resume: Option<&str>) -> anyhow::Result<SpawnSpec>;
+    /// Reads and writes the lines of one run of that command.
+    fn codec(&self) -> Box<dyn ChatCodec>;
+    /// What to call the agent in questions ("Claude wants to…").
+    fn agent_name(&self) -> &str;
+}
+
+/// One run's conversation, line by line.
+pub trait ChatCodec: Send {
+    /// Lines to write as soon as it starts.
+    fn hello(&mut self) -> Vec<String>;
+    /// What a line it printed means (nothing, for lines that don't matter).
+    fn parse(&mut self, line: &str) -> Vec<crate::chat::ChatEvent>;
+    /// The lines that tell it `cmd`.
+    fn encode(&mut self, cmd: &crate::chat::ChatCommand) -> Vec<String>;
 }
 
 /// The program to run for a built-in CLI: `$HARNESS_<ID>_BIN` if set (tests point it at

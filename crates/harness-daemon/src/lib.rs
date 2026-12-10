@@ -1,5 +1,7 @@
 //! The harness daemon: owns agent PTYs, keeps their screens, serves clients on a socket.
 
+pub mod chat;
+pub mod checkouts;
 pub mod input;
 pub mod notify;
 pub mod reviews;

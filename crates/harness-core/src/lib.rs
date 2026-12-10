@@ -1,6 +1,8 @@
 //! Shared types for harness: sessions, the daemon protocol, the adapter trait and paths.
 
 pub mod adapter;
+pub mod chat;
+pub mod checkout;
 pub mod config;
 pub mod listing;
 pub mod mcp;
@@ -14,8 +16,8 @@ pub mod title;
 pub mod todo;
 
 pub use adapter::{
-    program_override, shell_quote, Adapter, HeadlessOpts, HookGuard, HookTarget, LaunchOpts,
-    SessionHook, SpawnSpec, StatusEvent,
+    program_override, shell_quote, Adapter, ChatCodec, ChatProtocol, HeadlessOpts, HookGuard,
+    HookTarget, LaunchOpts, SessionHook, SpawnSpec, StatusEvent,
 };
 pub use mcp::{
     McpConfigSource, McpContext, McpHealth, McpReport, McpScope, McpServerConfig, McpServerInfo,

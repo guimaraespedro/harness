@@ -95,6 +95,7 @@ impl Env {
             cols,
             rows,
             todo: None,
+            chat: false,
         };
         self.client
             .create(&new_request(spec, harness_client::client_env()))
@@ -345,6 +346,7 @@ fn named_sessions_and_killing_several() {
         cols: 80,
         rows: 24,
         todo: None,
+        chat: false,
     };
     let named = env
         .client
@@ -568,6 +570,7 @@ fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
         cols: 100,
         rows: 30,
         todo: Some(card.id),
+        chat: false,
     };
     let s = env
         .client
@@ -604,6 +607,7 @@ fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
         cols: 100,
         rows: 30,
         todo: Some(card.id),
+        chat: false,
     };
     let err = env
         .client
@@ -628,6 +632,7 @@ fn summaries_panel_from_the_daemon() {
             cols: 100,
             rows: 30,
             todo: None,
+            chat: false,
         };
         env.client
             .create(&new_request(spec, harness_client::client_env()))

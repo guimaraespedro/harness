@@ -36,6 +36,8 @@
 //! `$FAKEAGENT_HEADLESS_ARGS`: a file it appends `{"cwd": …, "args": […]}` to per run.
 //! `$FAKEAGENT_HEADLESS_MS`: how long it "thinks" first (default 300).
 //!
+//! **Chat** (`--input-format stream-json`, like Claude Code run by an SDK): see `chat.rs`.
+//!
 //! It fires the same hooks, through the same channel, as the CLI it imitates. Which one is
 //! decided the way the real CLIs would see their hooks:
 //! - **Gemini CLI**: `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` is set → hooks from that file
@@ -633,8 +635,17 @@ fn review(input: &str) {
     }
 }
 
+mod chat;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--input-format" && w[1] == "stream-json")
+    {
+        chat::run(&args);
+        return;
+    }
     if args.iter().any(|a| a == "-p" || a == "--print") {
         headless();
         return;

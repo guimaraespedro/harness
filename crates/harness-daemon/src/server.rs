@@ -1,5 +1,6 @@
 //! The daemon: owns sessions and serves clients over the Unix socket.
 
+use crate::chat::ChatSide;
 use crate::notify::{Notifier, SafePoint};
 use crate::reviews::Reviews;
 use crate::session::{NewSession, Output, Session};
@@ -8,13 +9,14 @@ use crate::summary::{Outcome, Summaries};
 use crate::worktree;
 use harness_adapters::Registry;
 use harness_core::config::Settings;
+use harness_core::listing::project_root;
 use harness_core::paths::{Paths, HOME_ENV};
 use harness_core::protocol::{encode_line, Event};
 use harness_core::title::title_from_prompt;
 use harness_core::todo::{auto_move, session_name, TodoOp};
 use harness_core::{
     shell_quote, Adapter, HookGuard, HookTarget, LaunchOpts, Request, Response, SessionHook,
-    SessionKind, SessionState, Status, WorktreeInfo, HOOK_TOKEN_ENV,
+    SessionKind, SessionState, Status, StatusEvent, WorktreeInfo, HOOK_TOKEN_ENV,
 };
 use harness_mcp::{McpManager, SessionRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -64,6 +66,11 @@ pub struct Daemon {
     reviews: Reviews,
     /// Reviewing CLIs running at once.
     review_slots: Arc<tokio::sync::Semaphore>,
+    /// Chats (M13) of the sessions in the list, by session id. Kept across runs of their
+    /// process, so clients following one keep following it.
+    chats: Mutex<HashMap<String, Arc<ChatSide>>>,
+    /// Projects' checkouts (M13).
+    checkouts: crate::checkouts::Cache,
 }
 
 /// Everything needed to start (or restart) an agent process for a session.
@@ -82,6 +89,8 @@ struct StartPlan {
     native_id: Option<String>,
     /// Output to show above the new process's (a restarted terminal's old scrollback).
     history: Vec<u8>,
+    /// Run it as a chat (M13).
+    chat: bool,
 }
 
 /// Run the daemon until it is asked to shut down. Returns `Ok(())` immediately if another
@@ -128,6 +137,8 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
         review_slots: Arc::new(tokio::sync::Semaphore::new(
             harness_core::review::MAX_PARALLEL,
         )),
+        chats: Mutex::new(HashMap::new()),
+        checkouts: Default::default(),
     });
     daemon.cleanup_stale_hooks();
     // Files generated for sessions of a previous run; those sessions are gone.
@@ -307,9 +318,13 @@ impl Daemon {
             let output = std::fs::read(log).unwrap_or_default();
             let adapter = registry.get(&s.info.tool);
             let id = s.info.id.clone();
+            let chat = s
+                .info
+                .chat
+                .then(|| self.chat_side(&id, &s.info.cwd, adapter.as_ref(), s.info.model.clone()));
             sessions.insert(
                 id,
-                Session::restored(s.info, adapter, s.rows, s.cols, &output),
+                Session::restored(s.info, adapter, s.rows, s.cols, &output, chat),
             );
         }
     }
@@ -401,6 +416,18 @@ impl Daemon {
                 tracing::warn!(session = %s.id, "flushing scrollback failed: {e:#}");
             }
         }
+        let chats: Vec<Arc<ChatSide>> = self
+            .chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for c in chats {
+            if let Err(e) = c.save(&self.paths.chats_dir()) {
+                tracing::warn!(session = %c.id, "saving the chat failed: {e:#}");
+            }
+        }
     }
 
     /// Find a session by exact id, exact name, or unique id prefix.
@@ -463,10 +490,14 @@ impl Daemon {
                     if s.is_running() {
                         Ok(s)
                     } else {
-                        self.resume(&s, env, rows, cols)
+                        self.resume(&s, env.clone(), rows, cols)
                     }
                 });
             return match session {
+                Ok(session) if session.chat.is_some() => {
+                    self.attach_chat(session, rows, cols, env, reader, write)
+                        .await
+                }
                 Ok(session) => self.attach(session, rows, cols, quiet, reader, write).await,
                 Err(e) => {
                     let resp = Response::Error {
@@ -480,6 +511,10 @@ impl Daemon {
 
         if let Request::Watch { notifications } = req {
             return self.watch(notifications, reader, write).await;
+        }
+
+        if let Request::ChatOpen { id } = req {
+            return self.chat_open(&id, reader, write).await;
         }
 
         if let Request::Kill {
@@ -498,6 +533,14 @@ impl Daemon {
         }
 
         let resp = match req {
+            Request::Projects { roots } => self.projects(roots).await,
+            Request::SwitchView {
+                id,
+                chat,
+                env,
+                cols,
+                rows,
+            } => self.switch_view(&id, chat, env, rows, cols).await,
             Request::ReviewFolder { repo, folder } => self.review_folder(&repo, &folder).await,
             Request::ReviewPost { pr, body, env } => self.review_post(&pr, &body, &env).await,
             req => self.handle_request(req),
@@ -530,6 +573,7 @@ impl Daemon {
                 worktree,
                 branch,
                 todo,
+                chat,
             } => {
                 // Started from a card: it must still be there and not done; the session
                 // is named after it unless a name was given.
@@ -562,6 +606,7 @@ impl Daemon {
                     name,
                     (rows, cols),
                     worktree.then_some(branch),
+                    chat,
                 ) {
                     Ok(s) => {
                         if let Some(t) = &todo {
@@ -639,11 +684,35 @@ impl Daemon {
                     message: format!("{e:#}"),
                 },
             },
+            Request::ChatSend {
+                id,
+                text,
+                images,
+                env,
+            } => self.chat_send(&id, &text, images, env),
+            Request::ChatAnswer { id, ask, answer } => self.chat_answer(&id, &ask, answer),
+            Request::ChatStop { id } => self.chat_stop(&id),
+            Request::ChatUnqueue { id, n } => self.chat_unqueue(&id, n),
+            Request::ChatSet { id, model, mode } => self.chat_set(&id, model, mode),
+            Request::Reopen {
+                id,
+                env,
+                cols,
+                rows,
+            } => match self.reopen(&id, env, rows, cols) {
+                Ok(s) => Response::Created { session: s.info() },
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
+            },
             Request::Shutdown => {
                 self.shutdown.notify_one();
                 Response::Ok
             }
-            Request::Attach { .. }
+            Request::ChatOpen { .. }
+            | Request::Projects { .. }
+            | Request::SwitchView { .. }
+            | Request::Attach { .. }
             | Request::Mcp { .. }
             | Request::Kill { .. }
             | Request::Watch { .. }
@@ -1134,6 +1203,8 @@ impl Daemon {
             .get(&saved.tool)
             .ok_or_else(|| anyhow::anyhow!("the tool `{}` is no longer configured", saved.tool))?;
         let name = harness_core::review::discuss_name(&pr);
+        let chat_default =
+            Settings::load_or_default(&self.paths.config_file()).chat && adapter.chat().is_some();
         let opts = LaunchOpts {
             cwd: saved.worktree.clone(),
             env,
@@ -1157,6 +1228,7 @@ impl Daemon {
                 created_at: None,
                 native_id: saved.conversation.clone(),
                 history: Vec::new(),
+                chat: chat_default,
             })?
         } else {
             self.new_session(
@@ -1168,6 +1240,7 @@ impl Daemon {
                 Some(name),
                 (rows, cols),
                 None,
+                chat_default,
             )?
         };
         self.store.set_review_session(key, Some(&session.id))?;
@@ -1240,24 +1313,13 @@ impl Daemon {
         if session.kind == SessionKind::Terminal {
             return Response::Ok; // terminals have no status
         }
+        if session.chat.is_some() {
+            return Response::Ok; // a chat's status comes from the chat itself
+        }
         match adapter.parse_hook(payload) {
             Ok(ev) => {
                 tracing::debug!(session = %id, ?ev, "hook event");
-                let applied = session.apply(ev);
-                if applied.changed {
-                    self.save(&session);
-                }
-                if let Some(st) = applied.needs_you {
-                    let _ = self.events.send(Event::NeedsYou {
-                        session: session.info(),
-                        status: st,
-                    });
-                }
-                if let Some(st @ (Status::Waiting | Status::Done)) = applied.became {
-                    if session.attached() == 0 {
-                        self.needs_you(&session, st);
-                    }
-                }
+                self.apply_status(&session, ev);
                 Response::Ok
             }
             Err(e) => {
@@ -1265,6 +1327,26 @@ impl Daemon {
                 Response::Error {
                     message: format!("{e:#}"),
                 }
+            }
+        }
+    }
+
+    /// A status change reported by a session's agent (a hook event, or its chat): save it,
+    /// tell watching clients, and notify if nobody is looking at it.
+    fn apply_status(&self, session: &Arc<Session>, ev: StatusEvent) {
+        let applied = session.apply(ev);
+        if applied.changed {
+            self.save(session);
+        }
+        if let Some(st) = applied.needs_you {
+            let _ = self.events.send(Event::NeedsYou {
+                session: session.info(),
+                status: st,
+            });
+        }
+        if let Some(st @ (Status::Waiting | Status::Done)) = applied.became {
+            if session.attached() == 0 {
+                self.needs_you(session, st);
             }
         }
     }
@@ -1304,6 +1386,7 @@ impl Daemon {
         name: Option<String>,
         (rows, cols): (u16, u16),
         worktree: Option<Option<String>>,
+        chat: bool,
     ) -> anyhow::Result<Arc<Session>> {
         // Re-read config each time so newly added custom tools work without a restart.
         let registry = Registry::load(&self.paths.config_file())?;
@@ -1316,6 +1399,7 @@ impl Daemon {
         if !opts.cwd.is_dir() {
             anyhow::bail!("folder {} does not exist", opts.cwd.display());
         }
+        let adapter_can_chat = adapter.chat().is_some();
         let id = self.fresh_id();
         let created = match worktree {
             Some(branch) => Some(worktree::create(
@@ -1360,8 +1444,12 @@ impl Daemon {
             created_at: None,
             native_id: None,
             history: Vec::new(),
+            chat: chat && adapter_can_chat,
         };
         let res = self.start(plan);
+        if let (Some(c), Ok(_)) = (&created, &res) {
+            self.checkouts.forget(&c.info.repo);
+        }
         if let (Err(_), Some(c)) = (&res, &created) {
             worktree::discard(c);
         }
@@ -1378,6 +1466,19 @@ impl Daemon {
         env: BTreeMap<String, String>,
         rows: u16,
         cols: u16,
+    ) -> anyhow::Result<Arc<Session>> {
+        self.resume_as(old, env, rows, cols, None)
+    }
+
+    /// [`resume`](Self::resume), as a chat or in the tool's terminal view (`None`: as it
+    /// was).
+    fn resume_as(
+        self: &Arc<Self>,
+        old: &Arc<Session>,
+        env: BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+        chat: Option<bool>,
     ) -> anyhow::Result<Arc<Session>> {
         let _one_at_a_time = self.resume_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Someone else may have resumed (or removed) it meanwhile.
@@ -1404,6 +1505,12 @@ impl Daemon {
             )
         })?;
         let info = current.info();
+        let chat = chat.unwrap_or(info.chat) && adapter.chat().is_some();
+        // A chat's model can be changed from the chat.
+        let model = match &current.chat {
+            Some(c) => c.meta().model.or(info.model),
+            None => info.model,
+        };
         let history = match info.kind {
             SessionKind::Terminal => current.history_for_restart(),
             SessionKind::Agent => Vec::new(), // the tool redraws its own conversation
@@ -1418,7 +1525,7 @@ impl Daemon {
             opts: LaunchOpts {
                 cwd: info.cwd,
                 args: info.args,
-                model: info.model,
+                model,
                 prompt: None,
                 env,
                 hook: None,
@@ -1429,6 +1536,7 @@ impl Daemon {
             created_at: Some(info.created_at),
             native_id: info.native_id,
             history,
+            chat,
         })
     }
 
@@ -1448,10 +1556,28 @@ impl Daemon {
             created_at,
             native_id,
             history,
+            chat,
         } = plan;
         let cwd = opts.cwd.clone();
         if !cwd.is_dir() {
             anyhow::bail!("folder {} does not exist (any more)", cwd.display());
+        }
+        if chat {
+            return self.start_chat(StartPlan {
+                id,
+                name,
+                auto_title,
+                tool,
+                adapter,
+                opts,
+                rows,
+                cols,
+                worktree,
+                created_at,
+                native_id,
+                history,
+                chat,
+            });
         }
         let run_dir = self.paths.run_dir().join(&id);
         create_private_dir(&self.paths.run_dir())?;
@@ -1551,7 +1677,22 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&s.id);
-        self.store.remove(&s.id)?;
+        // Kept as a past chat of its project (with its chat history, if it's a chat).
+        let project = match &s.worktree {
+            Some(w) => w.repo.clone(),
+            None => project_root(&s.cwd),
+        };
+        self.store.remove(&s.id, &project)?;
+        let side = self
+            .chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&s.id);
+        if let Some(c) = side {
+            if let Err(e) = c.save(&self.paths.chats_dir()) {
+                tracing::warn!(session = %s.id, "saving the chat failed: {e:#}");
+            }
+        }
         self.summaries.forget(&s.id);
         // A card it was working on goes back to "To do" (unless it's done).
         if let Err(e) = self.store.unlink_todos(&s.id) {
@@ -1712,6 +1853,9 @@ impl Daemon {
         Ok(())
     }
 }
+
+#[path = "server_chat.rs"]
+mod chat_ops;
 
 /// Counts something for as long as it lives.
 struct CountGuard(Arc<AtomicUsize>);

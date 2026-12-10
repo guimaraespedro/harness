@@ -249,6 +249,7 @@ mod tests {
                 worktree: None,
                 kind: SessionKind::Agent,
                 finished_turn: false,
+                chat: false,
             },
             status,
         }

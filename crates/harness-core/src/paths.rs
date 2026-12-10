@@ -80,6 +80,11 @@ impl Paths {
     }
 
     /// Worktrees PR reviews run in (M12), one per pull request.
+    /// Each chat's history (M13): `<id>.json`.
+    pub fn chats_dir(&self) -> PathBuf {
+        self.home.join("chats")
+    }
+
     pub fn reviews_dir(&self) -> PathBuf {
         self.home.join("reviews")
     }

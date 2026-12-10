@@ -1,6 +1,8 @@
 //! Talking to the harness daemon over its Unix socket: used by the `harness` command line,
 //! the terminal dashboard and the Mac app alike.
 
+use harness_core::chat::{ChatAnswer, ChatImage, ChatItem, ChatMeta, ChatUpdate};
+use harness_core::checkout::{PastChat, ProjectCheckouts};
 use harness_core::paths::Paths;
 use harness_core::protocol::{encode_line, Event};
 use harness_core::review::ReviewsReport;
@@ -377,6 +379,183 @@ impl Client {
         Ok(Watch {
             reader: BufReader::new(stream),
         })
+    }
+}
+
+impl Client {
+    /// Follow a chat (M13): everything so far, then its changes.
+    pub fn chat_open(&self, id: &str) -> anyhow::Result<(ChatStart, ChatStream)> {
+        let mut stream = self
+            .connect()
+            .map_err(|_| anyhow::anyhow!("the harness daemon is not running"))?;
+        send(&mut stream, &Request::ChatOpen { id: id.to_string() })?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            anyhow::bail!("the harness daemon closed the connection");
+        }
+        match serde_json::from_str(&line)? {
+            Response::Chat {
+                items,
+                meta,
+                cwd,
+                agent,
+                live,
+            } => Ok((
+                ChatStart {
+                    items,
+                    meta,
+                    cwd,
+                    agent,
+                    live,
+                },
+                ChatStream { reader },
+            )),
+            other => unexpected(other),
+        }
+    }
+
+    /// Send a message in a chat (continuing it first if it isn't running).
+    pub fn chat_send(
+        &self,
+        id: &str,
+        text: &str,
+        images: Vec<ChatImage>,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        expect_ok(self.request(
+            &Request::ChatSend {
+                id: id.to_string(),
+                text: text.to_string(),
+                images,
+                env,
+            },
+            false,
+        )?)
+    }
+
+    pub fn chat_answer(&self, id: &str, ask: &str, answer: ChatAnswer) -> anyhow::Result<()> {
+        expect_ok(self.request(
+            &Request::ChatAnswer {
+                id: id.to_string(),
+                ask: ask.to_string(),
+                answer,
+            },
+            false,
+        )?)
+    }
+
+    /// Stop the current step; returns the queued messages that won't be sent.
+    pub fn chat_stop(&self, id: &str) -> anyhow::Result<Vec<String>> {
+        unsent(self.request(&Request::ChatStop { id: id.to_string() }, false)?)
+    }
+
+    /// Take back queued message `n`.
+    pub fn chat_unqueue(&self, id: &str, n: u64) -> anyhow::Result<Vec<String>> {
+        unsent(self.request(
+            &Request::ChatUnqueue {
+                id: id.to_string(),
+                n,
+            },
+            false,
+        )?)
+    }
+
+    pub fn chat_set(
+        &self,
+        id: &str,
+        model: Option<String>,
+        mode: Option<String>,
+    ) -> anyhow::Result<()> {
+        expect_ok(self.request(
+            &Request::ChatSet {
+                id: id.to_string(),
+                model,
+                mode,
+            },
+            false,
+        )?)
+    }
+
+    /// Switch between the chat and the tool's terminal view.
+    pub fn switch_view(
+        &self,
+        id: &str,
+        chat: bool,
+        env: BTreeMap<String, String>,
+        (cols, rows): (u16, u16),
+    ) -> anyhow::Result<SessionInfo> {
+        self.create(&Request::SwitchView {
+            id: id.to_string(),
+            chat,
+            env,
+            cols,
+            rows,
+        })
+    }
+
+    /// Put a past chat back in the list and continue it.
+    pub fn reopen(
+        &self,
+        id: &str,
+        env: BTreeMap<String, String>,
+        (cols, rows): (u16, u16),
+    ) -> anyhow::Result<SessionInfo> {
+        self.create(&Request::Reopen {
+            id: id.to_string(),
+            env,
+            cols,
+            rows,
+        })
+    }
+
+    /// Projects' checkouts and every past chat.
+    pub fn projects(
+        &self,
+        roots: Vec<PathBuf>,
+    ) -> anyhow::Result<(Vec<ProjectCheckouts>, Vec<PastChat>)> {
+        match self.request(&Request::Projects { roots }, false)? {
+            Response::Projects { projects, past } => Ok((projects, past)),
+            other => unexpected(other),
+        }
+    }
+}
+
+fn unsent(resp: Response) -> anyhow::Result<Vec<String>> {
+    match resp {
+        Response::Unsent { texts } => Ok(texts),
+        other => unexpected(other),
+    }
+}
+
+/// A chat as it was when it was opened.
+#[derive(Debug, Clone)]
+pub struct ChatStart {
+    pub items: Vec<ChatItem>,
+    pub meta: ChatMeta,
+    pub cwd: PathBuf,
+    pub agent: String,
+    /// In the session list (vs. a past chat, which sends no updates).
+    pub live: bool,
+}
+
+/// An open `ChatOpen` connection. Dropping it stops following the chat.
+pub struct ChatStream {
+    reader: BufReader<UnixStream>,
+}
+
+impl ChatStream {
+    /// The next change; an error when the connection ends.
+    pub fn next_update(&mut self) -> anyhow::Result<ChatUpdate> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            anyhow::bail!("the chat stream ended");
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    pub fn stream(&self) -> &UnixStream {
+        self.reader.get_ref()
     }
 }
 

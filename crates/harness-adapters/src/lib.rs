@@ -2,6 +2,7 @@
 //! files or hook formats. Adding a CLI = one module here + one line in `Registry::load`.
 
 pub mod claude;
+pub mod claude_chat;
 pub mod codex;
 pub mod custom;
 pub mod gemini;

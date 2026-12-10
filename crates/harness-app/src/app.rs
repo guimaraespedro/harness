@@ -776,6 +776,9 @@ pub struct CreateSpec {
     /// Started from this to-do.
     #[serde(default)]
     pub todo: Option<i64>,
+    /// Run it as a chat (M13).
+    #[serde(default)]
+    pub chat: bool,
 }
 
 /// The `Request::New` for a session started from the app.
@@ -795,6 +798,7 @@ pub fn new_request(spec: CreateSpec, env: BTreeMap<String, String>) -> Request {
         worktree: spec.worktree,
         branch: None,
         todo: spec.todo,
+        chat: spec.chat,
     }
 }
 
@@ -829,6 +833,7 @@ async fn new_terminal(state: St<'_>, cols: u16, rows: u16) -> Result<String, Str
             cols,
             rows,
             todo: None,
+            chat: false,
         },
     )
     .await

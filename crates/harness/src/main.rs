@@ -12,6 +12,7 @@ use harness_tui::dialog::NewSessionSpec;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -149,8 +150,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Some(Cmd::Daemon { stop: false }) => run_daemon(paths),
         Some(Cmd::Daemon { stop: true }) => {
+            let pid = match client.request(&Request::Ping, false) {
+                Ok(Response::Pong { pid, .. }) => Some(pid),
+                _ => None,
+            };
             match client.request(&Request::Shutdown, false) {
-                Ok(_) => println!("harness daemon stopped"),
+                Ok(_) => {
+                    // Wait until it's really gone (it stops its sessions first), so a
+                    // command right after this one starts a fresh daemon.
+                    if let Some(pid) = pid {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        // SAFETY: kill(pid, 0) only checks that the process exists.
+                        while unsafe { libc::kill(pid as i32, 0) } == 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    println!("harness daemon stopped")
+                }
                 Err(_) => println!("harness daemon is not running"),
             }
             Ok(ExitCode::SUCCESS)
@@ -192,6 +210,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 worktree: worktree.is_some(),
                 branch: worktree.filter(|b| !b.is_empty()),
                 todo: None,
+                chat: false,
             };
             let session = match client.request(&req, true)? {
                 Response::Created { session } => session,
@@ -313,6 +332,7 @@ impl harness_tui::dashboard::DaemonApi for DashboardApi<'_> {
             worktree: spec.worktree,
             branch: spec.branch.clone(),
             todo: spec.todo,
+            chat: false,
         })
     }
 

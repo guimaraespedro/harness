@@ -114,6 +114,7 @@ mod tests {
             worktree: None,
             kind,
             finished_turn: false,
+            chat: false,
         }
     }
 

@@ -6,6 +6,8 @@
 //! the agent's terminal output. Resizes for an attached session are sent on a separate
 //! connection as a `Resize` request.
 
+use crate::chat::{ChatAnswer, ChatImage, ChatItem, ChatMeta};
+use crate::checkout::{PastChat, ProjectCheckouts};
 use crate::mcp::McpReport;
 use crate::review::ReviewsReport;
 use crate::session::{ScreenSnapshot, SessionInfo};
@@ -44,6 +46,9 @@ pub enum Request {
         /// Started from this card ("Start"): the session is linked to it.
         #[serde(default)]
         todo: Option<i64>,
+        /// Run it as a chat (M13) if the tool can.
+        #[serde(default)]
+        chat: bool,
     },
     List,
     /// Every card on the board.
@@ -163,6 +168,70 @@ pub enum Request {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    /// Follow a chat (M13): answers `Response::Chat` with everything so far, then sends a
+    /// [`crate::chat::ChatUpdate`] line whenever it changes, until the client hangs up. A
+    /// past chat (closed or ended) gets only the `Response::Chat`.
+    ChatOpen {
+        id: String,
+    },
+    /// Send a message in a chat (queued while it's working). A chat that isn't running is
+    /// continued first (a past one is put back in the list), with `env`.
+    ChatSend {
+        id: String,
+        text: String,
+        #[serde(default)]
+        images: Vec<ChatImage>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    /// Answer the chat's question `ask`.
+    ChatAnswer {
+        id: String,
+        ask: String,
+        answer: ChatAnswer,
+    },
+    /// Stop the current step. Answers `Response::Unsent` with the queued messages, which
+    /// are not sent.
+    ChatStop {
+        id: String,
+    },
+    /// Take back queued message `n`. Answers `Response::Unsent`.
+    ChatUnqueue {
+        id: String,
+        n: u64,
+    },
+    /// Change the chat's model (`""`: the default) or permission mode.
+    ChatSet {
+        id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    /// Switch a session between the chat and the tool's own terminal view, continuing the
+    /// same conversation. Refused while the agent is working. Answers `Response::Created`.
+    SwitchView {
+        id: String,
+        chat: bool,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Put a past chat back in the list and continue it. Answers `Response::Created`.
+    Reopen {
+        id: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// The checkouts of these projects (and of projects with recent past chats), and every
+    /// past chat. Answers `Response::Projects`.
+    Projects {
+        #[serde(default)]
+        roots: Vec<PathBuf>,
+    },
     /// Keep the connection open and receive [`Event`] lines (after a `Response::Ok`).
     /// With `notifications`, this client shows "needs you" notifications itself (the Mac
     /// app): the daemon doesn't show its own while such a watch is open.
@@ -227,6 +296,23 @@ pub enum Response {
     },
     Reviews {
         report: ReviewsReport,
+    },
+    /// A chat so far (`Request::ChatOpen`). `live`: it's in the session list (vs. a past
+    /// chat).
+    Chat {
+        items: Vec<ChatItem>,
+        meta: ChatMeta,
+        cwd: PathBuf,
+        agent: String,
+        live: bool,
+    },
+    /// Messages that were queued and won't be sent (put them back in the box).
+    Unsent {
+        texts: Vec<String>,
+    },
+    Projects {
+        projects: Vec<ProjectCheckouts>,
+        past: Vec<PastChat>,
     },
     Ok,
     Error {

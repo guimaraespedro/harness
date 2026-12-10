@@ -42,7 +42,7 @@ const EVENTS: &[(&str, Option<&str>)] = &[
 pub struct Claude;
 
 /// `$HARNESS_CLAUDE_BIN` overrides the `claude` program (tests point it at the fake agent).
-fn program() -> String {
+pub(crate) fn program() -> String {
     program_override("claude", "claude")
 }
 
@@ -105,6 +105,10 @@ impl Adapter for Claude {
 
     fn mcp_sources(&self, ctx: &McpContext) -> Vec<McpConfigSource> {
         mcp_sources(ctx)
+    }
+
+    fn chat(&self) -> Option<&dyn harness_core::ChatProtocol> {
+        Some(&crate::claude_chat::ClaudeChat)
     }
 
     /// `claude -p <prompt>` with the text on stdin: no tools (it only reads what it's

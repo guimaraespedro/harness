@@ -4,13 +4,13 @@
 //! ```json
 //! { "notifications": { "bell": true, "os": true }, "enter": "pane",
 //!   "summarize": { "tool": "claude", "model": "haiku" },
-//!   "review": { "tool": "claude", "model": "opus" } }
+//!   "review": { "tool": "claude", "model": "opus" }, "chat": true }
 //! ```
 
 use serde::Deserialize;
 use std::path::Path;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub notifications: Notifications,
@@ -23,6 +23,22 @@ pub struct Settings {
     /// Which CLI reviews pull requests (M12).
     #[serde(default)]
     pub review: ReviewSettings,
+    /// `"chat": false`: new sessions in the app (and PR reviews' Discuss) open in the
+    /// tool's own terminal view instead of as a chat (M13).
+    #[serde(default = "yes")]
+    pub chat: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            notifications: Default::default(),
+            enter: Default::default(),
+            summarize: Default::default(),
+            review: Default::default(),
+            chat: true,
+        }
+    }
 }
 
 /// `"review": { "tool": "claude", "model": "opus", "instructions": "…" }`: the agent CLI
