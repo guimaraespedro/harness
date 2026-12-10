@@ -341,7 +341,7 @@ A Trello-like board in its own tab: cards I can keep for myself or start an agen
   the card is done, the card goes back to *To do* (and can be started again).
 - `harness todo add "<title>"` (tagged with the current folder's project, `--personal` for
   none), `harness todo ls` and `harness todo done <n>` / `move <n> <column>`, so scripts
-  (and M14's boss) can use the board.
+  (and M15's boss) can use the board.
 - The dashboard and the app show the same board live, like sessions.
 - **Accept:** I add cards in the app, some tagged with a project and some not, start one in
   a worktree and watch it move to *In progress*, then *To review* when the agent finishes;
@@ -472,10 +472,97 @@ I'm asked to review and the ones I opened.
   as a comment. A PR in a repo I have no folder for asks me for one, once. Tests use a fake
   `gh` and the fake agent; nothing ever touches real GitHub.
 
-### M13 — review a worktree
+### M13 — real chat
+Talk to Claude Code in the app the way you would in a chat app, instead of through its
+terminal screen. Each project gets a dropdown of its worktrees and the chats I've had in
+each. The idea and look come from OpenChamber (a chat app built on top of OpenCode).
+
+```
+┌─ harness ───────────────────┬──────────────────────────────────────────────────────┐
+│ hevy                      ▾ │ fix-login · claude · opus · ⎇ fix-login    ● working │
+│  ⎇ main                     │                                                      │
+│     ○ docs-pass         1h  │   add a test for the expired-token case          You │
+│  ⎇ fix-login  +42 −7  ↑2  ▾ │                                                      │
+│     ● fix-login         2m  │   ▸ Read 3 files · searched "expired" (4 matches)    │
+│     ✓ spike-refresh  Tue    │   ✎ src/auth/login.test.ts  +24 −0           diff ▸  │
+│  ⎇ streaks   +310 −12     ▸ │   $ npm test -- login   ✓ 42 passed        output ▸  │
+│  + New worktree…            │                                                      │
+│ side-proj                 ▸ │   I added a test for the expired-token case. It…     │
+│                             │                                                      │
+│                             │ ┌ Claude wants to edit db/schema.sql ──────────────┐ │
+│                             │ │ [Allow once]  [Always allow]  [Deny…]   diff ▸   │ │
+│                             │ └──────────────────────────────────────────────────┘ │
+│                             │ ┌──────────────────────────────────────────────────┐ │
+│                             │ │ Ask, plan or build…                              │ │
+│ [+ New chat] [+ Terminal]   │ │ @  /  +   opus ▾   Ask before edits ▾  ■ Stop  ⏎ │ │
+│                             │ └──────────────────────────────────────────────────┘ │
+└─────────────────────────────┴──────────────────────────────────────────────────────┘
+```
+
+- **What changes:** a new Claude Code session in the app is a **chat** by default (a setting
+  turns this off). harness runs Claude Code without a terminal and gets each message, tool
+  call and question as it happens (the same way Claude's own SDK and IDE plugins do), then
+  draws them as a chat. Codex, Gemini, OpenCode and terminals stay as they are today
+  (terminal view). Existing sessions keep their terminal view.
+- **The conversation:** my messages on the right, Claude's answers as formatted text
+  (headings, lists, tables, code blocks with a copy button), written out as they arrive.
+  Normal text selection and copying.
+- **What Claude did**, between the answers: one short line per action (✎ edited a file
+  +24 −0, $ ran a command ✓/✗, read or searched files), with runs of reads and searches
+  folded into one line ("Read 3 files · searched …"). Clicking a line opens it: an edit
+  shows its coloured diff, a command shows its output, a read shows the file path. Running
+  actions show a spinner; sub-agents show as one line that opens to their own steps.
+- **Questions to me** appear as cards above the box, and the session is marked "waiting for
+  me" (status dot, notification) as today:
+  - permission: what it wants to do (command, or file with its diff) and *Allow once* /
+    *Always allow* (for this session) / *Deny…* (with an optional reason sent to Claude);
+  - multiple-choice questions from Claude: the choices as buttons, plus "Other…";
+  - a plan in plan mode: the plan, *Approve* / *Keep planning*.
+- **The box:** Enter sends, Shift+Enter a new line, ↑ brings back my last message. `@`
+  picks a file from the worktree, `/` lists Claude's slash commands (built-in ones that
+  only make sense in its terminal are left out), pasting or dropping an image attaches it.
+  Under the box: the model, the permission mode (*Ask before edits* / *Accept edits* /
+  *Plan*), and **Stop** while it's working (stops the current step, like Esc). A message
+  sent while Claude is working is shown as *queued* and goes in when the step ends (I can
+  remove it before then).
+- **In the header:** the session's name, tool, model and branch; how full the context is and
+  what the session has cost so far.
+- **Escape hatch:** "Open as terminal" stops the chat and continues the same conversation
+  in Claude's own terminal view (for things the chat can't do); "Back to chat" does the
+  reverse. Only when Claude isn't working. The chat history is kept across the switch.
+- **Projects, worktrees and past chats** (the list on the left): each project opens like a
+  dropdown into its **checkouts**: the main folder and every git worktree of the repo,
+  including ones harness didn't make. Each shows its branch, uncommitted / branch changes
+  (+42 −7), commits not yet pushed (↑2), and the chats in it: the live ones first, then
+  **past chats** (ended or killed sessions), newest first with their date. Clicking a past
+  chat opens its history; typing into it continues the conversation (resumed with Claude's
+  own resume). Past chats older than 30 days fold under "Older". A worktree whose folder is
+  gone is not listed; its past chats move to the main folder.
+- **Starting work:** "+ New chat" on a checkout starts a chat there. "+ New worktree…" asks
+  for a branch name (made from the main branch, or start from an existing branch) and
+  starts a chat in it. ⌘N still opens the full new-session dialog. Terminals, Codex and
+  other sessions are listed under the checkout they run in, as today.
+- **Everything else stays:** status dots, "needs me" first, notifications, rename, kill,
+  M8's tidy-up, the board, Catch up, side by side (a pane can hold a chat), and PR
+  reviews' Discuss (opens as a chat). Quitting the app never stops a chat; after a reboot
+  a chat comes back with its history and continues with Claude's resume.
+- **Terminal dashboard:** a chat session's preview shows the conversation as text (my
+  messages, answers, one line per action). Typing into it gives a one-line message box,
+  and permission questions are answered with `1` allow once / `2` always / `3` deny. The
+  worktree list and past chats are app-only for now.
+- **Accept:** I start a Claude chat in a new worktree from the project dropdown, ask it to
+  change two files and run the tests: I see the answer appear as it's written, each edit as
+  a line I can open into its diff, and the test run with its output. I answer a permission
+  card and a multiple-choice question from the chat, send a second message while it's
+  working (it shows as queued, then goes in), and stop it mid-step. I kill the session: it
+  appears under that worktree as a past chat, I reopen it and continue the conversation.
+  The project dropdown shows the worktree's branch, +/− counts and unpushed commits.
+  Tests use a fake agent that speaks Claude's chat protocol; no real AI CLI.
+
+### M14 — review a worktree
 Finish what a worktree session did: look at it, then merge it, open a PR, or throw it away.
 
-- Worktree sessions get a **Changes** view (app: a "Changes" tab next to the terminal;
+- Worktree sessions get a **Changes** view (app: a "Changes" tab next to the chat or terminal;
   dashboard: `D`): the files changed since the branch started, each with its diff, coloured;
   uncommitted changes listed separately.
 - **Merge into <base branch>:** merges into the folder the worktree came from. Refused, with
@@ -492,7 +579,7 @@ Finish what a worktree session did: look at it, then merge it, open a PR, or thr
   changes are in my main folder. Another one I discard, and its worktree and branch are gone.
   Merging while my main folder has uncommitted changes is refused and nothing changes.
 
-### M14 — the boss
+### M15 — the boss
 An agent that runs the others. It's a normal Claude Code session that harness gives extra
 tools, so I can say "start these three cards in parallel and tell me when they're done".
 
@@ -525,4 +612,5 @@ tools, so I can say "start these three cards in parallel and tell me when they'r
 - One place to define MCP servers that get synced into every tool.
 - MCP gateway: agents connect through harness so I can see each tool call live.
 - Remote: `harness ssh <host>` to see sessions on another machine.
-- Saved prompts, search across sessions, history of ended sessions, cost per session.
+- Saved prompts, search across sessions, cost per session.
+- Chat view for Codex (its app-server protocol) and OpenCode.

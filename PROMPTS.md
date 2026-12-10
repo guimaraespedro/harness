@@ -170,23 +170,43 @@ Rework (after trying it): the owner wanted a Trello-like board instead of a list
 
 ## M13
 
-> Read SPEC.md and CLAUDE.md. M0–M12 are done. Build milestone M13: reviewing worktree
+> Read SPEC.md and CLAUDE.md. M0–M12 are done. Build milestone M13: real chat. Claude Code
+> sessions in the app can run as a chat: the daemon runs `claude -p` with stream-json input
+> and output (look up the current flags for streaming input, partial messages, session id,
+> resume and answering permission prompts through the SDK's control messages on stdin/stdout;
+> note them in DECISIONS.md) over pipes instead of a PTY, keeps each chat's events so the
+> history survives restarts, and sends clients structured chat events. Put the chat as an
+> optional capability of the adapter so Codex/OpenCode can add it later. The app draws the
+> chat (Markdown via a vendored renderer + sanitizer, no npm), action lines that open into
+> diffs/output, permission / question / plan cards, the box with @ files, / commands, images,
+> model, permission mode, Stop and queued messages, and "Open as terminal" / "Back to chat".
+> The left list becomes project → checkouts (main folder + `git worktree list`) → live and
+> past chats, with branch, +/− and ↑ counts; ended sessions are kept as past chats and can be
+> continued. The dashboard shows chats as text with a message line and 1/2/3 answers. Keep
+> the rules (folding actions into lines, checkout list, past chats, status from chat events)
+> in harness-core and unit-test them. Teach the fake agent Claude's stream-json chat mode
+> (answers, edits, commands, a permission request, a question, interrupt, resume). App
+> screenshots for every acceptance step. Update TRY-IT.md for M13 and commit.
+
+## M14
+
+> Read SPEC.md and CLAUDE.md. M0–M13 are done. Build milestone M14: reviewing worktree
 > sessions — the Changes view (app tab, dashboard `D`), merge into the base branch (refused
 > cleanly when the main folder is dirty or on conflicts, never left half-merged), open PR via
 > `gh` when available, and discard (session + worktree + branch, with a confirm counting what
 > is lost). Move a linked card (M9) to Done on merge or PR. Tests use throwaway git repos in a temp
-> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M13 and commit.
+> folder; never touch a real repo or push anywhere. Update TRY-IT.md for M14 and commit.
 
-## M14
+## M15
 
-> Read SPEC.md and CLAUDE.md. M0–M13 are done. Build milestone M14: the boss. Add a local
+> Read SPEC.md and CLAUDE.md. M0–M14 are done. Build milestone M15: the boss. Add a local
 > stdio MCP server (rmcp) run by the harness binary that talks to the daemon over the socket
 > and exposes the tools in SPEC.md, with the Watch / Ask / Act permission levels enforced by
 > the daemon (not by the boss). Ask-mode approvals show in the app and the dashboard and as a
 > notification. Launch the boss as Claude Code with that server added via a launch-time flag
 > in the Claude adapter (look up the current flag; never edit my config). Test the tools
 > and every permission level by calling the MCP server directly with the fake agent; do one
-> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M14 and commit.
+> smoke run with real `claude` that only lists sessions. Update TRY-IT.md for M15 and commit.
 
 ---
 

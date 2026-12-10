@@ -1086,3 +1086,32 @@ project ("just a tag is ok").
 - The app polls the list every 2 s while the Reviews tab is showing and every 15 s
   otherwise (for the badge); the dashboard only while its `P` screen is open.
 - A notification about finished reviews opens the Reviews tab when clicked.
+
+## M13 replanned: real chat
+- The owner wants the session view to be an actual chat, inspired by OpenChamber, with a
+  per-project dropdown of worktrees and the work done in each. M13 becomes "real chat";
+  review a worktree moves to M14 (its Changes view sits next to the chat), the boss to M15.
+- How: Claude Code's own structured mode (`claude -p` with stream-json in and out, the
+  protocol its SDK and IDE plugins use) rather than reading its terminal screen or its
+  transcript files. That gives every message, tool call and permission question as data,
+  lets harness answer permission questions, and keeps "status from the tool, not screen
+  scraping". The daemon owns the process over pipes, like it owns PTYs today.
+- Claude Code only in this milestone: it's what the owner uses daily. Codex (app-server
+  protocol) and OpenCode go to Later; the adapter gets an optional chat capability so each is
+  one more file. Their sessions, and terminals, keep the terminal view.
+- New Claude sessions in the app are chats by default; existing sessions are not converted.
+  "Open as terminal" exists because some things (Claude's own full-screen menus, login,
+  /config) only work in its terminal UI; switching only when it isn't working, so no step is
+  cut in half.
+- "Always allow" is for this session only and kept by harness; it never writes to Claude's
+  settings files.
+- Past chats = sessions that ended or were killed, kept as history in harness's store (today
+  they disappear). They're listed under the checkout they ran in; reopening one resumes it
+  with the CLI's own resume. Older than 30 days fold under "Older"; nothing is deleted.
+- Worktrees are listed from `git worktree list`, so ones made outside harness show too; a
+  worktree whose folder is gone isn't listed and its past chats show under the main folder.
+- Markdown in the app: a small renderer and a sanitizer vendored as files (like xterm.js),
+  since the agent's text is untrusted and there's no npm build.
+- Not copied from OpenChamber: multi-model runs, scheduled tasks, file browser, git panel,
+  mobile/web access (nothing listens on the network). The terminal dashboard gets a plain
+  text version of the chat; the worktree list and past chats are app-only for now.
