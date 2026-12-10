@@ -171,6 +171,9 @@ pub struct UiState {
     /// The sessions side by side, and their sizes (M11).
     #[serde(default)]
     pub layout: Layout,
+    /// The sidebar folded to a strip of icons.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl UiState {
@@ -337,6 +340,7 @@ mod tests {
                 focused: 1,
                 ..Layout::default()
             },
+            sidebar_collapsed: true,
         };
         s.save(dir.path()).unwrap();
         assert_eq!(UiState::load(dir.path()), s);

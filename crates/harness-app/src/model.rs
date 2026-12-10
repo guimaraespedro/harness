@@ -64,6 +64,8 @@ pub struct PastRow {
     pub chat: bool,
     /// It's the one shown.
     pub selected: bool,
+    /// Part of a multi-selection.
+    pub marked: bool,
 }
 
 /// One checkout of a project (its main folder or a git worktree) in the list.
@@ -82,6 +84,8 @@ pub struct CheckoutView {
     pub ahead: u64,
     /// Uncommitted changes.
     pub dirty: bool,
+    /// The confirm for "Delete worktree…" (none for the main folder).
+    pub delete: Option<DeletePrompt>,
     pub open: bool,
     /// Live sessions in it (before the filter).
     pub count: usize,
@@ -93,6 +97,91 @@ pub struct CheckoutView {
     pub older_open: bool,
 }
 
+/// Which checkout a session is in: the project's own folder ("local") or a git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Place {
+    pub worktree: bool,
+    /// Its branch (or the folder's name for a detached HEAD).
+    pub label: String,
+}
+
+impl Place {
+    fn of(c: &Checkout) -> Self {
+        Self {
+            worktree: !c.main,
+            label: c.label(),
+        }
+    }
+}
+
+/// What "Delete worktree…" says before it deletes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeletePrompt {
+    pub title: String,
+    /// What happens, one sentence per line.
+    pub lines: Vec<String>,
+    /// Work that would be lost (shown in red), if any.
+    pub warning: Option<String>,
+    /// The destructive button.
+    pub button: String,
+    /// Delete even with uncommitted changes (the user was told they're lost).
+    pub force: bool,
+}
+
+/// The confirm for deleting worktree `c`, which has `sessions` live sessions in it.
+pub fn delete_prompt(c: &Checkout, sessions: usize) -> DeletePrompt {
+    let label = c.label();
+    let mut lines = vec![match &c.branch {
+        Some(b) => format!("Its folder is removed; the branch {b} and its commits are kept."),
+        None => "Its folder is removed (it isn't on a branch: its commits stay in git's history)."
+            .to_string(),
+    }];
+    if sessions > 0 {
+        lines.push(format!(
+            "{sessions} session{} running in it will be closed (kept as {}).",
+            if sessions == 1 { "" } else { "s" },
+            if sessions == 1 {
+                "a past chat"
+            } else {
+                "past chats"
+            }
+        ));
+    }
+    if c.ahead > 0 {
+        lines.push(format!(
+            "{} commit{} pushed ({} on the branch).",
+            c.ahead,
+            if c.ahead == 1 { " isn't" } else { "s aren't" },
+            if c.ahead == 1 {
+                "it stays"
+            } else {
+                "they stay"
+            }
+        ));
+    }
+    let warning = c.dirty.then(|| {
+        let changes = c.changes();
+        if changes.is_empty() {
+            "It has uncommitted changes (new files): they will be lost.".to_string()
+        } else {
+            format!(
+                "It has uncommitted changes ({changes}, maybe new files too): they will be lost."
+            )
+        }
+    });
+    DeletePrompt {
+        title: format!("Delete worktree {label}?"),
+        lines,
+        button: if c.dirty {
+            "Delete and lose changes".into()
+        } else {
+            "Delete worktree".into()
+        },
+        force: c.dirty,
+        warning,
+    }
+}
+
 /// The past chat shown in the main area (read-only until something is typed into it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PastView {
@@ -101,6 +190,8 @@ pub struct PastView {
     pub tool: String,
     pub folder: String,
     pub branch: Option<String>,
+    /// Its checkout: "local · main" or "worktree · fix-login".
+    pub place: Option<Place>,
     pub when: String,
     pub chat: bool,
     /// Typing into it continues it as a chat.
@@ -279,6 +370,8 @@ pub struct Current {
     pub chat: bool,
     /// Can switch to a chat ("Open as chat").
     pub can_chat: bool,
+    /// Its checkout: "local · main" or "worktree · fix-login".
+    pub place: Option<Place>,
 }
 
 /// One server in the MCP bar.
@@ -298,6 +391,8 @@ pub struct McpBar {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListView {
+    /// Sessions waiting for the user or done and not looked at, above the projects.
+    pub needs: Vec<Row>,
     pub projects: Vec<ProjectView>,
     pub selected: Option<String>,
     pub current: Option<Current>,
@@ -324,13 +419,92 @@ pub struct ProjectRef {
     pub name: String,
 }
 
-/// Sessions to kill together, for the confirm.
+/// Sessions to close (and past chats to delete) together, for the confirm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KillList {
     pub title: String,
     pub items: Vec<KillItem>,
+    /// Past chats to delete for good.
+    pub past: Vec<PastItem>,
     /// Ask first (false: only exited terminals, nothing to lose).
     pub confirm: bool,
+    /// What happens, one sentence per line.
+    pub lines: Vec<String>,
+    /// `2 are still working`.
+    pub warning: Option<String>,
+}
+
+impl KillList {
+    fn new(title: String, live: &[&SessionInfo], past: &[PastChat], now: u64) -> Self {
+        let mut lines = Vec::new();
+        if !live.is_empty() {
+            lines.push(
+                "Closed sessions stop; agents are kept as past chats you can reopen.".to_string(),
+            );
+        }
+        if !past.is_empty() {
+            lines.push("Deleting past chats can't be undone: their history is gone.".to_string());
+        }
+        let working = live.iter().filter(|s| is_working(s)).count();
+        KillList {
+            title,
+            confirm: !past.is_empty() || live.iter().any(|s| kill_needs_confirm(s)),
+            items: live.iter().map(|s| KillItem::of(s)).collect(),
+            past: past.iter().map(|p| PastItem::of(p, now)).collect(),
+            lines,
+            warning: match working {
+                0 => None,
+                1 => Some("1 is still working.".into()),
+                n => Some(format!("{n} are still working.")),
+            },
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.past.is_empty()
+    }
+}
+
+/// An agent busy on something, or waiting for the user's answer.
+fn is_working(s: &SessionInfo) -> bool {
+    s.is_running() && !s.is_terminal() && matches!(s.status, Status::Running | Status::Waiting)
+}
+
+/// "Close idle and finished here": not working, not waiting for the user, not a live
+/// terminal. Like "Clean up", plus agents that finished (even if their result is unread).
+pub fn idle_or_finished(s: &SessionInfo) -> bool {
+    cleanup_candidate(s) || (s.is_running() && !s.is_terminal() && s.status == Status::Done)
+}
+
+/// What "… here" on a project or checkout picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Here {
+    /// Every session.
+    All,
+    /// Sessions that are idle or finished ([`idle_or_finished`]).
+    Idle,
+    /// Past chats (deleted for good).
+    Past,
+}
+
+/// A past chat in a close / delete list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PastItem {
+    pub id: String,
+    pub name: String,
+    /// `claude · ended 2h`.
+    pub detail: String,
+}
+
+impl PastItem {
+    fn of(p: &PastChat, now: u64) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            detail: format!("{} · ended {}", p.tool, past_when(p.ended_at, now)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -407,6 +581,29 @@ struct CheckoutLayout<'a> {
     shown: Vec<&'a SessionInfo>,
     past: Vec<PastChat>,
     older: Vec<PastChat>,
+}
+
+/// "Close 3 sessions?", "Delete 2 past chats?", "Close 3 sessions and delete 2 past
+/// chats?".
+fn bulk_title(live: &[&SessionInfo], past: &[PastChat]) -> String {
+    let n = |k: usize, one: &str, many: &str| {
+        if k == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{k} {many}")
+        }
+    };
+    match (live.len(), past.len()) {
+        (1, 0) => format!("Close {}?", live[0].name),
+        (0, 1) => format!("Delete the past chat {}?", past[0].name),
+        (l, 0) => format!("Close {}?", n(l, "session", "sessions")),
+        (0, p) => format!("Delete {}?", n(p, "past chat", "past chats")),
+        (l, p) => format!(
+            "Close {} and delete {}?",
+            n(l, "session", "sessions"),
+            n(p, "past chat", "past chats")
+        ),
+    }
 }
 
 /// When a past chat ended: `5m`, `3h` today-ish, the weekday within a week, else the date.
@@ -763,7 +960,7 @@ impl ListState {
     /// ⌘-click: add or remove `id` (the session already selected joins in, as in Finder).
     pub fn mark_toggle(&mut self, id: &str) {
         if self.marked.is_empty() {
-            if let Some(sel) = self.selected.clone() {
+            if let Some(sel) = self.past_open.clone().or_else(|| self.selected.clone()) {
                 self.marked.insert(sel);
             }
         }
@@ -772,15 +969,16 @@ impl ListState {
         }
     }
 
-    /// Shift-click: everything shown from the selected session to `id`.
+    /// Shift-click: everything shown from the selected session (or past chat) to `id`.
     pub fn mark_range(&mut self, sessions: &[SessionInfo], id: &str) {
-        let order = self.order(sessions);
+        let order = self.display_ids(sessions);
         let Some(to) = order.iter().position(|x| x == id) else {
             return;
         };
         let from = self
-            .selected
+            .past_open
             .as_ref()
+            .or(self.selected.as_ref())
             .and_then(|s| order.iter().position(|x| x == s))
             .unwrap_or(to);
         let (a, b) = (from.min(to), from.max(to));
@@ -807,34 +1005,47 @@ impl ListState {
         self.marked = shown.into_iter().collect();
     }
 
-    /// What "Kill" on session `id` kills: the whole multi-selection if `id` is in it, else
-    /// just `id`. In list order.
+    /// What "Kill" / "Delete" on session or past chat `id` removes: the whole
+    /// multi-selection if `id` is in it, else just `id`. In list order.
     pub fn kill_list(&mut self, sessions: &[SessionInfo], id: &str) -> Option<KillList> {
-        let ids: Vec<String> = if self.marked.len() > 1 && self.marked.contains(id) {
-            self.order(sessions)
-                .into_iter()
-                .filter(|x| self.marked.contains(x))
+        if self.marked.len() > 1 && self.marked.contains(id) {
+            return Some(self.marked_list(sessions, true, true)).filter(|l| !l.is_empty());
+        }
+        let now = now_secs();
+        if let Some(s) = sessions.iter().find(|s| s.id == id) {
+            return Some(KillList::new(format!("Kill {}?", s.name), &[s], &[], now));
+        }
+        let p = self.past.iter().find(|p| p.id == id)?.clone();
+        Some(KillList::new(
+            format!("Delete the past chat {}?", p.name),
+            &[],
+            &[p],
+            now,
+        ))
+    }
+
+    /// The multi-selection: its sessions (`live`) and / or past chats (`past`).
+    pub fn marked_list(&mut self, sessions: &[SessionInfo], live: bool, past: bool) -> KillList {
+        let order = self.display_ids(sessions);
+        let marked: Vec<&String> = order.iter().filter(|x| self.marked.contains(*x)).collect();
+        let found: Vec<&SessionInfo> = if live {
+            marked
+                .iter()
+                .filter_map(|id| sessions.iter().find(|s| &s.id == *id))
                 .collect()
         } else {
-            vec![id.to_string()]
+            Vec::new()
         };
-        let found: Vec<&SessionInfo> = ids
-            .iter()
-            .filter_map(|id| sessions.iter().find(|s| &s.id == id))
-            .collect();
-        if found.is_empty() {
-            return None;
-        }
-        let n = found.len();
-        Some(KillList {
-            title: if n == 1 {
-                format!("Kill {}?", found[0].name)
-            } else {
-                format!("Kill {n} sessions?")
-            },
-            confirm: found.iter().any(|s| kill_needs_confirm(s)),
-            items: found.into_iter().map(KillItem::of).collect(),
-        })
+        let old: Vec<PastChat> = if past {
+            marked
+                .iter()
+                .filter(|id| !sessions.iter().any(|s| &s.id == **id))
+                .filter_map(|id| self.past.iter().find(|p| &p.id == *id).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        KillList::new(bulk_title(&found, &old), &found, &old, now_secs())
     }
 
     /// "Clean up" for the project at `root`: what it proposes, in list order.
@@ -844,11 +1055,88 @@ impl ListState {
             .filter(|s| cleanup_candidate(s) && self.root_of(&s.cwd) == root)
             .collect();
         found.sort_by(|a, b| display_order(a, b));
-        KillList {
-            title: format!("Clean up {}", project_name(root)),
-            confirm: true,
-            items: found.into_iter().map(KillItem::of).collect(),
+        let mut l = KillList::new(
+            format!("Clean up {}", project_name(root)),
+            &found,
+            &[],
+            now_secs(),
+        );
+        l.confirm = true;
+        l
+    }
+
+    /// "Close all sessions here…", "Close idle and finished here…", "Delete past chats
+    /// here…" on a project (`path` is its root) or one of its checkouts. Whatever the
+    /// filter, in list order.
+    pub fn here_list(&mut self, sessions: &[SessionInfo], path: &Path, what: Here) -> KillList {
+        let filter = std::mem::take(&mut self.filter);
+        let layout = self.layout(sessions, now_secs());
+        self.filter = filter;
+        let mut live: Vec<&SessionInfo> = Vec::new();
+        let mut old: Vec<PastChat> = Vec::new();
+        let mut place = None;
+        for p in layout {
+            let whole = p.root == path;
+            for c in p.checkouts {
+                let this = c.checkout.as_ref().is_some_and(|co| co.path == path);
+                if !(whole || this) {
+                    continue;
+                }
+                if this {
+                    place = c.checkout.as_ref().map(|co| {
+                        if co.main {
+                            format!("local · {}", co.label())
+                        } else {
+                            format!("worktree {}", co.label())
+                        }
+                    });
+                }
+                live.extend(c.shown);
+                old.extend(c.past);
+                old.extend(c.older);
+            }
+            if whole {
+                place = Some(project_name(&p.root));
+            }
         }
+        let place = place.unwrap_or_else(|| project_name(path));
+        match what {
+            Here::All => old.clear(),
+            Here::Idle => {
+                old.clear();
+                live.retain(|s| idle_or_finished(s));
+            }
+            Here::Past => live.clear(),
+        }
+        let title = match what {
+            Here::All => format!("Close every session in {place}?"),
+            Here::Idle => format!("Close the idle and finished sessions in {place}?"),
+            Here::Past => format!("Delete the past chats in {place}?"),
+        };
+        KillList::new(title, &live, &old, now_secs())
+    }
+
+    /// Ids in the order they're shown, past chats included (folded projects and checkouts
+    /// left out): what Shift-click selects through.
+    fn display_ids(&mut self, sessions: &[SessionInfo]) -> Vec<String> {
+        let collapsed = self.collapsed.clone();
+        let filtering = !self.filter.trim().is_empty();
+        let older_open = self.older_open.clone();
+        let mut out = Vec::new();
+        for p in self.layout(sessions, now_secs()) {
+            if collapsed.contains(&p.root) {
+                continue;
+            }
+            for c in p.checkouts.into_iter().filter(|c| c.open) {
+                out.extend(c.shown.iter().map(|s| s.id.clone()));
+                out.extend(c.past.iter().map(|p| p.id.clone()));
+                let path = c.checkout.as_ref().map(|co| co.path.clone());
+                if filtering || path.is_some_and(|p| older_open.contains(&p)) {
+                    out.extend(c.older.iter().map(|p| p.id.clone()));
+                }
+            }
+        }
+        out
     }
 
     pub fn toggle_project(&mut self, root: &Path) {
@@ -879,7 +1167,27 @@ impl ListState {
             stopped: s.state == SessionState::Stopped,
             chat: s.chat,
             can_chat: !s.is_terminal() && can_chat(&s.tool),
+            place: self.place_of(&s.cwd).or_else(|| {
+                s.worktree.as_ref().map(|w| Place {
+                    worktree: true,
+                    label: w.branch.clone(),
+                })
+            }),
         }
+    }
+
+    /// The checkout `cwd` is in, if the daemon told us about it.
+    fn place_of(&self, cwd: &Path) -> Option<Place> {
+        let real =
+            self.real.get(cwd).cloned().unwrap_or_else(|| {
+                std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+            });
+        self.real_checkouts
+            .values()
+            .flatten()
+            .filter(|co| real.starts_with(&co.path))
+            .max_by_key(|co| co.path.components().count())
+            .map(Place::of)
     }
 
     fn tilde(&self, p: &Path) -> String {
@@ -903,8 +1211,9 @@ impl ListState {
             }
         }
         self.fix_selection(sessions);
+        let past_ids: HashSet<&str> = self.past.iter().map(|p| p.id.as_str()).collect();
         self.marked
-            .retain(|id| sessions.iter().any(|s| &s.id == id));
+            .retain(|id| sessions.iter().any(|s| &s.id == id) || past_ids.contains(id.as_str()));
         let marked = self.marked.clone();
         let mut all_projects = Vec::new();
         let collapsed = self.collapsed.clone();
@@ -963,6 +1272,7 @@ impl ListState {
                 when: past_when(c.ended_at, now),
                 chat: c.chat,
                 selected: past_open.as_deref() == Some(c.id.as_str()),
+                marked: marked.contains(&c.id),
             };
             let mut agents_all = Vec::new();
             let mut terminals_all = Vec::new();
@@ -994,6 +1304,11 @@ impl ListState {
                         false,
                     ),
                 };
+                let delete = c
+                    .checkout
+                    .as_ref()
+                    .filter(|co| !co.main)
+                    .map(|co| delete_prompt(co, c.count));
                 let older_open = filtering
                     || self.older_open.contains(Path::new(&path))
                     || c.older
@@ -1017,6 +1332,7 @@ impl ListState {
                     changes,
                     ahead,
                     dirty,
+                    delete,
                     open: c.open,
                     count: c.count,
                     agents,
@@ -1069,14 +1385,16 @@ impl ListState {
         let past = self.past_open.clone().and_then(|id| {
             let c = self.past.iter().find(|p| p.id == id)?.clone();
             let real = self.real_of(&c.cwd);
-            let branch = self
+            let co = self
                 .real_checkouts
                 .values()
                 .flatten()
                 .filter(|co| real.starts_with(&co.path))
-                .max_by_key(|co| co.path.components().count())
-                .and_then(|co| co.branch.clone());
+                .max_by_key(|co| co.path.components().count());
+            let branch = co.and_then(|co| co.branch.clone());
+            let place = co.map(Place::of);
             Some(PastView {
+                place,
                 folder: self.tilde(&c.cwd),
                 when: past_when(c.ended_at, now),
                 can_chat: c.chat || can_chat(&c.tool),
@@ -1087,7 +1405,14 @@ impl ListState {
                 chat: c.chat,
             })
         });
+        let needs = projects
+            .iter()
+            .flat_map(|p| &p.agents)
+            .filter(|r| r.class == "waiting" || r.class == "done")
+            .cloned()
+            .collect();
         ListView {
+            needs,
             projects,
             selected: self.selected.clone(),
             current,
@@ -1234,7 +1559,8 @@ mod tests {
         );
         // Killing one of the marked kills them all, in list order.
         let k = l.kill_list(&sessions, "a1").unwrap();
-        assert_eq!(k.title, "Kill 2 sessions?");
+        assert_eq!(k.title, "Close 2 sessions?");
+        assert_eq!(k.warning.as_deref(), Some("1 is still working."));
         assert!(k.confirm);
         let ids: Vec<&str> = k.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["a2", "a1"]);
@@ -1564,6 +1890,32 @@ mod tests {
         assert_eq!(wt.agents[0].shortcut, Some(5));
         assert_eq!(v.projects[1].agents[0].shortcut, Some(6));
         assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "t1", "w1", "b1"]);
+        // Only worktrees can be deleted.
+        assert!(main.delete.is_none());
+        let d = wt.delete.as_ref().unwrap();
+        assert_eq!(d.title, "Delete worktree fix-login?");
+        assert!(!d.force);
+        // Waiting / done sessions are also listed on top, under "Needs you".
+        assert_eq!(ids(&v.needs), ["a2", "b1"]);
+        // Where a session is: the main folder ("local") or a worktree.
+        let place = |l: &ListState, id: &str| {
+            let s = sessions.iter().find(|s| s.id == id).unwrap();
+            l.current(s).place.unwrap()
+        };
+        assert_eq!(
+            place(&l, "a1"),
+            Place {
+                worktree: false,
+                label: "main".into()
+            }
+        );
+        assert_eq!(
+            place(&l, "w1"),
+            Place {
+                worktree: true,
+                label: "fix-login".into()
+            }
+        );
         // Not a git repo: no checkout header.
         assert!(!v.projects[1].git && !v.projects[1].checkouts[0].head);
         // A project with only past chats.
@@ -1608,6 +1960,178 @@ mod tests {
         let v = l.view(&sessions, now);
         let names: Vec<&str> = v.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["old"]);
+    }
+
+    #[test]
+    fn closing_and_deleting_in_bulk() {
+        let now = now_secs(); // the lists use the clock (what's "Older" depends on it)
+        let hevy = "/nonexistent/hevy";
+        let mut sessions = sample();
+        sessions.push(session("w1", "/nonexistent/wt/fix", Status::Done, 50));
+        sessions.push(session("w2", "/nonexistent/wt/fix", Status::Running, 55));
+        let mut l = ListState::new("/home/u");
+        l.roots
+            .insert(PathBuf::from("/nonexistent/wt/fix"), PathBuf::from(hevy));
+        let co = |path: &str, branch: &str, main: bool| Checkout {
+            path: path.into(),
+            branch: Some(branch.into()),
+            main,
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            dirty: false,
+        };
+        let past = |id: &str, cwd: &str, ended_at: u64| PastChat {
+            id: id.into(),
+            name: format!("past-{id}"),
+            tool: "claude".into(),
+            cwd: cwd.into(),
+            project: hevy.into(),
+            native_id: Some("n".into()),
+            chat: true,
+            model: None,
+            ended_at,
+        };
+        l.set_projects(
+            vec![ProjectCheckouts {
+                root: hevy.into(),
+                checkouts: vec![
+                    co(hevy, "main", true),
+                    co("/nonexistent/wt/fix", "fix-login", false),
+                ],
+            }],
+            vec![
+                past("p1", "/nonexistent/wt/fix", now - 60),
+                past("p2", hevy, now - 3600),
+            ],
+        );
+        let ids = |k: &KillList| {
+            let mut v: Vec<String> = k.items.iter().map(|i| i.id.clone()).collect();
+            v.extend(k.past.iter().map(|p| format!("past:{}", p.id)));
+            v
+        };
+
+        // ⌘-click past chats and sessions together.
+        l.select("a1");
+        l.mark_toggle("p2");
+        l.mark_toggle("w1");
+        let v = l.view(&sessions, now);
+        assert_eq!(v.marked, 3);
+        assert!(v.projects[0].checkouts[0].past[0].marked);
+        let k = l.kill_list(&sessions, "p2").unwrap();
+        assert_eq!(ids(&k), ["a1", "w1", "past:p2"]);
+        assert_eq!(k.title, "Close 2 sessions and delete 1 past chat?");
+        assert_eq!(k.lines.len(), 2);
+        assert!(k.lines[1].contains("can't be undone"));
+        assert_eq!(k.warning, None);
+        // Just the sessions, or just the past chats, of the selection.
+        assert_eq!(ids(&l.marked_list(&sessions, true, false)), ["a1", "w1"]);
+        let k = l.marked_list(&sessions, false, true);
+        assert_eq!(
+            (ids(&k), k.title.as_str()),
+            (vec!["past:p2".to_string()], "Delete the past chat past-p2?")
+        );
+        // Shift-click goes through past chats too: from a1 (main) to w1 (the worktree).
+        l.marked.clear();
+        l.mark_range(&sessions, "p1");
+        assert_eq!(
+            l.marked,
+            ["a1", "t1", "p2", "w2", "w1", "p1"]
+                .map(String::from)
+                .into()
+        );
+        // A past chat alone.
+        l.marked.clear();
+        let k = l.kill_list(&sessions, "p1").unwrap();
+        assert_eq!(ids(&k), ["past:p1"]);
+        assert!(k.confirm);
+
+        // On a checkout, and on the whole project.
+        let fix = Path::new("/nonexistent/wt/fix");
+        let k = l.here_list(&sessions, fix, Here::All);
+        assert_eq!(ids(&k), ["w1", "w2"]);
+        assert_eq!(k.title, "Close every session in worktree fix-login?");
+        assert_eq!(k.warning.as_deref(), Some("1 is still working."));
+        let k = l.here_list(&sessions, fix, Here::Idle);
+        assert_eq!(
+            ids(&k),
+            ["w1"],
+            "finished, even unread; never one that's working"
+        );
+        assert_eq!(ids(&l.here_list(&sessions, fix, Here::Past)), ["past:p1"]);
+        let k = l.here_list(&sessions, Path::new(hevy), Here::Idle);
+        assert_eq!(
+            ids(&k),
+            ["a1", "w1"],
+            "never waiting, running or a live terminal"
+        );
+        assert_eq!(k.title, "Close the idle and finished sessions in hevy?");
+        let k = l.here_list(&sessions, Path::new(hevy), Here::Past);
+        assert_eq!(ids(&k), ["past:p2", "past:p1"]);
+        assert_eq!(
+            l.here_list(&sessions, Path::new(hevy), Here::All)
+                .warning
+                .as_deref(),
+            Some("3 are still working.")
+        );
+        // The filter doesn't hide anything from them.
+        l.filter = "nothing matches".into();
+        assert_eq!(ids(&l.here_list(&sessions, fix, Here::All)), ["w1", "w2"]);
+    }
+
+    #[test]
+    fn deleting_a_worktree_says_what_happens() {
+        let mut c = Checkout {
+            path: "/w/fix".into(),
+            branch: Some("fix-login".into()),
+            main: false,
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            dirty: false,
+        };
+        let d = delete_prompt(&c, 0);
+        assert_eq!(
+            d.lines,
+            ["Its folder is removed; the branch fix-login and its commits are kept."]
+        );
+        assert_eq!(
+            (d.warning, d.button.as_str(), d.force),
+            (None, "Delete worktree", false)
+        );
+
+        (c.added, c.removed, c.ahead, c.dirty) = (12, 3, 2, true);
+        let d = delete_prompt(&c, 1);
+        assert_eq!(
+            d.lines[1..],
+            [
+                "1 session running in it will be closed (kept as a past chat).",
+                "2 commits aren't pushed (they stay on the branch).",
+            ]
+        );
+        assert_eq!(
+            d.warning.as_deref(),
+            Some("It has uncommitted changes (+12 −3, maybe new files too): they will be lost.")
+        );
+        assert_eq!(
+            (d.button.as_str(), d.force),
+            ("Delete and lose changes", true)
+        );
+
+        // Only new files; a detached HEAD.
+        (c.added, c.removed, c.ahead, c.branch) = (0, 0, 1, None);
+        let d = delete_prompt(&c, 3);
+        assert_eq!(d.title, "Delete worktree fix?");
+        assert!(d.lines[0].contains("isn't on a branch"));
+        assert!(d.lines[1].starts_with("3 sessions"));
+        assert_eq!(
+            d.lines[2],
+            "1 commit isn't pushed (it stays on the branch)."
+        );
+        assert_eq!(
+            d.warning.as_deref(),
+            Some("It has uncommitted changes (new files): they will be lost.")
+        );
     }
 
     #[test]

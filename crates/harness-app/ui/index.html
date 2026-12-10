@@ -8,30 +8,58 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
+  <!-- Line icons (drawn with `<svg class="i"><use href="#i-…"/></svg>`). -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></symbol>
+      <symbol id="i-compose" viewBox="0 0 24 24"><path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4l-3.4.7.7-3.4z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></symbol>
+      <symbol id="i-pr" viewBox="0 0 24 24"><circle cx="6.5" cy="5.5" r="2"/><circle cx="6.5" cy="18.5" r="2"/><circle cx="17.5" cy="18.5" r="2"/><path d="M6.5 7.5v9"/><path d="M17.5 16.5V9.5a3 3 0 0 0-3-3H11"/><path d="m13 4.5-2 2 2 2"/></symbol>
+      <symbol id="i-board" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.2 4.5v15M14.8 4.5v15"/></symbol>
+      <symbol id="i-catchup" viewBox="0 0 24 24"><path d="M5 6.5h14M5 11.5h14M5 16.5h8"/><path d="m18 15 .7 1.6 1.6.7-1.6.7L18 19.6l-.7-1.6-1.6-.7 1.6-.7z"/></symbol>
+      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3.5v4M15 3.5v4"/><path d="M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16v4.5"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 10 2.5 2.5-2.5 2.5M12.5 15.5h4"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+      <symbol id="i-local" viewBox="0 0 24 24"><rect x="4.5" y="5.5" width="15" height="10" rx="1.5"/><path d="M2.5 18.5h19"/></symbol>
+      <symbol id="i-worktree" viewBox="0 0 24 24"><path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v2"/><path d="M3.5 7v10a1.5 1.5 0 0 0 1.5 1.5h5"/><circle cx="15" cy="13.5" r="1.6"/><circle cx="15" cy="20" r="1.6"/><circle cx="20" cy="15.5" r="1.6"/><path d="M15 15.1v3.3M20 17.1c0 1.6-1.4 2.4-3.3 2.6"/></symbol>
+      <symbol id="i-repo" viewBox="0 0 24 24"><path d="M6.5 3.5h11a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1h-11a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z"/><path d="M4.5 17.5a2 2 0 0 1 2-2h12"/><path d="M9 3.5v6l1.5-1.2L12 9.5v-6"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2"/><path d="M6.5 7l.8 11.6a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4L17.5 7"/><path d="M10.3 10.5v6M13.7 10.5v6"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17H10l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/></symbol>
+    </defs>
+  </svg>
   <div id="app">
     <aside id="sidebar">
-      <div class="tabs-row" data-tauri-drag-region>
-        <div class="tabs" role="tablist">
-          <button class="tab on" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
-          <button class="tab" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
-          <button class="tab" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
-        </div>
+      <div class="sb-top" data-tauri-drag-region>
+        <button class="ib" id="sb-toggle" title="Hide the sidebar (⌃⌘S)"><svg class="i"><use href="#i-sidebar"/></svg></button>
+        <button class="ib" id="sb-new" title="New session (⌘N)"><svg class="i"><use href="#i-compose"/></svg></button>
       </div>
-      <div id="filter-row">
-        <input id="filter" type="search" placeholder="Filter sessions" spellcheck="false" autocomplete="off">
-        <button id="btn-summarize" title="What did this project's sessions do? A short summary of each (⇧⌘S)">Summarize</button>
-      </div>
+      <label class="search">
+        <svg class="i"><use href="#i-search"/></svg>
+        <input id="filter" type="search" placeholder="Search" spellcheck="false" autocomplete="off">
+      </label>
+      <nav id="pages" aria-label="Pages">
+        <div class="sec">Pages</div>
+        <button class="nav" data-page="reviews" title="PR reviews (⌘P)"><svg class="i"><use href="#i-pr"/></svg><span class="lbl">PR reviews</span><span class="rv-count"></span></button>
+        <button class="nav" data-page="board" title="Board (⌘B)"><svg class="i"><use href="#i-board"/></svg><span class="lbl">Board</span><span class="tab-count"></span></button>
+        <button class="nav" id="btn-summarize" title="What did this project's sessions do? A short summary of each (⇧⌘S)"><svg class="i"><use href="#i-catchup"/></svg><span class="lbl">Catch up</span></button>
+        <button class="nav" data-page="mcp" title="MCP servers (⌘M)"><svg class="i"><use href="#i-plug"/></svg><span class="lbl">MCP servers</span></button>
+        <button class="nav" id="btn-term" title="New terminal (⌘T)"><svg class="i"><use href="#i-terminal"/></svg><span class="lbl">New terminal</span></button>
+      </nav>
       <nav id="list" aria-label="Sessions" tabindex="0"></nav>
       <div id="marks-bar" hidden>
         <span id="marks-count"></span>
         <span class="spacer"></span>
-        <button id="marks-kill" class="danger">Kill…</button>
-        <button id="marks-clear" title="Clear the selection (Esc)">Clear</button>
+        <button id="marks-kill" class="danger">Close…</button>
+        <button id="marks-clear" title="Clear the selection (Esc)">Clear selection</button>
       </div>
-      <div id="sidebar-buttons">
-        <button id="btn-chat" title="New chat in the selected session's checkout (⌘N: every kind of session)">+ New chat</button>
-        <button id="btn-term" title="New terminal (⌘T)">+ Terminal</button>
-        <button id="btn-mcp" title="MCP servers (⌘M)">MCP</button>
+      <div class="sb-bottom">
+        <button class="ib" id="sb-gear" title="Settings"><svg class="i"><use href="#i-gear"/></svg></button>
+      </div>
+      <div id="settings-pop" hidden>
+        <div class="sp-title">Settings</div>
+        <label class="check"><input type="checkbox" id="set-chat"><span>New Claude sessions open as a chat<small>Off: they open in Claude Code's own terminal view. Saved in ~/.harness/config.json.</small></span></label>
+        <p id="set-error" class="error"></p>
       </div>
     </aside>
     <div id="splitter" title="Drag to make the list wider or narrower · double-click for the default width"></div>
@@ -82,42 +110,34 @@
           <p><button id="empty-chat" class="primary">+ New chat</button> <button id="empty-new">+ New session…</button> <button id="empty-term">+ Terminal</button></p>
         </div>
       </section>
+      <section id="board-page" hidden>
+        <header class="board-head" data-tauri-drag-region>
+          <h1 class="page-title" data-tauri-drag-region>Board</h1>
+          <div id="board-filters" data-tauri-drag-region></div>
+        </header>
+        <div id="board-cols" tabindex="0"></div>
+      </section>
+
+      <!-- PR reviews (M12): my open PRs on GitHub, each reviewed by an agent on request. -->
+      <section id="reviews-page" hidden>
+        <header class="board-head" data-tauri-drag-region>
+          <h1 class="page-title" data-tauri-drag-region>PR reviews</h1>
+          <div id="rv-bar" data-tauri-drag-region>
+            <button id="rv-all" class="primary" title="Review every PR that has no review of its latest commit">Review all</button>
+            <span id="rv-checked"></span>
+            <button id="rv-refresh" title="Check GitHub again">Refresh</button>
+            <span class="spacer" data-tauri-drag-region></span>
+            <span id="rv-login"></span>
+          </div>
+        </header>
+        <div id="rv-msg" hidden></div>
+        <div id="rv-body">
+          <nav id="rv-list" tabindex="0" aria-label="Pull requests"></nav>
+          <section id="rv-detail" aria-label="Review"></section>
+        </div>
+      </section>
     </main>
 
-    <section id="board-page" hidden>
-      <header class="board-head" data-tauri-drag-region>
-        <div class="tabs" role="tablist">
-          <button class="tab" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
-          <button class="tab on" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
-          <button class="tab" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
-        </div>
-        <div id="board-filters" data-tauri-drag-region></div>
-      </header>
-      <div id="board-cols" tabindex="0"></div>
-    </section>
-
-    <!-- PR reviews (M12): my open PRs on GitHub, each reviewed by an agent on request. -->
-    <section id="reviews-page" hidden>
-      <header class="board-head" data-tauri-drag-region>
-        <div class="tabs" role="tablist">
-          <button class="tab" data-tab="sessions" title="Sessions (⌘0)">Sessions</button>
-          <button class="tab" data-tab="board" title="Board (⌘B)">Board <span class="tab-count"></span></button>
-          <button class="tab on" data-tab="reviews" title="PR reviews (⌘P)">Reviews <span class="rv-count"></span></button>
-        </div>
-        <div id="rv-bar" data-tauri-drag-region>
-          <button id="rv-all" class="primary" title="Review every PR that has no review of its latest commit">Review all</button>
-          <span id="rv-checked"></span>
-          <button id="rv-refresh" title="Check GitHub again">Refresh</button>
-          <span class="spacer" data-tauri-drag-region></span>
-          <span id="rv-login"></span>
-        </div>
-      </header>
-      <div id="rv-msg" hidden></div>
-      <div id="rv-body">
-        <nav id="rv-list" tabindex="0" aria-label="Pull requests"></nav>
-        <section id="rv-detail" aria-label="Review"></section>
-      </div>
-    </section>
   </div>
 
   <dialog id="card-dialog">
@@ -204,13 +224,27 @@
   <dialog id="bulk-dialog">
     <form method="dialog">
       <h2 id="bulk-title"></h2>
-      <p class="note">These stop and leave the list. Untick any you want to keep.</p>
+      <div id="bulk-lines" class="lines"></div>
+      <p id="bulk-warning" class="warning"></p>
       <div id="bulk-items"></div>
       <label class="check" id="bulk-wt-row"><input type="checkbox" id="bulk-wt" checked><span>Also delete their worktree folders<small>A worktree with uncommitted changes is kept. Branches are always kept.</small></span></label>
       <p id="bulk-error" class="error"></p>
       <div class="buttons">
         <button type="button" id="bulk-cancel">Cancel</button>
-        <button type="button" id="bulk-ok" class="danger primary">Kill</button>
+        <button type="button" id="bulk-ok" class="danger primary">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="wtdel-dialog">
+    <form method="dialog">
+      <h2 id="wtdel-title"></h2>
+      <div id="wtdel-lines" class="lines"></div>
+      <p id="wtdel-warning" class="warning"></p>
+      <p id="wtdel-error" class="error"></p>
+      <div class="buttons">
+        <button type="button" id="wtdel-cancel">Cancel</button>
+        <button type="button" id="wtdel-ok" class="danger primary">Delete worktree</button>
       </div>
     </form>
   </dialog>

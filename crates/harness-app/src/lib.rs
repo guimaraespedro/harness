@@ -21,5 +21,6 @@ pub mod model;
 pub mod notify;
 pub mod panes;
 pub mod reviews;
+pub mod settings;
 
 pub use app::run;

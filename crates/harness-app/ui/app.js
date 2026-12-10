@@ -30,11 +30,11 @@ const TERM_OPTIONS = {
   // Claude Code and Codex switch on the kitty keyboard protocol when the terminal has it.
   vtExtensions: { kittyKeyboard: true },
   theme: {
-    background: '#0f1115', foreground: '#d8dee6', cursor: '#d8dee6', cursorAccent: '#0f1115',
+    background: '#0d0d0d', foreground: '#e6e6e6', cursor: '#e6e6e6', cursorAccent: '#0d0d0d',
     selectionBackground: '#3a5a8c',
-    black: '#1b1f27', red: '#f85149', green: '#3fb950', yellow: '#d29922', blue: '#58a6ff',
+    black: '#1e1e1e', red: '#f85149', green: '#3fb950', yellow: '#d29922', blue: '#58a6ff',
     magenta: '#bc8cff', cyan: '#39c5cf', white: '#c9d1d9',
-    brightBlack: '#6e7681', brightRed: '#ff7b72', brightGreen: '#56d364', brightYellow: '#e3b341',
+    brightBlack: '#6e6e6e', brightRed: '#ff7b72', brightGreen: '#56d364', brightYellow: '#e3b341',
     brightBlue: '#79c0ff', brightMagenta: '#d2a8ff', brightCyan: '#56d4dd', brightWhite: '#f0f6fc',
   },
 };
@@ -352,7 +352,8 @@ class Pane {
     if (!c.chat) head.querySelector('.pstats').textContent = '';
     this.renderViewButton();
     if (!(renaming?.where === 'header' && renaming.id === c.id)) {
-      const meta = [c.tool, c.model, c.branch && `⎇ ${c.branch}`].filter(Boolean).map(esc).join(' · ');
+      const where = c.place ? placeHtml(c.place) : (c.branch ? esc(`⎇ ${c.branch}`) : '');
+      const meta = [c.tool, c.model].filter(Boolean).map(esc).concat(where ? [where] : []).join(' · ');
       head.querySelector('.ptitle').innerHTML = `<span class="tname">${esc(c.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(c.folder)}</span>`;
     }
     const st = head.querySelector('.pstatus');
@@ -562,8 +563,17 @@ function render(m) {
   if (page === 'reviews') renderReviews();
 }
 
+const icon = (name) => `<svg class="i"><use href="#i-${name}"/></svg>`;
+// "local · main" or "⎇ worktree · fix-login": which checkout a session is in.
+function placeHtml(place) {
+  if (!place) return '';
+  return place.worktree
+    ? `<span class="place wt" title="A git worktree: its own folder and branch">⎇ worktree · ${esc(place.label)}</span>`
+    : `<span class="place local" title="The project's own folder">local · ${esc(place.label)}</span>`;
+}
+
 function rowHtml(r, selected) {
-  const cls = ['row', `state-${r.class}`];
+  const cls = ['row', `state-${r.class}`, `st-${r.class}`];
   if (r.id === selected) cls.push('selected');
   if (r.marked) cls.push('marked');
   const title = `${r.name} · ${r.tool} · ${r.label}${r.branch ? ' · ' + r.branch : ''}`;
@@ -585,6 +595,7 @@ function changesHtml(text) {
 function pastRowHtml(r) {
   const cls = ['row', 'past'];
   if (r.selected) cls.push('selected');
+  if (r.marked) cls.push('marked');
   const title = `${r.name} · ${r.tool} · ended ${r.when}${r.chat ? '' : ' · ran in its terminal'} · click to read it, type to continue it`;
   return `<div class="${cls.join(' ')}" data-past="${esc(r.id)}" title="${esc(title)}">
     <span class="glyph ended">${r.chat ? '✓' : '·'}</span>
@@ -596,12 +607,17 @@ function pastRowHtml(r) {
 function checkoutHtml(c, m) {
   let html = '<div class="co">';
   if (c.head) {
-    const title = `${c.path}${c.dirty ? ' · uncommitted changes' : ''}${c.changes ? ` · ${c.changes} on this branch` : ''}${c.ahead ? ` · ${c.ahead} commit${c.ahead === 1 ? '' : 's'} not pushed` : ''}`;
-    html += `<div class="co-head ${c.open ? 'open' : ''}" data-path="${esc(c.path)}" title="${esc(title)}">
-      <span class="caret">${c.open ? '▾' : '▸'}</span><span class="co-branch">⎇ ${esc(c.label)}</span>${c.dirty ? '<span class="co-dirty">●</span>' : ''}
-      ${changesHtml(c.changes)}${c.ahead ? `<span class="co-ahead">↑${c.ahead}</span>` : ''}
+    const what = c.main ? `The project's own folder, on ${c.label}` : `A git worktree on ${c.label}`;
+    const title = `${what}\n${c.path}${c.dirty ? '\nuncommitted changes' : ''}${c.changes ? `\n${c.changes} on this branch` : ''}${c.ahead ? `\n${c.ahead} commit${c.ahead === 1 ? '' : 's'} not pushed` : ''}`;
+    const name = c.main
+      ? `${icon('local')}<span class="co-kind">local</span><span class="co-sep">·</span><span class="co-branch">${esc(c.label)}</span>`
+      : `${icon('worktree')}<span class="co-branch">${esc(c.label)}</span>`;
+    html += `<div class="co-head ${c.main ? 'main' : 'wt'} ${c.open ? 'open' : ''}" data-path="${esc(c.path)}" data-main="${c.main ? 1 : ''}" title="${esc(title)}">
+      ${name}${c.dirty ? '<span class="co-dirty" title="Uncommitted changes">●</span>' : ''}
+      ${changesHtml(c.changes)}${c.ahead ? `<span class="co-ahead" title="Commits not pushed">↑${c.ahead}</span>` : ''}
       <span class="co-space"></span>${!c.open && c.count ? `<span class="pcount">${c.count}</span>` : ''}
-      <button class="co-new" data-path="${esc(c.path)}" title="New chat in ${esc(c.label)}">+</button></div>`;
+      ${c.delete ? `<button class="ib co-del" data-path="${esc(c.path)}" title="Delete this worktree…">${icon('trash')}</button>` : ''}
+      <button class="ib co-new" data-path="${esc(c.path)}" title="New chat in ${esc(c.main ? 'the project folder' : 'this worktree')}">${icon('plus')}</button></div>`;
   }
   if (c.open || !c.head) {
     // While a past chat is shown, it's the one highlighted.
@@ -626,20 +642,28 @@ function renderList() {
   const m = model;
   if (m.daemon.state === 'starting') { list.innerHTML = '<div class="list-note">Starting…</div>'; return; }
   if (!m.list.projects.length) {
-    list.innerHTML = m.list.total ? '<div class="list-note">No sessions match the filter.</div>' : '';
+    list.innerHTML = m.list.total ? '<div class="list-note">No sessions match the search.</div>' : '';
     return;
   }
   const scroll = list.scrollTop;
+  const sel = m.list.past ? null : m.list.selected;
   let html = '';
+  // What needs me, on top (also listed under its project).
+  if (m.list.needs.length) {
+    html += '<div class="needs"><div class="sec">Needs you</div>';
+    for (const r of m.list.needs) html += rowHtml(r, sel);
+    html += '</div>';
+  }
+  html += `<div class="sec">Projects<span class="spacer"></span><button class="ib sec-add" title="New session in a folder… (⌘N)">${icon('plus')}</button></div>`;
   for (const p of m.list.projects) {
     html += `<div class="project ${p.git ? 'git' : ''}"><div class="project-head" data-root="${esc(p.root)}" title="${esc(p.root)}">
-      <span class="caret">${p.collapsed ? '▸' : '▾'}</span><span class="pname">${esc(p.name)}</span>
+      ${icon('repo')}<span class="pname">${esc(p.name)}</span>
       ${p.waiting ? `<span class="pwait">${p.waiting} waiting</span>` : ''}
       ${p.cleanable ? `<button class="cleanup" data-root="${esc(p.root)}" title="Remove ended and idle sessions">Clean up</button>` : ''}
       ${p.collapsed && p.count ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
     if (!p.collapsed) {
       for (const c of p.checkouts) html += checkoutHtml(c, m);
-      if (p.git) html += `<div class="new-wt" data-root="${esc(p.root)}" title="A new branch and folder for parallel work, with a chat in it">+ New worktree…</div>`;
+      if (p.git) html += `<div class="new-wt" data-root="${esc(p.root)}" title="A new branch and folder for parallel work, with a chat in it">${icon('plus')}New worktree…</div>`;
     }
     html += '</div>';
   }
@@ -659,8 +683,8 @@ function renderPast(force) {
   if (showing) $('empty').hidden = true;
   if (!showing) { if (pastView?.id) { pastView.close(); pastView.id = null; } return; }
   if (!pastView) pastView = new ChatView($('past-chat'), { onSent: () => {} });
-  const meta = [pv.tool, pv.branch && `⎇ ${pv.branch}`].filter(Boolean).map(esc).join(' · ');
-  $('past-title').innerHTML = `<span class="tname">${esc(pv.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(pv.folder)}</span>`;
+  const place = pv.place ? placeHtml(pv.place) : (pv.branch ? esc(`⎇ ${pv.branch}`) : '');
+  $('past-title').innerHTML = `<span class="tname">${esc(pv.name)}</span> <span class="tmeta">· ${esc(pv.tool)}${place ? ' · ' + place : ''}</span><span class="tfolder">${esc(pv.folder)}</span>`;
   $('past-when').textContent = `ended ${pv.when}`;
   // A session that ran in its terminal view continues there; a chat continues by typing.
   $('past-chat').hidden = false;
@@ -682,13 +706,12 @@ function renderMarks() {
   const n = model.list.marked;
   $('marks-bar').hidden = !n;
   $('marks-count').textContent = `${n} selected`;
-  $('marks-kill').textContent = n > 1 ? `Kill ${n}…` : 'Kill…';
+  $('marks-kill').textContent = 'Close…';
 }
-function firstMarked() {
-  for (const p of model?.list.projects || []) {
-    for (const r of [...p.agents, ...p.terminals]) if (r.marked) return r.id;
-  }
-  return null;
+// The selection's sessions (`live`) and / or past chats (`past`): to close or delete.
+async function askMarked(live, past) {
+  const list = await invoke('marked_list', { live, past }).catch(() => null);
+  if (list && (list.items.length || list.past.length)) showBulk(list);
 }
 
 // The banner above the panes (the app's own messages); each pane has one for its session.
@@ -713,6 +736,9 @@ function fillBanner(b, text, buttons = [], error = false) {
 $('list').addEventListener('click', (e) => {
   const clean = e.target.closest('.cleanup');
   if (clean) { askCleanup(clean.dataset.root); return; }
+  if (e.target.closest('.sec-add')) { openNew(); return; }
+  const coDel = e.target.closest('.co-del');
+  if (coDel) { askDeleteWorktree(coDel.dataset.path); return; }
   const coNew = e.target.closest('.co-new');
   if (coNew) { newChat(coNew.dataset.path); return; }
   const coHead = e.target.closest('.co-head');
@@ -722,6 +748,11 @@ $('list').addEventListener('click', (e) => {
   const wt = e.target.closest('.new-wt');
   if (wt) { openWorktree(wt.dataset.root); return; }
   const past = e.target.closest('.row.past');
+  if (past && (e.metaKey || e.shiftKey)) {
+    invoke('mark', { id: past.dataset.past, mode: e.metaKey ? 'toggle' : 'range' });
+    $('list').focus();
+    return;
+  }
   if (past) {
     invoke('open_past', { id: past.dataset.past });
     if (model?.catch_up) invoke('close_catch_up');
@@ -750,14 +781,14 @@ $('list').addEventListener('keydown', (e) => {
   if (e.target !== $('list')) return; // not while renaming
   if ((e.key === 'Backspace' || e.key === 'Delete') && !e.metaKey) {
     e.preventDefault();
-    const id = firstMarked() || model?.list.selected;
-    if (id) askKill(id);
+    if (model?.list.marked > 1) askMarked(true, true);
+    else if (model?.list.selected) askKill(model.list.selected);
   } else if (e.key === 'Escape' && model?.list.marked) {
     e.preventDefault();
     invoke('mark', { mode: 'clear' });
   }
 });
-$('marks-kill').onclick = () => { const id = firstMarked(); if (id) askKill(id); };
+$('marks-kill').onclick = () => askMarked(true, true);
 $('marks-clear').onclick = () => { invoke('mark', { mode: 'clear' }); focusTerm(); };
 $('list').addEventListener('dblclick', (e) => {
   const row = e.target.closest('.row:not(.past)');
@@ -765,9 +796,14 @@ $('list').addEventListener('dblclick', (e) => {
 });
 $('list').addEventListener('contextmenu', (e) => {
   const row = e.target.closest('.row');
-  if (!row || row.classList.contains('past')) return;
+  const co = e.target.closest('.co-head');
+  const head = e.target.closest('.project-head');
+  if (!row && !co && !head) return;
   e.preventDefault();
-  invoke('session_menu', { id: row.dataset.id });
+  if (row?.classList.contains('past')) invoke('past_menu', { id: row.dataset.past });
+  else if (row) invoke('session_menu', { id: row.dataset.id });
+  else if (co) invoke('place_menu', { path: co.dataset.path, project: false });
+  else invoke('place_menu', { path: head.dataset.root, project: true });
 });
 document.addEventListener('contextmenu', (e) => {
   if (!e.target.closest('input, textarea')) e.preventDefault();
@@ -831,7 +867,7 @@ async function askKill(id) {
     if (failed.length) setBanner(failed.join('\n'), [], true);
     return;
   }
-  if (list.items.length > 1) { showBulk(list); return; }
+  if (list.items.length > 1 || list.past.length) { showBulk(list); return; }
   const r = findRow(id) || (model.list.current?.id === id ? model.list.current : null);
   if (!r) return;
   killTarget = id;
@@ -851,12 +887,18 @@ async function doKill(deleteWorktree) {
     focusTerm();
   } catch (e) { $('kill-error').textContent = String(e); }
 }
-// Several at once: marked sessions, or "Clean up". Each can be unticked.
+// Several at once: the selection, "Clean up", or "… here" on a project or checkout.
+// Sessions are closed (agents kept as past chats); past chats are deleted for good. Each can
+// be unticked.
 let bulkDone = false;
 function showBulk(list) {
   bulkDone = false;
   $('bulk-title').textContent = list.title;
-  $('bulk-items').innerHTML = list.items.map((i) => `<label class="check"><input type="checkbox" checked data-id="${esc(i.id)}"><span>${esc(i.name)}<small>${esc(i.detail)}</small>${i.branch ? `<span class="wt">⎇ ${esc(i.branch)}</span>` : ''}</span></label>`).join('');
+  $('bulk-lines').innerHTML = list.lines.map((l) => `<p>${esc(l)}</p>`).join('');
+  $('bulk-warning').textContent = list.warning || '';
+  $('bulk-items').innerHTML =
+    list.items.map((i) => `<label class="check"><input type="checkbox" checked data-id="${esc(i.id)}"><span>${esc(i.name)}<small>${esc(i.detail)}</small>${i.branch ? `<span class="wt">⎇ ${esc(i.branch)}</span>` : ''}</span></label>`).join('') +
+    list.past.map((i) => `<label class="check past"><input type="checkbox" checked data-past="${esc(i.id)}"><span>${esc(i.name)}<small>${esc(i.detail)}</small></span></label>`).join('');
   $('bulk-wt-row').hidden = !list.items.some((i) => i.branch);
   $('bulk-wt').checked = true;
   $('bulk-error').textContent = '';
@@ -864,25 +906,32 @@ function showBulk(list) {
   $('bulk-cancel').textContent = 'Cancel';
   bulkCount();
   $('bulk-dialog').showModal();
-  $('bulk-ok').focus();
+  $('bulk-cancel').focus();
 }
 function bulkIds() {
-  return [...$('bulk-items').querySelectorAll('input:checked')].map((el) => el.dataset.id);
+  return [...$('bulk-items').querySelectorAll('input[data-id]:checked')].map((el) => el.dataset.id);
+}
+function bulkPast() {
+  return [...$('bulk-items').querySelectorAll('input[data-past]:checked')].map((el) => el.dataset.past);
 }
 function bulkCount() {
   const n = bulkIds().length;
-  $('bulk-ok').textContent = n === 1 ? 'Kill 1 session' : `Kill ${n} sessions`;
-  $('bulk-ok').disabled = n === 0;
+  const m = bulkPast().length;
+  const close = n === 1 ? 'Close 1 session' : `Close ${n} sessions`;
+  const del = m === 1 ? '1 past chat' : `${m} past chats`;
+  $('bulk-ok').textContent = n && m ? `${close} and delete ${del}` : m ? `Delete ${del}` : close;
+  $('bulk-ok').disabled = n + m === 0;
 }
 $('bulk-items').addEventListener('change', bulkCount);
 $('bulk-ok').onclick = async () => {
   const ids = bulkIds();
-  if (!ids.length) return;
+  const past = bulkPast();
+  if (!ids.length && !past.length) return;
   $('bulk-ok').disabled = true;
-  $('bulk-ok').textContent = 'Killing…';
+  $('bulk-ok').textContent = ids.length ? 'Closing…' : 'Deleting…';
   let failed;
   try {
-    failed = await invoke('kill_many', { ids, deleteWorktrees: !$('bulk-wt-row').hidden && $('bulk-wt').checked });
+    failed = await invoke('close_many', { ids, past, deleteWorktrees: !$('bulk-wt-row').hidden && $('bulk-wt').checked });
   } catch (e) { failed = [String(e)]; }
   if (!failed.length) { $('bulk-dialog').close(); focusTerm(); return; }
   // Some couldn't go all the way (e.g. a worktree with changes): say which, then Close.
@@ -897,6 +946,45 @@ async function askCleanup(root) {
   const list = await invoke('cleanup_list', { root }).catch(() => null);
   if (list?.items.length) showBulk(list);
 }
+// "Close all / idle and finished / Delete past chats here…" (`what`: all, idle, past).
+async function askHere(path, what) {
+  const list = await invoke('here_list', { path, what }).catch((e) => { setBanner(String(e), [], true); return null; });
+  if (list && (list.items.length || list.past.length)) showBulk(list);
+}
+
+// "Delete worktree…": what will happen (from Rust), then the daemon removes it.
+let wtDelete = null; // { path, force }
+function askDeleteWorktree(path) {
+  const c = (model?.list.projects || []).flatMap((p) => p.checkouts).find((x) => x.path === path);
+  if (!c?.delete) return;
+  const d = c.delete;
+  wtDelete = { path, force: d.force };
+  $('wtdel-title').textContent = d.title;
+  $('wtdel-lines').innerHTML = d.lines.map((l) => `<p>${esc(l)}</p>`).join('');
+  $('wtdel-warning').textContent = d.warning || '';
+  $('wtdel-error').textContent = '';
+  $('wtdel-ok').textContent = d.button;
+  $('wtdel-ok').disabled = false;
+  $('wtdel-dialog').showModal();
+  $('wtdel-cancel').focus();
+}
+$('wtdel-cancel').onclick = () => { $('wtdel-dialog').close(); focusTerm(); };
+$('wtdel-ok').onclick = async () => {
+  if (!wtDelete) return;
+  const label = $('wtdel-ok').textContent;
+  $('wtdel-ok').disabled = true;
+  $('wtdel-ok').textContent = 'Deleting…';
+  try {
+    await invoke('delete_worktree', wtDelete);
+    $('wtdel-dialog').close();
+    wtDelete = null;
+    focusTerm();
+  } catch (e) {
+    $('wtdel-error').textContent = String(e);
+    $('wtdel-ok').disabled = false;
+    $('wtdel-ok').textContent = label;
+  }
+};
 
 $('kill-ok').onclick = () => doKill(false);
 $('kill-worktree').onclick = () => doKill(true);
@@ -1152,7 +1240,7 @@ function renderTabs() {
     el.textContent = b && b.open ? String(b.open) : '';
     el.classList.toggle('review', !!(b && b.review));
   });
-  document.querySelectorAll('.tab[data-tab="board"]').forEach((el) => {
+  document.querySelectorAll('.nav[data-page="board"]').forEach((el) => {
     el.title = b && b.review ? `Board (⌘B) · ${b.review} to review` : 'Board (⌘B)';
   });
   const r = model?.reviews;
@@ -1160,14 +1248,14 @@ function renderTabs() {
     el.textContent = r && r.count ? String(r.count) : '';
     el.classList.toggle('review', !!(r && r.to_review));
   });
-  document.querySelectorAll('.tab[data-tab="reviews"]').forEach((el) => {
+  document.querySelectorAll('.nav[data-page="reviews"]').forEach((el) => {
     el.title = r && r.to_review ? `PR reviews (⌘P) · ${r.to_review} to review` : 'PR reviews (⌘P)';
   });
-  const on = page === 'board' || page === 'reviews' ? page : 'sessions';
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === on));
+  document.querySelectorAll('.nav[data-page]').forEach((t) => t.classList.toggle('on', t.dataset.page === page));
 }
-document.querySelectorAll('.tab').forEach((t) => {
-  t.onclick = () => showPage(['board', 'reviews'].includes(t.dataset.tab) ? t.dataset.tab : 'sessions');
+// A page's button opens it; again, back to the sessions.
+document.querySelectorAll('.nav[data-page]').forEach((t) => {
+  t.onclick = () => showPage(page === t.dataset.page ? 'sessions' : t.dataset.page);
 });
 
 function boardColumns() { return model ? model.board.columns : []; }
@@ -1744,18 +1832,8 @@ $('catchup').addEventListener('keydown', (e) => {
 // rule is in Rust); double-click puts it back. The width is remembered after quitting.
 
 let savedSidebar = null; // what it was dragged to (null: the default)
-let tabsMin = 0;         // the tabs' own width at their narrowest
 let sidebarSeq = 0;
-function minSidebar() {
-  if (!tabsMin) {
-    const t = document.querySelector('.tabs-row .tabs');
-    const before = t.style.width;
-    t.style.width = 'max-content';
-    tabsMin = Math.ceil(t.getBoundingClientRect().width) + 8;
-    t.style.width = before;
-  }
-  return 84 + tabsMin + 16; // the window buttons, the tabs, the right padding
-}
+function minSidebar() { return 230; }
 async function applySidebar(want) {
   const seq = ++sidebarSeq;
   let w;
@@ -1765,7 +1843,6 @@ async function applySidebar(want) {
   if (seq !== sidebarSeq) return null; // a newer one is on its way
   const root = document.documentElement.style;
   root.setProperty('--sidebar-w', `${w}px`);
-  root.setProperty('--tabs-w', `${Math.max(tabsMin, Math.min(270, w - 100))}px`);
   return w;
 }
 let resizing = false;
@@ -1796,14 +1873,53 @@ window.addEventListener('resize', () => applySidebar(savedSidebar));
 invoke('ui_state').then((ui) => {
   savedSidebar = ui.sidebar_width ?? null;
   applySidebar(savedSidebar);
+  setCollapsed(!!ui.sidebar_collapsed, false);
 }).catch(() => applySidebar(null));
+
+// The sidebar folded to its icons (remembered).
+function setCollapsed(on, save = true) {
+  document.body.classList.toggle('sb-collapsed', on);
+  $('sb-toggle').title = on ? 'Show the sidebar' : 'Hide the sidebar';
+  if (save) invoke('set_sidebar_collapsed', { collapsed: on }).catch(() => {});
+  setTimeout(() => { for (const x of panes.values()) x.sendSize(false); }, 0);
+}
+$('sb-toggle').onclick = () => setCollapsed(!document.body.classList.contains('sb-collapsed'));
+
+// Settings (the gear): the one setting the app has.
+$('sb-gear').onclick = async (e) => {
+  e.stopPropagation();
+  const pop = $('settings-pop');
+  if (!pop.hidden) { pop.hidden = true; return; }
+  try { chatInfo = await invoke('chat_info'); } catch (err) { /* keep what we had */ }
+  $('set-chat').checked = chatInfo.default;
+  $('set-error').textContent = '';
+  pop.hidden = false;
+};
+$('set-chat').onchange = async () => {
+  const on = $('set-chat').checked;
+  try {
+    await invoke('set_chat_default', { on });
+    chatInfo.default = on;
+    $('set-error').textContent = '';
+  } catch (e) {
+    $('set-chat').checked = !on;
+    $('set-error').textContent = String(e);
+  }
+};
+document.addEventListener('mousedown', (e) => {
+  const pop = $('settings-pop');
+  if (!pop.hidden && !pop.contains(e.target) && !e.target.closest('#sb-gear')) pop.hidden = true;
+});
+document.addEventListener('keydown', (e) => {
+  const pop = $('settings-pop');
+  if (e.key === 'Escape' && !pop.hidden) { pop.hidden = true; e.stopPropagation(); }
+}, true);
 
 // ---------------------------------------------------------------------------------------
 // Buttons, menus and shortcuts
 
-$('btn-chat').onclick = () => newChat();
+$('sb-new').onclick = () => openNew();
 $('btn-term').onclick = newTerminal;
-$('btn-mcp').onclick = () => showPage(page === 'mcp' ? 'sessions' : 'mcp');
 $('empty-new').onclick = () => openNew();
 $('empty-chat').onclick = () => newChat();
 $('past-close').onclick = () => { invoke('close_past'); };
@@ -1828,7 +1944,10 @@ $('filter').addEventListener('keydown', (e) => {
 const actions = {
   new_session: () => openNew(),
   new_terminal: newTerminal,
-  filter: () => { $('filter').focus(); $('filter').select(); },
+  filter: () => {
+    if (document.body.classList.contains('sb-collapsed')) setCollapsed(false);
+    $('filter').focus(); $('filter').select();
+  },
   mcp: () => showPage('mcp'),
   board: () => showPage(page === 'board' ? 'sessions' : 'board'),
   reviews: () => showPage(page === 'reviews' ? 'sessions' : 'reviews'),
@@ -1856,6 +1975,13 @@ const actions = {
   next: () => invoke('step', { delta: 1 }),
   rename: (id) => { const s = id || model?.list.selected; if (s) { showPage('sessions'); startRename(s); } },
   kill: (id) => { const s = id || model?.list.selected; if (s) askKill(s); },
+  close_marked: () => askMarked(true, false),
+  forget_marked: () => askMarked(false, true),
+  close_here_all: (path) => askHere(path, 'all'),
+  close_here_idle: (path) => askHere(path, 'idle'),
+  forget_here: (path) => askHere(path, 'past'),
+  delete_worktree: (path) => askDeleteWorktree(path),
+  new_chat_here: (path) => newChat(path),
   resume: async (id) => {
     await invoke('select', { id });
     await refreshModel();

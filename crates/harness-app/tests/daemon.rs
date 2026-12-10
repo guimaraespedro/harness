@@ -1223,3 +1223,154 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
+
+/// A git repo in the test's work folder, with one commit.
+fn repo_in(env: &Env) -> PathBuf {
+    let repo = env.work.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    repo
+}
+
+fn new_in(env: &Env, folder: &Path, worktree: Option<&str>) -> SessionInfo {
+    let spec = CreateSpec {
+        tool: "claude".into(),
+        name: None,
+        model: None,
+        prompt: None,
+        folder: folder.display().to_string(),
+        worktree: worktree.is_some(),
+        cols: 100,
+        rows: 30,
+        todo: None,
+        chat: true,
+        branch: worktree.map(String::from),
+    };
+    env.client
+        .create(&new_request(spec, harness_client::client_env()))
+        .unwrap()
+}
+
+/// The list as the app draws it, with the daemon's checkouts and past chats.
+fn app_list(env: &Env, list: &mut ListState) -> harness_app::model::ListView {
+    let sessions = env.client.sessions().unwrap();
+    let roots = list.roots(&sessions);
+    let (projects, past) = env.client.projects(roots).unwrap();
+    list.set_projects(projects, past);
+    list.view(&sessions, now())
+}
+
+#[test]
+fn deleting_a_worktree_from_the_list() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let repo = repo_in(&env);
+    let main = new_in(&env, &repo, None);
+    let s = new_in(&env, &repo, Some("try-it"));
+    let wt = s.cwd.clone();
+    let mut list = ListState::new("");
+    let v = app_list(&env, &mut list);
+    let p = &v.projects[0];
+    assert!(p.checkouts[0].main && p.checkouts[0].delete.is_none());
+    let c = p
+        .checkouts
+        .iter()
+        .find(|c| !c.main)
+        .expect("the worktree is listed");
+    let d = c.delete.as_ref().unwrap();
+    assert_eq!(d.title, "Delete worktree try-it?");
+    assert!(d.lines.iter().any(|l| l.starts_with("1 session running")));
+    // Where each session is.
+    let place = |id: &str| {
+        let sessions = env.client.sessions().unwrap();
+        list.current(sessions.iter().find(|x| x.id == id).unwrap())
+            .place
+            .unwrap()
+    };
+    assert!(!place(&main.id).worktree);
+    assert_eq!(place(&s.id).label, "try-it");
+    assert!(place(&s.id).worktree);
+
+    env.client
+        .delete_checkout(Path::new(&c.path), d.force)
+        .unwrap();
+    assert!(!wt.exists(), "the worktree's folder is gone");
+    let sessions = env.client.sessions().unwrap();
+    assert!(
+        sessions.iter().all(|x| x.id != s.id),
+        "its session is closed"
+    );
+    assert!(sessions.iter().any(|x| x.id == main.id), "the others stay");
+    let v = app_list(&env, &mut list);
+    assert_eq!(v.projects[0].checkouts.len(), 1);
+}
+
+#[test]
+fn closing_several_then_deleting_them_for_good() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let repo = repo_in(&env);
+    let a = new_in(&env, &repo, None);
+    let b = new_in(&env, &repo, None);
+    let keep = new_in(&env, &repo, None);
+    // Each has said something, so they're kept as past chats when closed.
+    for s in [&a, &b, &keep] {
+        env.client
+            .chat_send(&s.id, "hi", Vec::new(), harness_client::client_env())
+            .unwrap();
+    }
+    wait_until("their conversations started", || {
+        env.client
+            .sessions()
+            .unwrap()
+            .iter()
+            .filter(|s| s.native_id.is_some())
+            .count()
+            == 3
+    });
+    let mut list = ListState::new("");
+    app_list(&env, &mut list);
+    list.select(&a.id);
+    list.mark_toggle(&b.id);
+    let sessions = env.client.sessions().unwrap();
+    let k = list.marked_list(&sessions, true, true);
+    let ids: Vec<String> = k.items.iter().map(|i| i.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(env.client.kill_many(&ids, false).is_empty());
+    list.marked.clear();
+
+    // Both are past chats now; delete them for good, from the project's menu.
+    let v = app_list(&env, &mut list);
+    assert!(v.projects[0].checkouts[0].past.iter().any(|p| p.id == a.id));
+    let k = list.here_list(
+        &env.client.sessions().unwrap(),
+        &repo,
+        harness_app::model::Here::Past,
+    );
+    let mut past: Vec<String> = k.past.iter().map(|p| p.id.clone()).collect();
+    past.sort();
+    let mut want = vec![a.id.clone(), b.id.clone()];
+    want.sort();
+    assert_eq!(past, want);
+    assert!(k.lines.iter().any(|l| l.contains("can't be undone")));
+    env.client.forget_chats(past).unwrap();
+    let v = app_list(&env, &mut list);
+    let left: Vec<&str> = v
+        .projects
+        .iter()
+        .flat_map(|p| &p.checkouts)
+        .flat_map(|c| c.past.iter().chain(&c.older))
+        .map(|p| p.id.as_str())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(env
+        .client
+        .sessions()
+        .unwrap()
+        .iter()
+        .any(|s| s.id == keep.id));
+}

@@ -57,7 +57,9 @@ you when it needs you.
 | click a pane, or ⌥⌘ + arrow | choose which pane gets your keys (blue edge) |
 | ✕ on a pane / ⌘W | close the pane (the session keeps running) |
 | **Summarize** (⇧⌘S) / in a header (⌥⌘S) | catch up on the project / one session |
-| **Board** (⌘B), **Reviews** (⌘P), MCP (⌘M) | the board, PR reviews, the MCP servers |
+| **Board** (⌘B), **PR reviews** (⌘P), **MCP servers** (⌘M) in the sidebar | the board, PR reviews, the MCP servers |
+| hover a worktree → trash icon | delete the worktree (its branch is kept) |
+| ⌘/⇧-click several → **Close…**, or right-click a project | close or delete many sessions at once |
 | ⌘1–⌘9, ⌘↑/⌘↓, ⌘F | jump to a session, filter the list |
 | double-click a name / right-click → Kill… | rename / kill |
 | **Clean up** (project header) | remove what has ended or sits idle |

@@ -1151,3 +1151,21 @@ project ("just a tag is ok").
   terminal" instead of a message box; the header button says "Open as terminal" or "Open as
   chat". Each chat view has its own link to the daemon, so closing one of two views of the
   same chat doesn't stop the other's updates.
+
+## After M13: the owner's sidebar requests
+- The app's look follows the owner's reference (a Codex/OpenChamber-style sidebar): black
+  main area, dark-grey sidebar, no tabs or bottom bar. The sidebar holds Search, Pages
+  (PR reviews, Board, Catch up, MCP servers, New terminal), "Needs you" (only when
+  something does) and Projects; a gear opens the one app setting (chat by default), which
+  is written to `config.json` keeping its other keys, with a backup first.
+- A project's main folder reads "local · <branch>" and worktrees show their branch with a
+  worktree icon, so it's clear which is which; the session header says the same.
+- Deleting a worktree removes its folder and closes its sessions (kept as past chats); the
+  branch and its commits are kept. Uncommitted changes are only thrown away after a
+  dialog that says so in red ("Delete and lose changes"). The main folder can't be deleted.
+- Bulk: ⌘/⇧-click several sessions or past chats, or right-click a project or checkout
+  for "close all / close idle and finished / delete past chats here". One confirm lists
+  each one with a checkbox, so some can be unticked; closing keeps them as past chats,
+  deleting past chats can't be undone. Chats that never got a message aren't kept as past
+  chats (nothing to reopen).
+

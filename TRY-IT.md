@@ -52,9 +52,21 @@ This uses your real Claude Code, so each message costs what it normally would.
     Enter: it shows as text with a message line at the bottom. Type a message and press
     Enter. When Claude asks permission, press `1` (allow once), `2` (always) or `3` (deny).
     `Ctrl-]` back to the list.
-12. **Turn it off (optional).** In `~/.harness/config.json`, `"chat": false`
-    makes new Claude sessions in the app start in the terminal view again (the ⌘N dialog
-    also has an **As a chat** checkbox).
+12. **The sidebar.** Everything is in the side pane: Search, Pages (PR reviews, Board,
+    Catch up, MCP servers, New terminal), *Needs you*, then Projects. The icon at the top
+    left folds it away. The main folder reads `local · main`; worktrees show a folder icon
+    and their branch.
+13. **Delete a worktree.** Hover a worktree row and click the trash icon (or right-click →
+    Delete worktree…). The dialog says what happens; with uncommitted changes the button
+    reads *Delete and lose changes*. Afterwards the folder is gone, its chats are past
+    chats, and `git branch` still shows its branch.
+14. **Close many at once.** ⌘-click a few sessions: a bar at the bottom says *3 selected ·
+    Close…*. Or right-click a project → *Close idle and finished here…*. One dialog lists
+    them; untick any you want to keep.
+15. **Turn chats off (optional).** Click the gear at the bottom left and untick *New Claude
+    sessions open as a chat* (or set `"chat": false` in `~/.harness/config.json`): new
+    Claude sessions then start in the terminal view. The ⌘N dialog also has an **As a
+    chat** checkbox.
 
 ## How to try it — M12: PR reviews
 

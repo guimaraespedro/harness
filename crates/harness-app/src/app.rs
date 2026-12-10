@@ -676,6 +676,232 @@ async fn kill_many(
     .await
 }
 
+/// The multi-selection's sessions (`live`) and / or past chats (`past`), to close.
+#[tauri::command]
+fn marked_list(state: St<'_>, live: bool, past: bool) -> crate::model::KillList {
+    let sessions = lock(&state.sessions).clone();
+    let list = lock(&state.list).marked_list(&sessions, live, past);
+    list
+}
+
+/// What "Close all / idle and finished / Delete past chats here…" on a project or a
+/// checkout (`path`) would remove.
+#[tauri::command]
+fn here_list(state: St<'_>, path: String, what: crate::model::Here) -> crate::model::KillList {
+    let sessions = lock(&state.sessions).clone();
+    let list = lock(&state.list).here_list(&sessions, Path::new(&path), what);
+    list
+}
+
+/// Close sessions `ids` (agents are kept as past chats) and delete past chats `past` for
+/// good. Returns what went wrong (`name: why`), if anything; the rest is done.
+#[tauri::command]
+async fn close_many(
+    state: St<'_>,
+    ids: Vec<String>,
+    past: Vec<String>,
+    delete_worktrees: bool,
+) -> Result<Vec<String>, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let names: HashMap<String, String> = lock(&shared.sessions)
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        let client = shared.client()?;
+        let mut failed: Vec<String> = client
+            .kill_many(&ids, delete_worktrees)
+            .into_iter()
+            .map(|(id, why)| format!("{}: {why}", names.get(&id).unwrap_or(&id)))
+            .collect();
+        if !past.is_empty() {
+            if let Err(e) = client.forget_chats(past) {
+                failed.push(format!("deleting the past chats: {e:#}"));
+            }
+        }
+        lock(&shared.list).marked.clear();
+        shared.refresh();
+        Ok(failed)
+    })
+    .await
+}
+
+/// "Delete worktree…": remove the git worktree at `path` (its sessions are closed and kept
+/// as past chats; its branch is kept). `force`: even with uncommitted changes.
+#[tauri::command]
+async fn delete_worktree(state: St<'_>, path: String, force: bool) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let result = shared
+            .client()?
+            .delete_checkout(Path::new(&path), force)
+            .map_err(err);
+        shared.refresh();
+        result
+    })
+    .await
+}
+
+/// The settings popover: new Claude sessions open as a chat (or in the terminal view).
+#[tauri::command]
+fn set_chat_default(state: St<'_>, on: bool) -> Result<(), String> {
+    crate::settings::set_chat(&state.paths.config_file(), on).map_err(err)
+}
+
+/// Remember whether the sidebar is folded to its icons.
+#[tauri::command]
+fn set_sidebar_collapsed(state: St<'_>, collapsed: bool) -> Result<(), String> {
+    let _writing = lock(&state.saved_layout); // one writer of app.json at a time
+    let mut ui = UiState::load(&state.paths.home);
+    ui.sidebar_collapsed = collapsed;
+    ui.save(&state.paths.home).map_err(err)
+}
+
+/// Right-click on a project (`project`: `path` is its root) or a checkout in the list.
+#[tauri::command]
+fn place_menu(
+    app: AppHandle,
+    window: tauri::Window,
+    state: St<'_>,
+    path: String,
+    project: bool,
+) -> Result<(), String> {
+    use crate::model::Here;
+    let sessions = lock(&state.sessions).clone();
+    let (all, idle, past, worktree) = {
+        let mut list = lock(&state.list);
+        let p = Path::new(&path);
+        let all = list.here_list(&sessions, p, Here::All).items.len();
+        let idle = list.here_list(&sessions, p, Here::Idle).items.len();
+        let past = list.here_list(&sessions, p, Here::Past).past.len();
+        let worktree = !project
+            && list
+                .checkouts
+                .values()
+                .flatten()
+                .any(|c| !c.main && c.path == p);
+        (all, idle, past, worktree)
+    };
+    let item = |action: &str, label: String, enabled: bool| {
+        MenuItemBuilder::with_id(format!("ctx|{action}|{path}"), label)
+            .enabled(enabled)
+            .build(&app)
+            .map_err(|e| e.to_string())
+    };
+    let count = |n: usize| {
+        if n > 0 {
+            format!(" ({n})")
+        } else {
+            String::new()
+        }
+    };
+    let mut menu = MenuBuilder::new(&app);
+    if !project {
+        menu = menu
+            .item(&item("new_chat_here", "New Chat Here".into(), true)?)
+            .separator();
+    }
+    menu = menu
+        .item(&item(
+            "close_here_all",
+            format!("Close All Sessions Here…{}", count(all)),
+            all > 0,
+        )?)
+        .item(&item(
+            "close_here_idle",
+            format!("Close Idle and Finished Here…{}", count(idle)),
+            idle > 0,
+        )?)
+        .item(&item(
+            "forget_here",
+            format!("Delete Past Chats Here…{}", count(past)),
+            past > 0,
+        )?);
+    if worktree {
+        menu = menu
+            .separator()
+            .item(&item("delete_worktree", "Delete Worktree…".into(), true)?);
+    }
+    let menu = menu.build().map_err(|e| e.to_string())?;
+    menu.popup(window).map_err(|e| e.to_string())
+}
+
+/// Right-click on a past chat: delete it (or, if it's in a multi-selection, the
+/// selection's menu).
+#[tauri::command]
+fn past_menu(
+    app: AppHandle,
+    window: tauri::Window,
+    state: St<'_>,
+    id: String,
+) -> Result<(), String> {
+    let in_selection = {
+        let list = lock(&state.list);
+        list.marked.len() > 1 && list.marked.contains(&id)
+    };
+    if in_selection {
+        return selection_menu(&app, window, &state, &id);
+    }
+    let menu = MenuBuilder::new(&app)
+        .item(
+            &MenuItemBuilder::with_id(format!("ctx|kill|{id}"), "Delete Past Chat…")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    menu.popup(window).map_err(|e| e.to_string())
+}
+
+/// The menu of a multi-selection: side by side (sessions only), close its sessions,
+/// delete its past chats.
+fn selection_menu(
+    app: &AppHandle,
+    window: tauri::Window,
+    state: &St<'_>,
+    id: &str,
+) -> Result<(), String> {
+    let sessions = lock(&state.sessions).clone();
+    let (live, past) = {
+        let list = lock(&state.list);
+        let live = list
+            .marked
+            .iter()
+            .filter(|m| sessions.iter().any(|s| &s.id == *m))
+            .count();
+        (live, list.marked.len() - live)
+    };
+    let item = |action: &str, label: String| {
+        MenuItemBuilder::with_id(format!("ctx|{action}|{id}"), label)
+            .build(app)
+            .map_err(|e| e.to_string())
+    };
+    let mut menu = MenuBuilder::new(app);
+    if live > 1 && live <= MAX_PANES && past == 0 {
+        menu = menu
+            .item(&item("side_by_side", format!("Open {live} Side by Side"))?)
+            .separator();
+    }
+    if live > 0 {
+        let what = if live == 1 {
+            "1 Session".to_string()
+        } else {
+            format!("{live} Sessions")
+        };
+        menu = menu.item(&item("close_marked", format!("Close {what}…"))?);
+    }
+    if past > 0 {
+        let what = if past == 1 {
+            "1 Past Chat".to_string()
+        } else {
+            format!("{past} Past Chats")
+        };
+        menu = menu.item(&item("forget_marked", format!("Delete {what}…"))?);
+    }
+    let menu = menu.build().map_err(|e| e.to_string())?;
+    menu.popup(window).map_err(|e| e.to_string())
+}
+
 /// ⌘↓ / ⌘↑.
 #[tauri::command]
 fn step(state: St<'_>, delta: i32) {
@@ -984,16 +1210,7 @@ fn session_menu(
     };
     let mut menu = MenuBuilder::new(&app);
     if many > 0 {
-        if many <= MAX_PANES {
-            menu = menu
-                .item(&item("side_by_side", &format!("Open {many} Side by Side"))?)
-                .separator();
-        }
-        let menu = menu
-            .item(&item("kill", &format!("Kill {many} Sessions…"))?)
-            .build()
-            .map_err(|e| e.to_string())?;
-        return menu.popup(window).map_err(|e| e.to_string());
+        return selection_menu(&app, window, &state, &id);
     }
     if !in_pane {
         let beside = MenuItemBuilder::with_id(format!("ctx|beside|{id}"), "Open Beside")
@@ -1795,6 +2012,14 @@ pub fn run() {
             new_chat,
             branches,
             chat_info,
+            marked_list,
+            here_list,
+            close_many,
+            delete_worktree,
+            set_chat_default,
+            set_sidebar_collapsed,
+            place_menu,
+            past_menu,
         ])
         .setup({
             let shared = Arc::clone(&shared);
