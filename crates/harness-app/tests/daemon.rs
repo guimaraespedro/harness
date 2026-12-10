@@ -5,6 +5,7 @@
 
 use harness_app::app::{new_request, CreateSpec};
 use harness_app::bridge::Bridge;
+use harness_app::chat::{AskCard, BoxView, ChatBridge, ChatPatch, HeadView, RowOut};
 use harness_app::model::{board_view, ListState};
 use harness_app::notify;
 use harness_client::Client;
@@ -96,6 +97,7 @@ impl Env {
             rows,
             todo: None,
             chat: false,
+            branch: None,
         };
         self.client
             .create(&new_request(spec, harness_client::client_env()))
@@ -347,6 +349,7 @@ fn named_sessions_and_killing_several() {
         rows: 24,
         todo: None,
         chat: false,
+        branch: None,
     };
     let named = env
         .client
@@ -571,6 +574,7 @@ fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
         rows: 30,
         todo: Some(card.id),
         chat: false,
+        branch: None,
     };
     let s = env
         .client
@@ -608,6 +612,7 @@ fn a_card_started_from_the_app_moves_to_in_progress_then_to_review() {
         rows: 30,
         todo: Some(card.id),
         chat: false,
+        branch: None,
     };
     let err = env
         .client
@@ -633,6 +638,7 @@ fn summaries_panel_from_the_daemon() {
             rows: 30,
             todo: None,
             chat: false,
+            branch: None,
         };
         env.client
             .create(&new_request(spec, harness_client::client_env()))
@@ -932,4 +938,288 @@ fn reviews_tab_from_the_daemon() {
     report = env.client.reviews(false, agent_env).unwrap();
     let d = view(Some(&report), Some("acme/app#1"), now).detail.unwrap();
     assert!(d.posted.is_some(), "{d:?}");
+}
+
+/// A chat view as the page keeps it: the rows by key in order, the cards and the box, from
+/// the patches Rust sends.
+#[derive(Default)]
+struct ChatPage {
+    rows: BTreeMap<String, RowOut>,
+    order: Vec<String>,
+    asks: Vec<AskCard>,
+    composer: Option<BoxView>,
+    head: HeadView,
+    patches: usize,
+}
+
+impl ChatPage {
+    fn apply(&mut self, p: ChatPatch) {
+        if p.reset {
+            self.rows.clear();
+        }
+        for r in p.rows {
+            self.rows.insert(r.row.key().to_string(), r);
+        }
+        if let Some(o) = p.order {
+            self.rows.retain(|k, _| o.contains(k));
+            self.order = o;
+        }
+        self.asks = p.asks;
+        self.composer = Some(p.composer);
+        self.head = p.head;
+        self.patches += 1;
+    }
+
+    fn shown(&self) -> Vec<serde_json::Value> {
+        self.order
+            .iter()
+            .filter_map(|k| self.rows.get(k))
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect()
+    }
+}
+
+struct ChatWindow {
+    page: Arc<Mutex<ChatPage>>,
+    _bridge: Option<ChatBridge>,
+}
+
+impl ChatWindow {
+    fn open(env: &Env, id: &str) -> Self {
+        let page = Arc::new(Mutex::new(ChatPage::default()));
+        let p = Arc::clone(&page);
+        let bridge = ChatBridge::open(
+            &env.client,
+            id,
+            move |patch| p.lock().unwrap().apply(patch),
+            || {},
+        )
+        .unwrap();
+        Self {
+            page,
+            _bridge: bridge,
+        }
+    }
+
+    fn wait(&self, what: &str, f: impl Fn(&ChatPage) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if f(&self.page.lock().unwrap()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let p = self.page.lock().unwrap();
+        panic!(
+            "timed out waiting for {what}:\n{:#?}\n{:#?}",
+            p.shown(),
+            p.asks
+        );
+    }
+
+    fn has(&self, f: impl Fn(&serde_json::Value) -> bool) -> bool {
+        self.page.lock().unwrap().shown().iter().any(f)
+    }
+}
+
+fn answer_html_has(text: &'static str) -> impl Fn(&ChatPage) -> bool {
+    move |p| {
+        p.shown().iter().any(|r| {
+            r["type"] == "answer"
+                && r["streaming"] == false
+                && r["html"].as_str().is_some_and(|h| h.contains(text))
+        })
+    }
+}
+
+#[test]
+fn a_chat_in_a_new_worktree_from_the_app_then_a_past_chat() {
+    let env = Env::new();
+    env.client.connect_or_start().unwrap();
+    let repo = env.work.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    // "+ New worktree…" → fix-login, as a chat.
+    let spec = CreateSpec {
+        tool: "claude".into(),
+        name: None,
+        model: None,
+        prompt: None,
+        folder: repo.display().to_string(),
+        worktree: true,
+        cols: 100,
+        rows: 30,
+        todo: None,
+        chat: true,
+        branch: Some("fix-login".into()),
+    };
+    let s = env
+        .client
+        .create(&new_request(spec, harness_client::client_env()))
+        .unwrap();
+    assert!(s.chat, "{s:?}");
+    assert_eq!(s.worktree.as_ref().unwrap().branch, "fix-login");
+    let w = ChatWindow::open(&env, &s.id);
+    w.wait("the first patch", |p| p.patches > 0);
+    assert!(
+        w.page
+            .lock()
+            .unwrap()
+            .composer
+            .as_ref()
+            .unwrap()
+            .placeholder
+            .len()
+            > 3
+    );
+
+    // Markdown comes as safe HTML.
+    env.client
+        .chat_send(
+            &s.id,
+            "**bold** <script>x</script>",
+            Vec::new(),
+            harness_client::client_env(),
+        )
+        .unwrap();
+    w.wait("the answer", answer_html_has("<strong>bold</strong>"));
+    assert!(!w.has(|r| r["html"].as_str().is_some_and(|h| h.contains("<script"))));
+    assert!(w.has(|r| r["type"] == "user" && r["text"] == "**bold** <script>x</script>"));
+
+    // An edit asks first: a permission card; allowed, the edit is a line with its diff.
+    env.client
+        .chat_send(
+            &s.id,
+            "edit a.txt",
+            Vec::new(),
+            harness_client::client_env(),
+        )
+        .unwrap();
+    w.wait("the permission card", |p| {
+        p.asks
+            .iter()
+            .any(|a| a.view.title == "Claude wants to edit a.txt")
+    });
+    let ask = w.page.lock().unwrap().asks[0].view.id.clone();
+    env.client
+        .chat_answer(&s.id, &ask, harness_core::chat::ChatAnswer::Allow)
+        .unwrap();
+    w.wait("the edit's line", |p| {
+        p.asks.is_empty()
+            && p.shown().iter().any(|r| {
+                r["type"] == "tool"
+                    && r["tool"]["verb"] == "Edit"
+                    && r["tool"]["state"] == "ok"
+                    && r["tool"]["detail"]["type"] == "diff"
+            })
+    });
+
+    // A question card, answered with one of its choices.
+    env.client
+        .chat_send(&s.id, "ask", Vec::new(), harness_client::client_env())
+        .unwrap();
+    w.wait("the question card", |p| {
+        p.asks.iter().any(|a| {
+            a.view
+                .questions
+                .first()
+                .is_some_and(|q| q.question == "Which color?")
+        })
+    });
+    let ask = w.page.lock().unwrap().asks[0].view.id.clone();
+    let mut answers = BTreeMap::new();
+    answers.insert("Which color?".to_string(), "Blue".to_string());
+    env.client
+        .chat_answer(
+            &s.id,
+            &ask,
+            harness_core::chat::ChatAnswer::Answers { answers },
+        )
+        .unwrap();
+    w.wait("no card", |p| p.asks.is_empty() && !p.head.working);
+
+    // The list: the worktree is a checkout of the project with its changes and the chat.
+    let sessions = env.client.sessions().unwrap();
+    let mut list = ListState::new("/nonexistent-home");
+    let roots = list.roots(&sessions);
+    assert_eq!(roots, std::slice::from_ref(&repo));
+    let (projects, past) = env.client.projects(roots.clone()).unwrap();
+    list.set_projects(projects, past);
+    let v = list.view(&sessions, now());
+    let p = &v.projects[0];
+    assert!(p.git);
+    let labels: Vec<&str> = p.checkouts.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["main", "fix-login"]);
+    let wt = &p.checkouts[1];
+    assert_eq!(wt.agents[0].id, s.id);
+    assert!(wt.agents[0].chat);
+    assert_eq!(wt.changes, "+1 −2");
+    assert_eq!(v.chat_folder, wt.path, "{v:#?}");
+
+    // Killed: it's a past chat under that worktree, and its history can be read.
+    drop(w);
+    env.client.kill(&s.id, false).unwrap();
+    let sessions = env.client.sessions().unwrap();
+    assert!(sessions.is_empty());
+    let (projects, past) = env.client.projects(roots).unwrap();
+    list.set_projects(projects, past);
+    let v = list.view(&sessions, now());
+    let wt = &v.projects[0].checkouts[1];
+    assert_eq!(wt.label, "fix-login");
+    assert_eq!(wt.past.len(), 1, "{v:#?}");
+    assert_eq!(wt.past[0].id, s.id);
+    list.open_past(&s.id);
+    assert_eq!(
+        list.view(&sessions, now()).past.unwrap().branch.as_deref(),
+        Some("fix-login")
+    );
+    let page = Arc::new(Mutex::new(ChatPage::default()));
+    let p2 = Arc::clone(&page);
+    let bridge = ChatBridge::open(
+        &env.client,
+        &s.id,
+        move |p| p2.lock().unwrap().apply(p),
+        || {},
+    )
+    .unwrap();
+    assert!(bridge.is_none(), "a past chat isn't followed");
+    {
+        let page = page.lock().unwrap();
+        assert!(page.shown().iter().any(|r| r["html"]
+            .as_str()
+            .is_some_and(|h| h.contains("<strong>bold</strong>"))));
+        assert_eq!(
+            page.composer.as_ref().unwrap().placeholder,
+            "Type to continue this chat…"
+        );
+    }
+
+    // Typing into it continues it: back in the list, and the answer arrives.
+    env.client
+        .chat_send(&s.id, "again", Vec::new(), harness_client::client_env())
+        .unwrap();
+    wait_until("the chat back in the list", || {
+        env.client.sessions().unwrap().iter().any(|x| x.id == s.id)
+    });
+    let sessions = env.client.sessions().unwrap();
+    let v = list.view(&sessions, now());
+    assert!(v.past.is_none());
+    assert_eq!(v.selected.as_deref(), Some(s.id.as_str()));
+    let w = ChatWindow::open(&env, &s.id);
+    w.wait("the answer after reopening", answer_html_has("echo: again"));
+    assert!(w.has(|r| r["html"]
+        .as_str()
+        .is_some_and(|h| h.contains("<strong>bold</strong>"))));
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }

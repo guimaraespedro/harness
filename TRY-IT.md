@@ -3,6 +3,59 @@
 Step-by-step checks for each milestone, newest first. For an overview of what harness does,
 see [README.md](README.md).
 
+## How to try it — M13: real chat
+
+**Before you start (once):** update the command line and the app (this stops the
+background process; running sessions stay listed and can be resumed).
+
+```sh
+harness daemon --stop
+cargo install --path crates/harness
+scripts/build-app.sh --install
+```
+
+This uses your real Claude Code, so each message costs what it normally would.
+
+1. **The list.** Open the app. Your `hevy` project now opens like a dropdown: the main
+   folder first, then each worktree, with its branch, `+added −removed` lines, `↑` for
+   commits not pushed yet and a dot when it has uncommitted changes. Sessions sit under the
+   checkout they run in.
+2. **A chat in a new worktree.** Click **+ New worktree…** under `hevy`, type a branch name
+   (say `try-chat`), press Enter. A new chat opens in that worktree with the cursor in the
+   box at the bottom.
+3. **Ask something.** Type `what does this repo do? keep it short` and press Enter. The
+   answer appears word by word, formatted (headings, lists, code blocks with a Copy
+   button). The header shows the model, `context 12k / 200k (6%)` and the cost so far.
+4. **Edits and commands.** Ask `add a line "hello" at the end of README.md, then run git
+   status`. A card asks **Claude wants to edit README.md** with the change shown in
+   red/green: click **Allow once**. Then a card for the command: click **Always allow**.
+   Each file read, edit and command shows as one line; click the edit line to see its diff,
+   click the command line to see its output. In the list, the worktree now shows `+1 −0`.
+5. **A question.** Ask `ask me with your question tool which colour I like: red or blue`.
+   A card with buttons appears; click one. Claude carries on with your answer.
+6. **Queue and Stop.** Ask for something long (`explain every file in src/, one by one`).
+   While it works, type `then summarize in one line` and press Enter: it shows above the
+   box as *queued*. Click **Stop**: Claude stops, and your queued text comes back into the
+   box, unsent.
+7. **The box.** Type `@` and a few letters: pick a file. Type `/` at the start: Claude's
+   commands are listed. Paste a screenshot (⌘V): it shows as a chip, sent with your
+   message. Below the box, change the model or the mode (*Ask before edits*, *Accept
+   edits*, *Plan*).
+8. **Open as terminal.** With Claude idle, click **Open as terminal** in the header: the
+   same conversation in Claude's own screen. Click **Open as chat** to come back; a line in
+   the chat says where you switched.
+9. **Past chats.** Right-click the chat → Kill…. It's still listed under its worktree, in
+   grey with its date, as a past chat. Click it: the whole conversation is there. Type a
+   message: it continues the same conversation and is live again.
+10. **Side by side.** Drag another session next to the chat: both work in their panes.
+11. **The terminal dashboard.** In a terminal run `harness`, select the chat and press
+    Enter: it shows as text with a message line at the bottom. Type a message and press
+    Enter. When Claude asks permission, press `1` (allow once), `2` (always) or `3` (deny).
+    `Ctrl-]` back to the list.
+12. **Turn it off (optional).** In `~/.harness/config.json`, `"chat": false`
+    makes new Claude sessions in the app start in the terminal view again (the ⌘N dialog
+    also has an **As a chat** checkbox).
+
 ## How to try it — M12: PR reviews
 
 **Before you start (once):** update the command line and the app (this stops the

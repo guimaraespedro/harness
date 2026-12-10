@@ -3,12 +3,15 @@
 
 use crate::bridge::Bridge;
 use crate::catchup::{panel_view, Panel, PanelView, UiState};
+use crate::chat::{ChatBridge, ChatPatch};
 use crate::env::{agent_env, fallback_env, login_shell_env, mac_locale, user_shell};
+use crate::files::FileCache;
 use crate::model::{board_view, BoardView, ListState, ListView};
 use crate::notify::{self, Notifier};
 use crate::panes::{self, Axis, Dir, Layout, PanesView, MAX_PANES};
 use crate::reviews::ReviewsView;
 use harness_client::{client_env, Client};
+use harness_core::chat::{ChatAnswer, ChatImage};
 use harness_core::config::Settings;
 use harness_core::paths::Paths;
 use harness_core::review::ReviewsReport;
@@ -36,6 +39,8 @@ const MCP_POLL: Duration = Duration::from_secs(2);
 const REVIEWS_POLL: Duration = Duration::from_secs(2);
 /// … and while it isn't (for the tab's badge).
 const REVIEWS_POLL_IDLE: Duration = Duration::from_secs(15);
+/// How often the projects' checkouts (+/−, ↑) and the past chats are fetched.
+const PROJECTS_POLL: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -93,6 +98,15 @@ pub struct Shared {
     loaded: AtomicBool,
     /// The live attach stream of each session shown in a pane.
     bridges: Mutex<HashMap<String, Bridge>>,
+    /// The chats being followed (M13), by the view showing them (a pane's or the past
+    /// chat's): two views can show the same chat, and closing one mustn't stop the other.
+    /// The value is the session id and its link.
+    chats: Mutex<HashMap<String, (String, ChatBridge)>>,
+    /// The latest open (or close) per view, so a slow open that's been overtaken is
+    /// dropped.
+    chat_gens: Mutex<HashMap<String, u64>>,
+    /// Files per folder, for `@` in the chat box.
+    files: FileCache,
     /// The latest attach (or detach) per session, so a slow attach that's been overtaken
     /// is dropped.
     gens: Mutex<HashMap<String, u64>>,
@@ -128,6 +142,9 @@ impl Shared {
             layout: Mutex::new(layout),
             loaded: AtomicBool::new(false),
             bridges: Mutex::new(HashMap::new()),
+            chats: Mutex::new(HashMap::new()),
+            chat_gens: Mutex::new(HashMap::new()),
+            files: FileCache::default(),
             gens: Mutex::new(HashMap::new()),
             attach_gen: AtomicU64::new(0),
             last_model: Mutex::new(None),
@@ -166,9 +183,11 @@ impl Shared {
             .unwrap_or(false)
     }
 
-    /// The sessions shown in the app's panes.
+    /// The sessions shown in the app's panes (terminals and chats).
     fn viewed(&self) -> Vec<String> {
-        lock(&self.bridges).keys().cloned().collect()
+        let mut ids: Vec<String> = lock(&self.bridges).keys().cloned().collect();
+        ids.extend(lock(&self.chats).values().map(|(id, _)| id.clone()));
+        ids
     }
 
     pub fn model(&self) -> Model {
@@ -291,8 +310,19 @@ impl Shared {
     fn refresh(&self) {
         if let Ok(client) = self.client() {
             self.poll_once(&client, false);
+            self.fetch_projects(&client);
         }
         self.publish();
+    }
+
+    /// The projects' checkouts and the past chats.
+    fn fetch_projects(&self, client: &Client) {
+        let sessions = lock(&self.sessions).clone();
+        let roots = lock(&self.list).roots(&sessions);
+        match client.projects(roots) {
+            Ok((projects, past)) => lock(&self.list).set_projects(projects, past),
+            Err(e) => tracing::debug!("fetching the projects: {e:#}"),
+        }
     }
 
     fn poke(&self) {
@@ -342,12 +372,19 @@ impl Shared {
     fn poller(self: Arc<Self>) {
         let mut last_mcp: Option<Instant> = None;
         let mut last_reviews: Option<Instant> = None;
+        let mut last_projects: Option<Instant> = None;
         loop {
             if let Ok(client) = self.client() {
                 let due = last_mcp.is_none_or(|t| t.elapsed() >= MCP_POLL);
                 self.poll_once(&client, due);
                 if due {
                     last_mcp = Some(Instant::now());
+                }
+                if last_projects.is_none_or(|t| t.elapsed() >= PROJECTS_POLL)
+                    && self.loaded.load(Ordering::SeqCst)
+                {
+                    self.fetch_projects(&client);
+                    last_projects = Some(Instant::now());
                 }
                 let every = if self.reviews_open.load(Ordering::SeqCst) {
                     REVIEWS_POLL
@@ -443,6 +480,25 @@ impl Shared {
             let _ = app.emit("attach-ended", id);
         }
         self.poke();
+    }
+
+    /// The chat link of `view` ended by itself (the daemon went away): the page opens it
+    /// again.
+    fn chat_ended(&self, view: &str, gen: u64) {
+        if lock(&self.chat_gens).get(view) != Some(&gen) {
+            return;
+        }
+        lock(&self.chats).remove(view);
+        if let Some(app) = lock(&self.app).clone() {
+            let _ = app.emit("chat-ended", view);
+        }
+        self.poke();
+    }
+
+    fn next_chat_gen(&self, view: &str) -> u64 {
+        let gen = self.attach_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.chat_gens).insert(view.to_string(), gen);
+        gen
     }
 
     /// A new attach (or detach) of session `id`: what overtakes any older one.
@@ -779,6 +835,9 @@ pub struct CreateSpec {
     /// Run it as a chat (M13).
     #[serde(default)]
     pub chat: bool,
+    /// The worktree's branch (new, or an existing one to check out); `None`: made up.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// The `Request::New` for a session started from the app.
@@ -796,9 +855,13 @@ pub fn new_request(spec: CreateSpec, env: BTreeMap<String, String>) -> Request {
         cols: spec.cols.max(2),
         rows: spec.rows.max(1),
         worktree: spec.worktree,
-        branch: None,
+        branch: if spec.worktree {
+            clean(spec.branch)
+        } else {
+            None
+        },
         todo: spec.todo,
-        chat: spec.chat,
+        chat: spec.chat && !terminal,
     }
 }
 
@@ -834,6 +897,7 @@ async fn new_terminal(state: St<'_>, cols: u16, rows: u16) -> Result<String, Str
             rows,
             todo: None,
             chat: false,
+            branch: None,
         },
     )
     .await
@@ -940,7 +1004,7 @@ fn session_menu(
     } else if panes > 1 {
         menu = menu.item(&item("close_pane", "Close Pane")?).separator();
     }
-    if !s.is_running() {
+    if !s.is_running() && !s.chat {
         menu = menu.item(&item(
             "resume",
             if s.is_terminal() { "Restart" } else { "Resume" },
@@ -1014,6 +1078,275 @@ async fn summarize_again(state: St<'_>) -> Result<(), String> {
 fn close_catch_up(state: St<'_>) {
     *lock(&state.panel) = None;
     state.publish();
+}
+
+// ---------------------------------------------------------------------------------------
+// Chats (M13)
+
+/// Follow chat `id` in `view` (a name the page gives each place that shows a chat):
+/// everything so far, then every change, as patches on `output`. A past chat gets one
+/// patch (it isn't followed until something is typed into it).
+#[tauri::command]
+async fn chat_open(
+    state: St<'_>,
+    id: String,
+    view: String,
+    output: Channel<ChatPatch>,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    let gen = shared.next_chat_gen(&view);
+    lock(&shared.chats).remove(&view);
+    blocking(move || {
+        let client = shared.client()?;
+        let ended = Arc::clone(&shared);
+        let ended_view = view.clone();
+        let bridge = ChatBridge::open(
+            &client,
+            &id,
+            move |patch| {
+                let _ = output.send(patch);
+            },
+            move || ended.chat_ended(&ended_view, gen),
+        )
+        .map_err(err)?;
+        if lock(&shared.chat_gens).get(&view) != Some(&gen) {
+            return Err("superseded".into());
+        }
+        if let Some(b) = bridge {
+            lock(&shared.chats).insert(view, (id, b));
+        }
+        shared.poke();
+        Ok(())
+    })
+    .await
+}
+
+/// Stop following the chat in `view` (it shows something else, or closed).
+#[tauri::command]
+fn chat_close(state: St<'_>, view: String) {
+    state.next_chat_gen(&view);
+    lock(&state.chats).remove(&view);
+    state.poke();
+}
+
+/// Send a message (a past chat, or one that isn't running, is continued first).
+#[tauri::command]
+async fn chat_send(
+    state: St<'_>,
+    id: String,
+    text: String,
+    images: Vec<ChatImage>,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let res = shared
+            .client()?
+            .chat_send(&id, &text, images, shared.agent_env())
+            .map_err(err);
+        shared.refresh();
+        res
+    })
+    .await
+}
+
+/// Answer a question card.
+#[tauri::command]
+async fn chat_answer(
+    state: St<'_>,
+    id: String,
+    ask: String,
+    answer: ChatAnswer,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.client()?.chat_answer(&id, &ask, answer).map_err(err)).await
+}
+
+/// Stop: the current step ends; the messages that were waiting come back (for the box).
+#[tauri::command]
+async fn chat_stop(state: St<'_>, id: String) -> Result<Vec<String>, String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.client()?.chat_stop(&id).map_err(err)).await
+}
+
+/// × on a queued message: it comes back (for the box).
+#[tauri::command]
+async fn chat_unqueue(state: St<'_>, id: String, n: u64) -> Result<Vec<String>, String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.client()?.chat_unqueue(&id, n).map_err(err)).await
+}
+
+/// The model or permission mode picked under the box.
+#[tauri::command]
+async fn chat_set(
+    state: St<'_>,
+    id: String,
+    model: Option<String>,
+    mode: Option<String>,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.client()?.chat_set(&id, model, mode).map_err(err)).await
+}
+
+/// `@` in the box: the files of `cwd` that match `query`, best first.
+#[tauri::command]
+async fn chat_files(state: St<'_>, cwd: String, query: String) -> Result<Vec<String>, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let files = shared.files.get(Path::new(&cwd));
+        Ok(crate::files::find(&files, &query, 30))
+    })
+    .await
+}
+
+/// "Open as terminal" (`chat` false) / "Open as chat" (`chat` true): the same conversation
+/// continued in the other view.
+#[tauri::command]
+async fn switch_view(
+    state: St<'_>,
+    id: String,
+    chat: bool,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let res = shared
+            .client()?
+            .switch_view(&id, chat, shared.agent_env(), (cols.max(2), rows.max(1)))
+            .map(|_| ())
+            .map_err(err);
+        shared.refresh();
+        res
+    })
+    .await
+}
+
+/// Show past chat `id` (read-only until something is typed into it).
+#[tauri::command]
+fn open_past(state: St<'_>, id: String) {
+    lock(&state.list).open_past(&id);
+    state.publish();
+}
+
+/// Leave the past chat that's shown (back to the panes).
+#[tauri::command]
+fn close_past(state: St<'_>) {
+    lock(&state.list).past_open = None;
+    state.publish();
+}
+
+/// Continue a past session that ran in its terminal view, in its terminal view.
+#[tauri::command]
+async fn reopen(state: St<'_>, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let s = shared
+            .client()?
+            .reopen(&id, shared.agent_env(), (cols.max(2), rows.max(1)))
+            .map_err(err)?;
+        lock(&shared.list).select(&s.id);
+        shared.refresh();
+        Ok(())
+    })
+    .await
+}
+
+/// Open or close a checkout in the list.
+#[tauri::command]
+fn toggle_checkout(state: St<'_>, path: String) {
+    let sessions = lock(&state.sessions).clone();
+    lock(&state.list).toggle_checkout(&sessions, Path::new(&path));
+    state.publish();
+}
+
+/// Show or hide a checkout's past chats over 30 days old.
+#[tauri::command]
+fn toggle_older(state: St<'_>, path: String) {
+    lock(&state.list).toggle_older(Path::new(&path));
+    state.publish();
+}
+
+/// "+ New chat" (in `folder`) and "+ New worktree…" (`worktree`, on `branch`). Returns its
+/// id.
+#[tauri::command]
+async fn new_chat(
+    state: St<'_>,
+    folder: String,
+    worktree: bool,
+    branch: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let client = shared.client()?;
+        let tools = client.tools().map_err(err)?;
+        let tool = crate::model::CHAT_TOOLS
+            .iter()
+            .find(|t| tools.iter().any(|x| x == *t))
+            .ok_or_else(|| "No tool that can chat is set up (Claude Code).".to_string())?;
+        let spec = CreateSpec {
+            tool: tool.to_string(),
+            name: None,
+            model: None,
+            prompt: None,
+            folder,
+            worktree,
+            cols,
+            rows,
+            todo: None,
+            chat: true,
+            branch,
+        };
+        let s = client
+            .create(&new_request(spec, shared.agent_env()))
+            .map_err(err)?;
+        lock(&shared.list).select(&s.id);
+        shared.refresh();
+        Ok(s.id)
+    })
+    .await
+}
+
+/// The branches of the repo at `root`, most recently used first (for "+ New worktree…").
+#[tauri::command]
+async fn branches(root: String) -> Result<Vec<String>, String> {
+    blocking(move || {
+        let out = std::process::Command::new("git")
+            .args([
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                "--count=200",
+                "refs/heads",
+            ])
+            .current_dir(expand_tilde(&root))
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .filter(|l| !l.is_empty())
+            .collect())
+    })
+    .await
+}
+
+/// For the ⌘N dialog's "As a chat" box.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatInfo {
+    /// New sessions of tools that can chat start as chats (the `chat` setting).
+    pub default: bool,
+    /// The tools that can.
+    pub tools: Vec<&'static str>,
+}
+
+#[tauri::command]
+fn chat_info(state: St<'_>) -> ChatInfo {
+    ChatInfo {
+        default: Settings::load_or_default(&state.paths.config_file()).chat,
+        tools: crate::model::CHAT_TOOLS.to_vec(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1266,7 +1599,7 @@ fn set_sidebar_width(state: St<'_>, width: Option<f64>) -> Result<(), String> {
 
 #[tauri::command]
 fn open_url(url: String) {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
         let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     }
 }
@@ -1445,6 +1778,23 @@ pub fn run() {
             review_discuss,
             review_post_text,
             review_post,
+            chat_open,
+            chat_close,
+            chat_send,
+            chat_answer,
+            chat_stop,
+            chat_unqueue,
+            chat_set,
+            chat_files,
+            switch_view,
+            open_past,
+            close_past,
+            reopen,
+            toggle_checkout,
+            toggle_older,
+            new_chat,
+            branches,
+            chat_info,
         ])
         .setup({
             let shared = Arc::clone(&shared);
@@ -1520,6 +1870,7 @@ pub fn run() {
         RunEvent::Exit => {
             // Detach (the daemon keeps every session running).
             lock(&shared.bridges).clear();
+            lock(&shared.chats).clear();
             set_badge(handle, 0);
         }
         _ => {}

@@ -25,9 +25,14 @@ harness app    # the Mac app
 Both show the same sessions, live. Start one, give it a prompt, walk away; harness tells
 you when it needs you.
 
+- **Chat:** Claude Code sessions in the app are a real chat: answers as formatted text,
+  each file read, edit and command as one line you can open (edits show the diff), and
+  permission questions as buttons. **Open as terminal** when you need Claude's own screen.
 - **Status:** `!` waiting for you · `●` running · `◐` done, not seen yet · `○` idle.
   Sessions waiting for you are listed first, and you get a notification.
-- **Projects:** sessions are grouped by repository.
+- **Projects:** sessions are grouped by repository; in the app each repository opens into
+  its checkouts (main folder and worktrees) with their changes, live sessions and past
+  chats you can reopen and continue.
 - **Restarts:** after a reboot, sessions stay listed; open one to resume it where it left
   off.
 - **Worktrees:** start a session "in a new worktree" so several agents can edit the same

@@ -1110,8 +1110,44 @@ project ("just a tag is ok").
   with the CLI's own resume. Older than 30 days fold under "Older"; nothing is deleted.
 - Worktrees are listed from `git worktree list`, so ones made outside harness show too; a
   worktree whose folder is gone isn't listed and its past chats show under the main folder.
-- Markdown in the app: a small renderer and a sanitizer vendored as files (like xterm.js),
-  since the agent's text is untrusted and there's no npm build.
+- Markdown in the app: rendered in the app's Rust side with `pulldown-cmark` (no npm build,
+  logic in Rust where it's tested), raw HTML in the agent's text shown as text and only
+  http/https/mailto links kept, since that text is untrusted.
 - Not copied from OpenChamber: multi-model runs, scheduled tasks, file browser, git panel,
   mobile/web access (nothing listens on the network). The terminal dashboard gets a plain
   text version of the chat; the worktree list and past chats are app-only for now.
+
+## M13 built: how the chat works
+- Claude Code runs as `claude -p --input-format stream-json --output-format stream-json
+  --verbose --include-partial-messages --permission-prompt-tool stdio` (plus `--resume`
+  and `--model`). Checked against Claude Code 2.1: permission, question and plan requests
+  come as `can_use_tool` control requests on stdout and are answered on stdin; Stop is its
+  `interrupt` request; model and mode changes are `set_model` / `set_permission_mode`.
+- "Always allow" passes Claude's own rule suggestions back with their destination set to
+  `session`, so nothing is written to its settings files; when Claude offers none, harness
+  remembers the exact tool + input and answers it itself.
+- Cost in the header: Claude reports a running total per process, so the chat adds up the
+  totals of earlier runs (resumes, restarts) and shows the sum. Context use is the input +
+  cache + output tokens of the last answer, out of the window the result reports.
+- A message sent while Claude works waits in a queue (shown above the box) and goes in when
+  the step ends. Stop interrupts the step and gives queued messages back to the box rather
+  than sending them, so stopping really stops.
+- The conversation is kept by harness (`~/.harness/chats/<id>.json`), shown again after a
+  restart or a resume. Past terminal-view sessions show the tool's own record instead.
+- Switching between chat and terminal view kills and resumes the same conversation; it is
+  refused while Claude is working. A note in the chat says where the gap is.
+- +/− lines are what `git diff` counts against the last commit (main folder) or against
+  where the worktree branched off; new untracked files aren't counted (they still mark the
+  checkout as changed). ↑ is commits not on any remote (in a worktree with no remote: since
+  it branched off). Checked at most every 4 seconds, without taking git's locks.
+- The terminal dashboard's own New Session dialog still starts terminal-view sessions (the
+  chat-by-default setting is for the app and for Discuss in reviews); a chat started in the
+  app shows in the dashboard as text with a message line, and `1`/`2`/`3` answer its
+  questions.
+- `harness daemon --stop` now waits until the old daemon has exited, so a command right
+  after it starts a fresh one instead of racing the old one.
+- In the app: only `claude` is offered as a chat; a checkout with past chats from the last
+  30 days starts unfolded; a past session that ran in its terminal view offers "Continue in
+  terminal" instead of a message box; the header button says "Open as terminal" or "Open as
+  chat". Each chat view has its own link to the daemon, so closing one of two views of the
+  same chat doesn't stop the other's updates.

@@ -36,6 +36,7 @@ dirs.workspace = true
 libc.workspace = true
 tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
+pulldown-cmark.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

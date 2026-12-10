@@ -2,6 +2,7 @@
 //! by project, the selected session's header and its MCP bar. The web page only draws
 //! this; every rule (order, grouping, filter, selection) lives here so it can be tested.
 
+use harness_core::checkout::{is_older, listed_under, Checkout, PastChat, ProjectCheckouts};
 use harness_core::listing::{
     cleanup_candidate, display_order, is_waiting, kill_needs_confirm, matches_filter, project_name,
     project_root,
@@ -16,6 +17,14 @@ use harness_core::{
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Tools whose sessions can run as a chat (M13). The daemon has the final word: it runs a
+/// tool that can't chat in its terminal view.
+pub const CHAT_TOOLS: &[&str] = &["claude"];
+
+pub fn can_chat(tool: &str) -> bool {
+    CHAT_TOOLS.contains(&tool)
+}
 
 /// One session in the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,6 +48,63 @@ pub struct Row {
     pub shortcut: Option<usize>,
     /// Part of a multi-selection (⌘-click / Shift-click / ⌘A).
     pub marked: bool,
+    /// Shown as a chat (M13).
+    pub chat: bool,
+}
+
+/// A past chat in the list (an ended or killed session that can be continued).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PastRow {
+    pub id: String,
+    pub name: String,
+    pub tool: String,
+    /// When it ended: `2h`, `Tue`, `3 Dec`.
+    pub when: String,
+    /// It ran as a chat (else in its terminal view).
+    pub chat: bool,
+    /// It's the one shown.
+    pub selected: bool,
+}
+
+/// One checkout of a project (its main folder or a git worktree) in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckoutView {
+    pub path: String,
+    /// Its branch (or folder name).
+    pub label: String,
+    /// A git checkout, drawn with a header (else the project isn't a git repo, or its
+    /// checkouts aren't known yet: its sessions are listed right under the project).
+    pub head: bool,
+    pub main: bool,
+    /// `+42 −7`: changes not on the base branch yet (empty: none).
+    pub changes: String,
+    /// Commits not pushed yet.
+    pub ahead: u64,
+    /// Uncommitted changes.
+    pub dirty: bool,
+    pub open: bool,
+    /// Live sessions in it (before the filter).
+    pub count: usize,
+    pub agents: Vec<Row>,
+    pub terminals: Vec<Row>,
+    /// Past chats, newest first; those over 30 days old are under "Older".
+    pub past: Vec<PastRow>,
+    pub older: Vec<PastRow>,
+    pub older_open: bool,
+}
+
+/// The past chat shown in the main area (read-only until something is typed into it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PastView {
+    pub id: String,
+    pub name: String,
+    pub tool: String,
+    pub folder: String,
+    pub branch: Option<String>,
+    pub when: String,
+    pub chat: bool,
+    /// Typing into it continues it as a chat.
+    pub can_chat: bool,
 }
 
 /// One card on the board.
@@ -185,6 +251,10 @@ pub struct ProjectView {
     pub cleanable: usize,
     pub agents: Vec<Row>,
     pub terminals: Vec<Row>,
+    /// Its checkouts with their sessions and past chats, in the order they're drawn.
+    pub checkouts: Vec<CheckoutView>,
+    /// A git repo ("+ New worktree…" is offered).
+    pub git: bool,
 }
 
 /// The selected session, for the header above the terminal view.
@@ -205,6 +275,10 @@ pub struct Current {
     pub terminal: bool,
     /// Not running because the daemon restarted (vs. it exited by itself).
     pub stopped: bool,
+    /// Shown as a chat (M13).
+    pub chat: bool,
+    /// Can switch to a chat ("Open as chat").
+    pub can_chat: bool,
 }
 
 /// One server in the MCP bar.
@@ -238,6 +312,10 @@ pub struct ListView {
     pub marked: usize,
     /// The user's home folder (`~` in a typed folder).
     pub home: String,
+    /// The past chat shown instead of the panes, if one is.
+    pub past: Option<PastView>,
+    /// Where "+ New chat" starts one: the selected session's checkout.
+    pub chat_folder: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -298,6 +376,66 @@ pub struct ListState {
     roots: HashMap<PathBuf, PathBuf>,
     /// The user's home folder, shown as `~`.
     pub home: String,
+    /// Each project's checkouts (from the daemon), by project root.
+    pub checkouts: HashMap<PathBuf, Vec<Checkout>>,
+    /// The same, with their folders' real paths (to find which one a folder is in).
+    real_checkouts: HashMap<PathBuf, Vec<Checkout>>,
+    /// Past chats (from the daemon).
+    pub past: Vec<PastChat>,
+    /// Checkouts opened or closed by hand (else open when it has sessions).
+    pub checkout_open: HashMap<PathBuf, bool>,
+    /// Checkouts whose "Older" past chats are shown.
+    pub older_open: HashSet<PathBuf>,
+    /// The past chat shown instead of the panes.
+    pub past_open: Option<String>,
+    /// Real path per folder (`/var` → `/private/var`).
+    real: HashMap<PathBuf, PathBuf>,
+}
+
+/// A project's sessions and past chats, laid out by checkout.
+struct ProjectLayout<'a> {
+    root: PathBuf,
+    all: Vec<&'a SessionInfo>,
+    checkouts: Vec<CheckoutLayout<'a>>,
+    git: bool,
+}
+
+struct CheckoutLayout<'a> {
+    checkout: Option<Checkout>,
+    open: bool,
+    count: usize,
+    shown: Vec<&'a SessionInfo>,
+    past: Vec<PastChat>,
+    older: Vec<PastChat>,
+}
+
+/// When a past chat ended: `5m`, `3h` today-ish, the weekday within a week, else the date.
+pub fn past_when(ended_at: u64, now: u64) -> String {
+    let ago = now.saturating_sub(ended_at);
+    if ago < 20 * 3600 {
+        return format_age(ago);
+    }
+    let Some(tm) = local_time(ended_at) else {
+        return format_age(ago);
+    };
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if ago < 6 * 86_400 {
+        DAYS[tm.0 % 7].to_string()
+    } else {
+        format!("{} {}", tm.1, MONTHS[tm.2 % 12])
+    }
+}
+
+/// (weekday 0 = Sunday, day of the month, month 0 = January) in local time.
+fn local_time(secs: u64) -> Option<(usize, i32, usize)> {
+    let t = libc::time_t::try_from(secs).ok()?;
+    // SAFETY: `localtime_r` only writes the `tm` we pass it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    ok.then_some((tm.tm_wday as usize, tm.tm_mday, tm.tm_mon as usize))
 }
 
 pub fn glyph(s: &SessionInfo) -> (&'static str, &'static str) {
@@ -317,6 +455,13 @@ pub fn glyph(s: &SessionInfo) -> (&'static str, &'static str) {
         Status::Idle => ("○", "idle"),
         Status::Waiting => ("!", "waiting"),
     }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn age(s: &SessionInfo, now: u64) -> String {
@@ -371,15 +516,195 @@ impl ListState {
         out
     }
 
-    /// Ids in the order they're shown (folded projects left out): what ⌘↑/⌘↓ and ⌘1–⌘9
-    /// go through.
+    /// A folder's real path (cached; symlinks like `/var` → `/private/var` resolved).
+    fn real_of(&mut self, p: &Path) -> PathBuf {
+        self.real
+            .entry(p.to_path_buf())
+            .or_insert_with(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            .clone()
+    }
+
+    /// The daemon's checkouts per project and the past chats (fetched every few seconds).
+    pub fn set_projects(&mut self, projects: Vec<ProjectCheckouts>, past: Vec<PastChat>) {
+        self.checkouts.clear();
+        self.real_checkouts.clear();
+        for p in projects {
+            let real: Vec<Checkout> = p
+                .checkouts
+                .iter()
+                .map(|c| Checkout {
+                    path: self.real_of(&c.path),
+                    ..c.clone()
+                })
+                .collect();
+            self.real_checkouts.insert(p.root.clone(), real);
+            self.checkouts.insert(p.root, p.checkouts);
+        }
+        self.past = past;
+    }
+
+    /// The projects to ask the daemon about: those with sessions.
+    pub fn roots(&mut self, sessions: &[SessionInfo]) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for s in sessions {
+            let r = self.root_of(&s.cwd);
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        roots
+    }
+
+    /// Projects in order (those with sessions, then those with only past chats), each
+    /// with its sessions (filtered, in display order) and past chats split by checkout.
+    fn layout<'a>(&mut self, sessions: &'a [SessionInfo], now: u64) -> Vec<ProjectLayout<'a>> {
+        let needle = self.filter.trim().to_lowercase();
+        let live: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let mut projects: Vec<(PathBuf, Vec<&SessionInfo>, Vec<&SessionInfo>)> =
+            self.groups(sessions);
+        let mut reals: Vec<PathBuf> = projects
+            .iter()
+            .map(|(r, _, _)| r.clone())
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|r| self.real_of(r))
+            .collect();
+        // Past chats not back in the list, with their project's real path.
+        let past: Vec<(PathBuf, PastChat)> = self
+            .past
+            .clone()
+            .into_iter()
+            .filter(|p| !live.contains(p.id.as_str()))
+            .map(|p| (self.real_of(&p.project), p))
+            .collect();
+        // Projects with only past chats, by name.
+        let mut extra: Vec<PathBuf> = self.checkouts.keys().cloned().collect();
+        extra.sort_by_key(|r| project_name(r).to_lowercase());
+        for root in extra {
+            let real = self.real_of(&root);
+            if !reals.contains(&real) && past.iter().any(|(pr, _)| *pr == real) {
+                reals.push(real);
+                projects.push((root, Vec::new(), Vec::new()));
+            }
+        }
+        let mut out = Vec::new();
+        for ((root, all, mut shown), real) in projects.into_iter().zip(reals) {
+            let cos = self.real_checkouts.get(&root).cloned().unwrap_or_default();
+            let index = |me: &mut Self, cwd: &Path| -> usize {
+                if cos.is_empty() {
+                    return 0;
+                }
+                listed_under(&me.real_of(cwd), &cos).unwrap_or(0)
+            };
+            let mut here: Vec<(usize, PastChat)> = Vec::new();
+            for (pr, p) in &past {
+                if *pr == real && (needle.is_empty() || p.name.to_lowercase().contains(&needle)) {
+                    here.push((index(self, &p.cwd), p.clone()));
+                }
+            }
+            here.sort_by_key(|a| std::cmp::Reverse(a.1.ended_at));
+            let shown_at: Vec<usize> = shown.iter().map(|s| index(self, &s.cwd)).collect();
+            let all_at: Vec<usize> = all.iter().map(|s| index(self, &s.cwd)).collect();
+            let mut paired: Vec<(usize, &SessionInfo)> =
+                shown_at.into_iter().zip(shown.drain(..)).collect();
+            paired.sort_by_key(|(i, _)| *i); // stable: display order within a checkout
+            let slots: Vec<Option<Checkout>> = if cos.is_empty() {
+                vec![None]
+            } else {
+                self.checkouts
+                    .get(&root)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            };
+            let checkouts = slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, checkout)| {
+                    let shown: Vec<&SessionInfo> = paired
+                        .iter()
+                        .filter(|(at, _)| *at == i)
+                        .map(|(_, s)| *s)
+                        .collect();
+                    let (older, past): (Vec<PastChat>, Vec<PastChat>) = here
+                        .iter()
+                        .filter(|(at, _)| *at == i)
+                        .map(|(_, p)| p.clone())
+                        .partition(|p| is_older(p, now));
+                    let showing_past = self
+                        .past_open
+                        .as_ref()
+                        .is_some_and(|id| past.iter().chain(&older).any(|p| &p.id == id));
+                    let open = match &checkout {
+                        None => true,
+                        Some(c) => self
+                            .checkout_open
+                            .get(&c.path)
+                            .copied()
+                            .unwrap_or(!shown.is_empty() || !past.is_empty() || showing_past),
+                    };
+                    CheckoutLayout {
+                        count: all_at.iter().filter(|at| **at == i).count(),
+                        checkout,
+                        open,
+                        shown,
+                        past,
+                        older,
+                    }
+                })
+                .collect();
+            out.push(ProjectLayout {
+                git: !cos.is_empty(),
+                root,
+                all,
+                checkouts,
+            });
+        }
+        out
+    }
+
+    /// Ids in the order they're shown (folded projects and checkouts left out): what
+    /// ⌘↑/⌘↓ and ⌘1–⌘9 go through.
     pub fn order(&mut self, sessions: &[SessionInfo]) -> Vec<String> {
         let collapsed = self.collapsed.clone();
-        self.groups(sessions)
+        self.layout(sessions, now_secs())
             .into_iter()
-            .filter(|(root, _, _)| !collapsed.contains(root))
-            .flat_map(|(_, _, shown)| shown.into_iter().map(|s| s.id.clone()))
+            .filter(|p| !collapsed.contains(&p.root))
+            .flat_map(|p| {
+                p.checkouts
+                    .into_iter()
+                    .filter(|c| c.open)
+                    .flat_map(|c| c.shown.into_iter().map(|s| s.id.clone()))
+            })
             .collect()
+    }
+
+    /// Open or close a checkout in the list.
+    pub fn toggle_checkout(&mut self, sessions: &[SessionInfo], path: &Path) {
+        let open = self
+            .layout(sessions, now_secs())
+            .into_iter()
+            .flat_map(|p| p.checkouts)
+            .find(|c| c.checkout.as_ref().is_some_and(|x| x.path == path))
+            .map(|c| c.open);
+        if let Some(open) = open {
+            self.checkout_open.insert(path.to_path_buf(), !open);
+        }
+    }
+
+    /// Show or hide a checkout's past chats over 30 days old.
+    pub fn toggle_older(&mut self, path: &Path) {
+        if !self.older_open.remove(path) {
+            self.older_open.insert(path.to_path_buf());
+        }
+    }
+
+    /// Show past chat `id` instead of the panes.
+    pub fn open_past(&mut self, id: &str) {
+        self.past_open = Some(id.to_string());
+        self.marked.clear();
     }
 
     /// Keep the selection on a session that still exists (else the first one shown).
@@ -396,6 +721,7 @@ impl ListState {
 
     /// ⌘↓ / ⌘↑: the next / previous session shown. Returns whether it moved.
     pub fn step(&mut self, sessions: &[SessionInfo], delta: isize) -> bool {
+        self.past_open = None;
         let order = self.order(sessions);
         if order.is_empty() {
             return false;
@@ -418,6 +744,7 @@ impl ListState {
     pub fn nth(&mut self, sessions: &[SessionInfo], n: usize) -> bool {
         match self.order(sessions).get(n.wrapping_sub(1)) {
             Some(id) => {
+                self.past_open = None;
                 self.selected = Some(id.clone());
                 true
             }
@@ -425,10 +752,12 @@ impl ListState {
         }
     }
 
-    /// A plain click: select one session, dropping the multi-selection.
+    /// A plain click: select one session, dropping the multi-selection (and leaving a
+    /// past chat that was shown).
     pub fn select(&mut self, id: &str) {
         self.selected = Some(id.to_string());
         self.marked.clear();
+        self.past_open = None;
     }
 
     /// ⌘-click: add or remove `id` (the session already selected joins in, as in Finder).
@@ -548,6 +877,8 @@ impl ListState {
             running: s.is_running(),
             terminal: s.is_terminal(),
             stopped: s.state == SessionState::Stopped,
+            chat: s.chat,
+            can_chat: !s.is_terminal() && can_chat(&s.tool),
         }
     }
 
@@ -562,6 +893,15 @@ impl ListState {
     /// The list. Projects only on the board (cards tagged with them) are offered in the
     /// new-session dialog too.
     pub fn view_with(&mut self, sessions: &[SessionInfo], todos: &[Todo], now: u64) -> ListView {
+        // A past chat typed into is back in the list: it's the selected session now.
+        if let Some(id) = self.past_open.clone() {
+            if sessions.iter().any(|s| s.id == id) {
+                self.past_open = None;
+                self.selected = Some(id);
+            } else if !self.past.iter().any(|p| p.id == id) && !self.past.is_empty() {
+                self.past_open = None; // forgotten
+            }
+        }
         self.fix_selection(sessions);
         self.marked
             .retain(|id| sessions.iter().any(|s| &s.id == id));
@@ -571,19 +911,26 @@ impl ListState {
         let mut shortcut = 0usize;
         let mut projects = Vec::new();
         let filtering = !self.filter.trim().is_empty();
-        let groups = self.groups(sessions);
-        for (root, all, shown) in groups {
+        let past_open = self.past_open.clone();
+        let layout = self.layout(sessions, now);
+        for p in layout {
+            let root = p.root;
             all_projects.push(ProjectRef {
                 root: root.display().to_string(),
                 name: project_name(&root),
             });
-            if filtering && shown.is_empty() {
+            let any_past = p
+                .checkouts
+                .iter()
+                .any(|c| !c.past.is_empty() || !c.older.is_empty());
+            let any_shown = p.checkouts.iter().any(|c| !c.shown.is_empty());
+            if filtering && !any_shown && !any_past {
                 continue;
             }
             let folded = collapsed.contains(&root);
-            let mut row = |s: &SessionInfo| {
+            let mut row = |s: &SessionInfo, open: bool| {
                 let (glyph, class) = glyph(s);
-                let key = if folded {
+                let key = if folded || !open {
                     None
                 } else {
                     shortcut += 1;
@@ -606,21 +953,90 @@ impl ListState {
                     branch: s.worktree.as_ref().map(|w| w.branch.clone()),
                     shortcut: key,
                     marked: marked.contains(&s.id),
+                    chat: s.chat,
                 }
             };
-            let (terms, agents): (Vec<&SessionInfo>, Vec<&SessionInfo>) =
-                shown.iter().partition(|s| s.is_terminal());
-            let agents: Vec<Row> = agents.into_iter().map(&mut row).collect();
-            let terminals: Vec<Row> = terms.into_iter().map(&mut row).collect();
+            let past_row = |c: &PastChat| PastRow {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                tool: c.tool.clone(),
+                when: past_when(c.ended_at, now),
+                chat: c.chat,
+                selected: past_open.as_deref() == Some(c.id.as_str()),
+            };
+            let mut agents_all = Vec::new();
+            let mut terminals_all = Vec::new();
+            let mut checkouts = Vec::new();
+            for c in p.checkouts {
+                let (terms, agents): (Vec<&SessionInfo>, Vec<&SessionInfo>) =
+                    c.shown.iter().partition(|s| s.is_terminal());
+                let agents: Vec<Row> = agents.into_iter().map(|s| row(s, c.open)).collect();
+                let terminals: Vec<Row> = terms.into_iter().map(|s| row(s, c.open)).collect();
+                agents_all.extend(agents.iter().cloned());
+                terminals_all.extend(terminals.iter().cloned());
+                let (path, label, head, main, changes, ahead, dirty) = match &c.checkout {
+                    Some(co) => (
+                        co.path.display().to_string(),
+                        co.label(),
+                        true,
+                        co.main,
+                        co.changes(),
+                        co.ahead,
+                        co.dirty,
+                    ),
+                    None => (
+                        root.display().to_string(),
+                        String::new(),
+                        false,
+                        true,
+                        String::new(),
+                        0,
+                        false,
+                    ),
+                };
+                let older_open = filtering
+                    || self.older_open.contains(Path::new(&path))
+                    || c.older
+                        .iter()
+                        .any(|o| past_open.as_deref() == Some(o.id.as_str()));
+                // Filtering: only the checkouts with something that matches.
+                if filtering
+                    && head
+                    && agents.is_empty()
+                    && terminals.is_empty()
+                    && c.past.is_empty()
+                    && c.older.is_empty()
+                {
+                    continue;
+                }
+                checkouts.push(CheckoutView {
+                    path,
+                    label,
+                    head,
+                    main,
+                    changes,
+                    ahead,
+                    dirty,
+                    open: c.open,
+                    count: c.count,
+                    agents,
+                    terminals,
+                    past: c.past.iter().map(past_row).collect(),
+                    older: c.older.iter().map(past_row).collect(),
+                    older_open,
+                });
+            }
             projects.push(ProjectView {
                 root: root.display().to_string(),
                 name: project_name(&root),
                 collapsed: folded,
-                waiting: all.iter().filter(|s| is_waiting(s)).count(),
-                count: all.len(),
-                cleanable: all.iter().filter(|s| cleanup_candidate(s)).count(),
-                agents,
-                terminals,
+                waiting: p.all.iter().filter(|s| is_waiting(s)).count(),
+                count: p.all.len(),
+                cleanable: p.all.iter().filter(|s| cleanup_candidate(s)).count(),
+                agents: agents_all,
+                terminals: terminals_all,
+                checkouts,
+                git: p.git,
             });
         }
         let current_session = self
@@ -628,11 +1044,18 @@ impl ListState {
             .as_ref()
             .and_then(|id| sessions.iter().find(|s| &s.id == id));
         let current = current_session.map(|s| self.current(s));
+        let home = || {
+            dirs::home_dir()
+                .map(|h| h.display().to_string())
+                .unwrap_or_else(|| "/".into())
+        };
         let folder = match current_session {
             Some(s) => self.root_of(&s.cwd).display().to_string(),
-            None => dirs::home_dir()
-                .map(|h| h.display().to_string())
-                .unwrap_or_else(|| "/".into()),
+            None => home(),
+        };
+        let chat_folder = match current_session {
+            Some(s) => self.checkout_path(s),
+            None => home(),
         };
         for root in board_projects(todos) {
             let root_s = root.display().to_string();
@@ -643,6 +1066,27 @@ impl ListState {
                 });
             }
         }
+        let past = self.past_open.clone().and_then(|id| {
+            let c = self.past.iter().find(|p| p.id == id)?.clone();
+            let real = self.real_of(&c.cwd);
+            let branch = self
+                .real_checkouts
+                .values()
+                .flatten()
+                .filter(|co| real.starts_with(&co.path))
+                .max_by_key(|co| co.path.components().count())
+                .and_then(|co| co.branch.clone());
+            Some(PastView {
+                folder: self.tilde(&c.cwd),
+                when: past_when(c.ended_at, now),
+                can_chat: c.chat || can_chat(&c.tool),
+                id: c.id,
+                name: c.name,
+                tool: c.tool,
+                branch,
+                chat: c.chat,
+            })
+        });
         ListView {
             projects,
             selected: self.selected.clone(),
@@ -653,7 +1097,20 @@ impl ListState {
             all_projects,
             marked: self.marked.len(),
             home: self.home.clone(),
+            past,
+            chat_folder,
         }
+    }
+
+    /// The checkout a session is in (its folder's checkout; else its project's folder).
+    fn checkout_path(&mut self, s: &SessionInfo) -> String {
+        let root = self.root_of(&s.cwd);
+        let real = self.real_of(&s.cwd);
+        let found = self.real_checkouts.get(&root).and_then(|cos| {
+            let i = listed_under(&real, cos)?;
+            self.checkouts.get(&root)?.get(i).map(|c| c.path.clone())
+        });
+        found.unwrap_or(root).display().to_string()
     }
 }
 
@@ -1020,6 +1477,148 @@ mod tests {
             ("ended", "exited (0)")
         );
         assert!(v.current.unwrap().stopped);
+    }
+
+    #[test]
+    fn checkouts_with_their_sessions_and_past_chats() {
+        let now = 100 * 86_400;
+        let mut sessions = sample();
+        sessions.push(session("w1", "/nonexistent/wt/fix", Status::Running, 50));
+        let mut l = ListState::new("/home/u");
+        // The worktree's project is hevy (found from its `.git` file on a real disk).
+        l.roots.insert(
+            PathBuf::from("/nonexistent/wt/fix"),
+            PathBuf::from("/nonexistent/hevy"),
+        );
+        let co = |path: &str, branch: &str, main: bool| Checkout {
+            path: path.into(),
+            branch: Some(branch.into()),
+            main,
+            added: 0,
+            removed: 0,
+            ahead: 0,
+            dirty: false,
+        };
+        let mut fix = co("/nonexistent/wt/fix", "fix-login", false);
+        (fix.added, fix.removed, fix.ahead) = (42, 7, 2);
+        let past = |id: &str, cwd: &str, project: &str, ended_at: u64| PastChat {
+            id: id.into(),
+            name: format!("past-{id}"),
+            tool: "claude".into(),
+            cwd: cwd.into(),
+            project: project.into(),
+            native_id: Some("n".into()),
+            chat: true,
+            model: None,
+            ended_at,
+        };
+        let hevy = "/nonexistent/hevy";
+        l.set_projects(
+            vec![
+                ProjectCheckouts {
+                    root: hevy.into(),
+                    checkouts: vec![
+                        co(hevy, "main", true),
+                        fix,
+                        co("/nonexistent/wt/streaks", "streaks", false),
+                    ],
+                },
+                ProjectCheckouts {
+                    root: "/nonexistent/side".into(),
+                    checkouts: Vec::new(),
+                },
+                ProjectCheckouts {
+                    root: "/nonexistent/old".into(),
+                    checkouts: vec![co("/nonexistent/old", "main", true)],
+                },
+            ],
+            vec![
+                past("p1", "/nonexistent/wt/fix", hevy, now - 3600),
+                past("p2", "/nonexistent/wt/fix", hevy, now - 60),
+                // Its worktree is gone: under the main folder.
+                past("p3", "/nonexistent/wt/gone", hevy, now - 7200),
+                past("p4", "/nonexistent/hevy/sub", hevy, now - 40 * 86_400),
+                past("p5", "/nonexistent/old", "/nonexistent/old", now - 600),
+            ],
+        );
+        let v = l.view(&sessions, now);
+        let names: Vec<&str> = v.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["hevy", "side", "old"]);
+        let h = &v.projects[0];
+        assert!(h.git);
+        let labels: Vec<&str> = h.checkouts.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["main", "fix-login", "streaks"]);
+        let (main, wt, streaks) = (&h.checkouts[0], &h.checkouts[1], &h.checkouts[2]);
+        assert_eq!(ids(&main.agents), ["a2", "a3", "a1"]);
+        assert_eq!(ids(&main.terminals), ["t1"]);
+        let past_ids = |rows: &[PastRow]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(past_ids(&main.past), ["p3"]);
+        assert_eq!(past_ids(&main.older), ["p4"]);
+        assert!(!main.older_open);
+        assert_eq!((wt.changes.as_str(), wt.ahead), ("+42 −7", 2));
+        assert_eq!(ids(&wt.agents), ["w1"]);
+        assert_eq!(past_ids(&wt.past), ["p2", "p1"]);
+        assert_eq!(wt.past[0].when, "1m");
+        assert!(main.open && wt.open && !streaks.open);
+        // Numbered top to bottom, checkout by checkout.
+        assert_eq!(wt.agents[0].shortcut, Some(5));
+        assert_eq!(v.projects[1].agents[0].shortcut, Some(6));
+        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "t1", "w1", "b1"]);
+        // Not a git repo: no checkout header.
+        assert!(!v.projects[1].git && !v.projects[1].checkouts[0].head);
+        // A project with only past chats.
+        assert_eq!(past_ids(&v.projects[2].checkouts[0].past), ["p5"]);
+        // "+ New chat" goes to the selected session's checkout.
+        l.select("w1");
+        assert_eq!(l.view(&sessions, now).chat_folder, "/nonexistent/wt/fix");
+
+        // Folding a checkout takes its sessions out of the order.
+        l.toggle_checkout(&sessions, Path::new("/nonexistent/wt/fix"));
+        let v = l.view(&sessions, now);
+        assert!(!v.projects[0].checkouts[1].open);
+        assert_eq!(v.projects[0].checkouts[1].agents[0].shortcut, None);
+        assert_eq!(l.order(&sessions), ["a2", "a3", "a1", "t1", "b1"]);
+        l.toggle_checkout(&sessions, Path::new("/nonexistent/wt/fix"));
+        l.toggle_older(Path::new(hevy));
+        assert!(l.view(&sessions, now).projects[0].checkouts[0].older_open);
+
+        // A past chat is shown instead of the panes; a session click leaves it.
+        l.open_past("p1");
+        let v = l.view(&sessions, now);
+        let p = v.past.unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.branch.as_deref()),
+            ("past-p1", Some("fix-login"))
+        );
+        assert!(p.can_chat);
+        assert!(v.projects[0].checkouts[1].past[1].selected);
+        l.select("a1");
+        assert!(l.view(&sessions, now).past.is_none());
+
+        // Typed into, it's back in the list: selected, and no longer a past chat.
+        l.open_past("p1");
+        sessions.push(session("p1", "/nonexistent/wt/fix", Status::Running, 60));
+        let v = l.view(&sessions, now);
+        assert!(v.past.is_none());
+        assert_eq!(v.selected.as_deref(), Some("p1"));
+        assert_eq!(past_ids(&v.projects[0].checkouts[1].past), ["p2"]);
+
+        // The filter finds past chats too.
+        l.filter = "past-p5".into();
+        let v = l.view(&sessions, now);
+        let names: Vec<&str> = v.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["old"]);
+    }
+
+    #[test]
+    fn when_a_past_chat_ended() {
+        let now = 1_000 * 86_400;
+        assert_eq!(past_when(now - 300, now), "5m");
+        assert_eq!(past_when(now - 3 * 3600, now), "3h");
+        let day = past_when(now - 3 * 86_400, now);
+        assert!(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].contains(&day.as_str()));
+        let date = past_when(now - 30 * 86_400, now);
+        assert!(date.split(' ').count() == 2, "{date}");
     }
 
     #[test]

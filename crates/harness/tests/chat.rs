@@ -509,3 +509,57 @@ fn a_chat_in_the_terminal_dashboard() {
     let screen = client(&env).screen(&s.id, 0).unwrap();
     assert!(screen.formatted.contains("echo: hello there"));
 }
+
+#[test]
+fn a_chat_in_the_dashboards_pane() {
+    use harness_tui::dashboard::pane_bounds;
+    const ROWS: u16 = 30;
+    const COLS: u16 = 110;
+    let pane = |t: &Terminal| {
+        let (x, y, w, h) = pane_bounds(COLS, ROWS).unwrap();
+        t.with_screen(|s| {
+            s.rows(x, w)
+                .skip(y as usize)
+                .take(h as usize)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    };
+    let env = setup();
+    let root = repo(&env);
+    let s = new_chat(&env, &root, None);
+    let c = client(&env);
+    let f = Follower::new(&env, &s.id);
+    c.chat_send(&s.id, "first words", vec![], client_env(&env))
+        .unwrap();
+    f.wait_answer("echo: first words");
+    f.wait_idle();
+    drop(f);
+
+    let mut t = env.terminal_sized(&[], ROWS, COLS);
+    t.wait_for("PREVIEW: first words");
+    // The preview is the chat as text.
+    wait_until("the chat in the preview", || {
+        pane(&t).contains("echo: first words")
+    });
+    // Typing into it: a message line; questions answered with 1/2/3.
+    t.type_text("\r");
+    t.wait_for("✎ TYPING");
+    t.type_text("from the pane\r");
+    wait_until("the answer in the pane", || {
+        pane(&t).contains("echo: from the pane")
+    });
+    t.type_text("run make\r");
+    wait_until("the question in the pane", || {
+        pane(&t).contains("1 allow once")
+    });
+    t.type_text("3");
+    wait_until("denied", || {
+        !pane(&t).contains("1 allow once") && pane(&t).contains("Run make")
+    });
+    t.type_text("\x1d");
+    t.wait_gone("✎ TYPING");
+    t.type_text("q");
+    assert!(t.wait_exit().success());
+    assert!(session(&env, &s.id).unwrap().is_running());
+}

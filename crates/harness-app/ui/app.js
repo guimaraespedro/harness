@@ -64,8 +64,19 @@ Object.defineProperty(window, 'term', { get: () => fp()?.term });
 function termSize() {
   const p = fp();
   if (!p) return { cols: 120, rows: 36 };
+  if (p.mode === 'chat') return p.cellsGuess();
   p.fit.fit();
   return { cols: p.term.cols, rows: p.term.rows };
+}
+// The size of a character in the terminal's font (to guess a terminal's size from a chat's).
+let cellSize = null;
+function cell() {
+  if (!cellSize) {
+    const c = document.createElement('canvas').getContext('2d');
+    c.font = `${TERM_OPTIONS.fontSize}px ${TERM_OPTIONS.fontFamily}`;
+    cellSize = { w: c.measureText('MMMMMMMMMM').width / 10 || 7.8, h: Math.ceil(TERM_OPTIONS.fontSize * 1.2) };
+  }
+  return cellSize;
 }
 
 class Pane {
@@ -80,16 +91,20 @@ class Pane {
     this.pending = [];
     this.sending = false;
     this.mcpShown = false;
+    this.mode = 'term';     // or 'chat' (M13)
+    this.chat = null;       // its ChatView, made the first time it shows a chat
     const el = document.createElement('div');
     el.className = 'pane';
     el.innerHTML = `<header class="phead">
-        <div class="ptitle"></div><div class="pstatus"></div>
+        <div class="ptitle"></div><span class="pstats"></span><div class="pstatus"></div>
+        <button class="p-view"></button>
         <button class="p-sum" title="Summarize: what did this session do? (⌥⌘S)"><span class="t">Summarize</span><svg class="i" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><rect x="1" y="2" width="10" height="1.4" rx=".7"/><rect x="1" y="5.3" width="10" height="1.4" rx=".7"/><rect x="1" y="8.6" width="6" height="1.4" rx=".7"/></svg></button>
         <button class="p-mcp" title="This session's MCP servers">MCP</button>
         <button class="p-close" title="Close this pane (⌘W) · the session keeps running">✕</button>
       </header>
       <div class="pbanner" hidden></div>
       <div class="pterm-wrap"><div class="pterm"></div></div>
+      <div class="pchat" hidden></div>
       <div class="pmcp"></div>
       <div class="pdrop"><span></span></div>`;
     $('panes').appendChild(el);
@@ -123,9 +138,10 @@ class Pane {
     el.querySelector('.p-close').onclick = () => { if (this.id) invoke('close_pane', { id: this.id }); };
     el.querySelector('.p-sum').onclick = () => { if (this.id) summarize('summarize_session', { id: this.id }); };
     el.querySelector('.p-mcp').onclick = () => { this.mcpShown = !this.mcpShown; this.renderMcp(); };
+    el.querySelector('.p-view').onclick = () => this.switchView();
     // A click in a pane gives it the keys (not a click on its buttons).
     el.addEventListener('mousedown', (e) => {
-      if (e.target.closest('button, input') || !this.id || this.id === focusedId()) return;
+      if (e.target.closest('button, input, textarea, select') || !this.id || this.id === focusedId()) return;
       this.markFocused();
       invoke('select', { id: this.id });
     }, true);
@@ -138,6 +154,7 @@ class Pane {
   setSession(id) {
     if (this.id === id) return;
     if (this.attached) this.detach();
+    this.chat?.close();
     this.id = id;
     this.synced = null;
     this.mcpShown = false;
@@ -146,8 +163,68 @@ class Pane {
     this.setBanner(null);
   }
 
-  // Give this pane's terminal the keyboard.
-  focusTerm() { this.term.focus(); }
+  // Give this pane's terminal (or its chat's box) the keyboard.
+  focusTerm() { if (this.mode === 'chat') this.chat?.focus(); else this.term.focus(); }
+
+  // Terminal or chat (M13).
+  setMode(mode) {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.el.querySelector('.pterm-wrap').hidden = mode === 'chat';
+    this.el.querySelector('.pchat').hidden = mode !== 'chat';
+    this.el.querySelector('.pstats').textContent = '';
+    if (mode === 'chat') {
+      if (this.attached) this.detach();
+      if (!this.chat) {
+        this.chat = new ChatView(this.el.querySelector('.pchat'), {
+          onHead: (h) => this.renderStats(h),
+        });
+      }
+    } else {
+      this.chat?.close();
+      this.term.reset();
+      setTimeout(() => this.fit.fit(), 0);
+    }
+  }
+  renderStats(h) {
+    const parts = [h.context && `context ${h.context}`, h.cost].filter(Boolean);
+    const el = this.el.querySelector('.pstats');
+    el.textContent = parts.join(' · ');
+    el.title = h.context ? `How full the conversation is: ${h.context}${h.cost ? ` · spent so far: ${h.cost}` : ''}` : '';
+    this.chatWorking = !!h.working;
+    this.renderViewButton();
+  }
+  // A terminal's size from the chat's (the chat has no terminal to measure).
+  cellsGuess() {
+    const r = this.el.querySelector(this.mode === 'chat' ? '.pchat' : '.pterm-wrap').getBoundingClientRect();
+    const c = cell();
+    return { cols: Math.max(20, Math.floor((r.width - 14) / c.w)), rows: Math.max(5, Math.floor((r.height - 10) / c.h)) };
+  }
+  renderViewButton() {
+    const b = this.el.querySelector('.p-view');
+    const c = this.item?.current;
+    if (!c) return;
+    b.hidden = !(c.chat || c.can_chat);
+    b.textContent = c.chat ? 'Open as terminal' : 'Open as chat';
+    const busy = c.chat ? this.chatWorking : c.class === 'running';
+    b.disabled = busy;
+    b.title = busy ? 'Only while it isn\'t working (stop it first)'
+      : c.chat ? "Continue this conversation in the tool's own terminal view" : 'Continue this conversation as a chat';
+  }
+  async switchView() {
+    const c = this.item?.current;
+    if (!c) return;
+    const b = this.el.querySelector('.p-view');
+    b.disabled = true;
+    b.textContent = 'Switching…';
+    try {
+      await invoke('switch_view', { id: c.id, chat: !c.chat, ...this.cellsGuess() });
+      this.setBanner(null);
+    } catch (e) {
+      this.setBanner(String(e), [], true);
+    }
+    this.renderViewButton();
+  }
 
   markFocused() {
     for (const p of panes.values()) p.el.classList.toggle('focused', p === this);
@@ -234,6 +311,14 @@ class Pane {
     const was = this.synced;
     this.synced = c;
     if (!windowShown) return;
+    if (c.chat) {
+      // A chat: no terminal. Typing into it continues it if it isn't running.
+      this.setMode('chat');
+      this.setBanner(null);
+      this.chat.show(c.id, force);
+      return;
+    }
+    if (this.mode === 'chat') { this.setMode('term'); this.attached = false; }
     const changed = force || !was || was.id !== c.id || was.running !== c.running;
     if (c.running) {
       if (!this.attached || (force && !this.streamOpen)) this.attach();
@@ -264,6 +349,8 @@ class Pane {
     head.querySelector('.p-close').hidden = count < 2;
     head.querySelector('.p-mcp').hidden = count < 2 || c.terminal;
     head.querySelector('.p-mcp').classList.toggle('on', this.mcpShown);
+    if (!c.chat) head.querySelector('.pstats').textContent = '';
+    this.renderViewButton();
     if (!(renaming?.where === 'header' && renaming.id === c.id)) {
       const meta = [c.tool, c.model, c.branch && `⎇ ${c.branch}`].filter(Boolean).map(esc).join(' · ');
       head.querySelector('.ptitle').innerHTML = `<span class="tname">${esc(c.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(c.folder)}</span>`;
@@ -290,6 +377,7 @@ class Pane {
 
   dispose() {
     if (this.attached) this.detach();
+    this.chat?.close();
     clearTimeout(this.resizeTimer);
     this.ro.disconnect();
     this.term.dispose();
@@ -402,7 +490,7 @@ $('panes').addEventListener('dblclick', (e) => {
 let listDrag = null;
 $('list').addEventListener('dragstart', (e) => {
   const row = e.target.closest?.('.row');
-  if (!row || renaming) { e.preventDefault(); return; }
+  if (!row || row.classList.contains('past') || renaming) { e.preventDefault(); return; }
   listDrag = row.dataset.id;
   e.dataTransfer.effectAllowed = 'copy';
   e.dataTransfer.setData('text/plain', listDrag);
@@ -443,10 +531,19 @@ $('panes').addEventListener('drop', (e) => {
 window.addEventListener('focus', () => { for (const p of panes.values()) p.sendSize(true); });
 // The window was closed (the app keeps running in the Dock): let go of the sessions, so
 // they count as unwatched; take them back when the window comes back.
-listen('window-hidden', () => { windowShown = false; for (const p of panes.values()) if (p.attached) p.detach(); });
+listen('window-hidden', () => {
+  windowShown = false;
+  for (const p of panes.values()) { if (p.attached) p.detach(); p.chat?.close(); }
+  pastView?.close();
+});
 listen('window-shown', () => {
   windowShown = true;
   for (const p of panes.values()) if (p.synced) p.sync(p.synced, true);
+  if (model) renderPast(true);
+});
+listen('chat-ended', (e) => {
+  for (const p of panes.values()) if (p.mode === 'chat' && p.chat?.view === e.payload) p.chat.ended();
+  if (pastView?.view === e.payload) pastView.ended();
 });
 
 // ---------------------------------------------------------------------------------------
@@ -459,6 +556,7 @@ function render(m) {
   renderMarks();
   renderTabs();
   renderPanes();
+  renderPast(false);
   renderCatchUp(prev);
   if (page === 'board') renderBoard();
   if (page === 'reviews') renderReviews();
@@ -478,6 +576,50 @@ function rowHtml(r, selected) {
   </div>`;
 }
 
+// `+42 −7`: added green, removed red.
+function changesHtml(text) {
+  const m = /^\+(\d+) −(\d+)$/.exec(text || '');
+  if (!m) return text ? `<span class="co-changes">${esc(text)}</span>` : '';
+  return `<span class="co-changes"><span class="add">+${m[1]}</span> <span class="del">−${m[2]}</span></span>`;
+}
+function pastRowHtml(r) {
+  const cls = ['row', 'past'];
+  if (r.selected) cls.push('selected');
+  const title = `${r.name} · ${r.tool} · ended ${r.when}${r.chat ? '' : ' · ran in its terminal'} · click to read it, type to continue it`;
+  return `<div class="${cls.join(' ')}" data-past="${esc(r.id)}" title="${esc(title)}">
+    <span class="glyph ended">${r.chat ? '✓' : '·'}</span>
+    <span class="name">${esc(r.name)}</span>
+    <span class="age">${esc(r.when)}</span>
+    <span class="key"></span>
+  </div>`;
+}
+function checkoutHtml(c, m) {
+  let html = '<div class="co">';
+  if (c.head) {
+    const title = `${c.path}${c.dirty ? ' · uncommitted changes' : ''}${c.changes ? ` · ${c.changes} on this branch` : ''}${c.ahead ? ` · ${c.ahead} commit${c.ahead === 1 ? '' : 's'} not pushed` : ''}`;
+    html += `<div class="co-head ${c.open ? 'open' : ''}" data-path="${esc(c.path)}" title="${esc(title)}">
+      <span class="caret">${c.open ? '▾' : '▸'}</span><span class="co-branch">⎇ ${esc(c.label)}</span>${c.dirty ? '<span class="co-dirty">●</span>' : ''}
+      ${changesHtml(c.changes)}${c.ahead ? `<span class="co-ahead">↑${c.ahead}</span>` : ''}
+      <span class="co-space"></span>${!c.open && c.count ? `<span class="pcount">${c.count}</span>` : ''}
+      <button class="co-new" data-path="${esc(c.path)}" title="New chat in ${esc(c.label)}">+</button></div>`;
+  }
+  if (c.open || !c.head) {
+    // While a past chat is shown, it's the one highlighted.
+    const sel = m.list.past ? null : m.list.selected;
+    for (const r of c.agents) html += rowHtml(r, sel);
+    if (c.terminals.length) {
+      if (!c.head) html += '<div class="subhead">TERMINALS</div>';
+      for (const r of c.terminals) html += rowHtml(r, sel);
+    }
+    for (const r of c.past) html += pastRowHtml(r);
+    if (c.older.length) {
+      html += `<div class="older-head" data-path="${esc(c.path)}"><span class="caret">${c.older_open ? '▾' : '▸'}</span>Older (${c.older.length})</div>`;
+      if (c.older_open) for (const r of c.older) html += pastRowHtml(r);
+    }
+  }
+  return html + '</div>';
+}
+
 function renderList() {
   if (renaming?.where === 'list') return; // don't wipe the rename box
   const list = $('list');
@@ -487,23 +629,53 @@ function renderList() {
     list.innerHTML = m.list.total ? '<div class="list-note">No sessions match the filter.</div>' : '';
     return;
   }
+  const scroll = list.scrollTop;
   let html = '';
   for (const p of m.list.projects) {
-    html += `<div class="project"><div class="project-head" data-root="${esc(p.root)}" title="${esc(p.root)}">
+    html += `<div class="project ${p.git ? 'git' : ''}"><div class="project-head" data-root="${esc(p.root)}" title="${esc(p.root)}">
       <span class="caret">${p.collapsed ? '▸' : '▾'}</span><span class="pname">${esc(p.name)}</span>
       ${p.waiting ? `<span class="pwait">${p.waiting} waiting</span>` : ''}
       ${p.cleanable ? `<button class="cleanup" data-root="${esc(p.root)}" title="Remove ended and idle sessions">Clean up</button>` : ''}
-      ${p.collapsed ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
+      ${p.collapsed && p.count ? `<span class="pcount">${p.count}</span>` : ''}</div>`;
     if (!p.collapsed) {
-      for (const r of p.agents) html += rowHtml(r, m.list.selected);
-      if (p.terminals.length) {
-        html += '<div class="subhead">TERMINALS</div>';
-        for (const r of p.terminals) html += rowHtml(r, m.list.selected);
-      }
+      for (const c of p.checkouts) html += checkoutHtml(c, m);
+      if (p.git) html += `<div class="new-wt" data-root="${esc(p.root)}" title="A new branch and folder for parallel work, with a chat in it">+ New worktree…</div>`;
     }
     html += '</div>';
   }
   list.innerHTML = html;
+  list.scrollTop = scroll;
+}
+
+// A past chat, read-only until something is typed into it (then it's a live session again
+// and shows in a pane like the others).
+let pastView = null;
+function renderPast(force) {
+  const pv = model.list.past;
+  const el = $('past');
+  const showing = !!pv && page === 'sessions';
+  el.hidden = !showing;
+  $('panes').hidden = showing;
+  if (showing) $('empty').hidden = true;
+  if (!showing) { if (pastView?.id) { pastView.close(); pastView.id = null; } return; }
+  if (!pastView) pastView = new ChatView($('past-chat'), { onSent: () => {} });
+  const meta = [pv.tool, pv.branch && `⎇ ${pv.branch}`].filter(Boolean).map(esc).join(' · ');
+  $('past-title').innerHTML = `<span class="tname">${esc(pv.name)}</span> <span class="tmeta">· ${meta}</span><span class="tfolder">${esc(pv.folder)}</span>`;
+  $('past-when').textContent = `ended ${pv.when}`;
+  // A session that ran in its terminal view continues there; a chat continues by typing.
+  $('past-chat').hidden = false;
+  $('past-chat').querySelector('.chat-box').hidden = !pv.can_chat;
+  fillBanner($('past-banner'), pv.chat ? null : (pv.can_chat
+    ? 'This session ran in its terminal view. Type below to continue it as a chat, or continue it there.'
+    : 'This session ran in its terminal view.'),
+    pv.chat ? [] : [{ label: 'Continue in terminal', primary: !pv.can_chat, run: () => reopenPast(pv.id) }]);
+  if (pastView.id !== pv.id || force) {
+    pastView.show(pv.id, force);
+    if (canFocusTerm() || document.activeElement === $('list')) setTimeout(() => pastView.focus(), 0);
+  }
+}
+async function reopenPast(id) {
+  try { await invoke('reopen', { id, ...termSize() }); } catch (e) { setBanner(String(e), [], true); }
 }
 
 function renderMarks() {
@@ -541,6 +713,21 @@ function fillBanner(b, text, buttons = [], error = false) {
 $('list').addEventListener('click', (e) => {
   const clean = e.target.closest('.cleanup');
   if (clean) { askCleanup(clean.dataset.root); return; }
+  const coNew = e.target.closest('.co-new');
+  if (coNew) { newChat(coNew.dataset.path); return; }
+  const coHead = e.target.closest('.co-head');
+  if (coHead) { invoke('toggle_checkout', { path: coHead.dataset.path }); return; }
+  const older = e.target.closest('.older-head');
+  if (older) { invoke('toggle_older', { path: older.dataset.path }); return; }
+  const wt = e.target.closest('.new-wt');
+  if (wt) { openWorktree(wt.dataset.root); return; }
+  const past = e.target.closest('.row.past');
+  if (past) {
+    invoke('open_past', { id: past.dataset.past });
+    if (model?.catch_up) invoke('close_catch_up');
+    if (page !== 'sessions') showPage('sessions');
+    return;
+  }
   const head = e.target.closest('.project-head');
   if (head) { invoke('toggle_project', { root: head.dataset.root }); return; }
   const row = e.target.closest('.row');
@@ -573,12 +760,12 @@ $('list').addEventListener('keydown', (e) => {
 $('marks-kill').onclick = () => { const id = firstMarked(); if (id) askKill(id); };
 $('marks-clear').onclick = () => { invoke('mark', { mode: 'clear' }); focusTerm(); };
 $('list').addEventListener('dblclick', (e) => {
-  const row = e.target.closest('.row');
+  const row = e.target.closest('.row:not(.past)');
   if (row && e.target.closest('.name')) startRename(row.dataset.id);
 });
 $('list').addEventListener('contextmenu', (e) => {
   const row = e.target.closest('.row');
-  if (!row) return;
+  if (!row || row.classList.contains('past')) return;
   e.preventDefault();
   invoke('session_menu', { id: row.dataset.id });
 });
@@ -719,6 +906,7 @@ $('kill-cancel').onclick = () => { $('kill-dialog').close(); focusTerm(); };
 // New session
 
 let toolsCache = null;
+let chatInfo = { default: true, tools: ['claude'] }; // which tools can chat, and the setting
 let newTodo = null; // the card being started ("▶ Start"), if any: { id, text, title, root }
 async function openNew(todo) {
   newTodo = todo && todo.id != null ? todo : null;
@@ -727,6 +915,8 @@ async function openNew(todo) {
   $('new-start').disabled = false;
   $('new-start').textContent = 'Start';
   try { toolsCache = await invoke('tools'); } catch (e) { toolsCache = toolsCache || ['claude']; }
+  try { chatInfo = await invoke('chat_info'); } catch (e) { /* as before */ }
+  $('new-chat').checked = chatInfo.default;
   const sel = $('new-tool');
   const prevTool = sel.value;
   sel.innerHTML = toolsCache.map((t) => `<option value="${esc(t)}">${t === 'shell' ? 'terminal' : esc(t)}</option>`).join('');
@@ -747,6 +937,7 @@ async function openNew(todo) {
 function toolChanged() {
   const terminal = $('new-tool').value === 'shell';
   document.querySelectorAll('#new-form .agent-only').forEach((el) => { el.hidden = terminal; });
+  $('new-chat-row').hidden = !chatInfo.tools.includes($('new-tool').value);
   $('new-name').placeholder = terminal ? "the folder's name" : 'from the first prompt';
 }
 // The Project list follows the folder: a project's folder picks it, anything else is
@@ -779,6 +970,7 @@ $('new-form').addEventListener('submit', async (e) => {
     tool: $('new-tool').value, name: $('new-name').value, model: $('new-model').value, prompt: $('new-prompt').value,
     folder: $('new-folder').value, worktree: $('new-worktree').checked, cols: size.cols, rows: size.rows,
     todo: newTodo && $('new-tool').value !== 'shell' ? newTodo.id : null,
+    chat: !$('new-chat-row').hidden && $('new-chat').checked,
   };
   try {
     await invoke('create', { spec });
@@ -796,6 +988,61 @@ $('new-form').addEventListener('submit', async (e) => {
 // Enter in the prompt starts it; Shift-Enter is a new line.
 $('new-prompt').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('new-form').requestSubmit(); }
+});
+
+// "+ New chat": a chat in `folder` (a checkout), or in the selected session's checkout.
+async function newChat(folder) {
+  try {
+    await invoke('new_chat', { folder: folder || model?.list.chat_folder || '', worktree: false, branch: null, ...termSize() });
+    showPage('sessions');
+    setTimeout(focusTerm, 0);
+  } catch (e) { setBanner(`Couldn't start a chat: ${e}`, [], true); }
+}
+
+// "+ New worktree…": a branch name (new, from the main branch; or an existing branch), then a
+// chat in it.
+let wtRoot = null;
+async function openWorktree(root) {
+  wtRoot = root;
+  const name = root.split('/').filter(Boolean).pop() || root;
+  $('wt-title').textContent = `New worktree in ${name}`;
+  $('wt-branch').value = '';
+  $('wt-error').textContent = '';
+  $('wt-start').disabled = false;
+  $('wt-start').textContent = 'Create and start a chat';
+  const branches = await invoke('branches', { root }).catch(() => []);
+  $('wt-branches').innerHTML = branches.map((b) => `<option value="${esc(b)}"></option>`).join('');
+  $('wt-dialog').dataset.branches = JSON.stringify(branches);
+  wtHint();
+  $('wt-dialog').showModal();
+  $('wt-branch').focus();
+}
+function wtHint() {
+  const b = $('wt-branch').value.trim();
+  const known = JSON.parse($('wt-dialog').dataset.branches || '[]');
+  $('wt-hint').textContent = !b ? 'A new branch from the current one, or pick an existing branch to work on it.'
+    : known.includes(b) ? `Checks out the existing branch ${b} in a new folder.`
+    : `Makes the new branch ${b} from the current one.`;
+}
+$('wt-branch').addEventListener('input', wtHint);
+$('wt-cancel').onclick = () => { $('wt-dialog').close(); focusTerm(); };
+$('wt-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const branch = $('wt-branch').value.trim();
+  if (!branch) { $('wt-error').textContent = 'Give the branch a name.'; return; }
+  $('wt-start').disabled = true;
+  $('wt-start').textContent = 'Creating the worktree…';
+  $('wt-error').textContent = '';
+  try {
+    await invoke('new_chat', { folder: wtRoot, worktree: true, branch, ...termSize() });
+    $('wt-dialog').close();
+    showPage('sessions');
+    setTimeout(focusTerm, 0);
+  } catch (err) {
+    $('wt-error').textContent = String(err);
+    $('wt-start').disabled = false;
+    $('wt-start').textContent = 'Create and start a chat';
+  }
 });
 
 async function newTerminal() {
@@ -832,7 +1079,7 @@ function showPage(p) {
     invoke('reviews_open', { open: true }).catch((e) => rvMessage(String(e), true));
   }
   else {
-    if (model) renderPanes();
+    if (model) { renderPanes(); renderPast(false); }
     setTimeout(() => { for (const x of panes.values()) x.fit.fit(); if (!renaming && $('catchup').hidden) focusTerm(); }, 0);
   }
 }
@@ -1554,10 +1801,12 @@ invoke('ui_state').then((ui) => {
 // ---------------------------------------------------------------------------------------
 // Buttons, menus and shortcuts
 
-$('btn-new').onclick = () => openNew();
+$('btn-chat').onclick = () => newChat();
 $('btn-term').onclick = newTerminal;
 $('btn-mcp').onclick = () => showPage(page === 'mcp' ? 'sessions' : 'mcp');
 $('empty-new').onclick = () => openNew();
+$('empty-chat').onclick = () => newChat();
+$('past-close').onclick = () => { invoke('close_past'); };
 $('empty-term').onclick = newTerminal;
 
 let filterTimer = null;

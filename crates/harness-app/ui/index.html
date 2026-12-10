@@ -29,7 +29,7 @@
         <button id="marks-clear" title="Clear the selection (Esc)">Clear</button>
       </div>
       <div id="sidebar-buttons">
-        <button id="btn-new" title="New session (⌘N)">+ New session</button>
+        <button id="btn-chat" title="New chat in the selected session's checkout (⌘N: every kind of session)">+ New chat</button>
         <button id="btn-term" title="New terminal (⌘T)">+ Terminal</button>
         <button id="btn-mcp" title="MCP servers (⌘M)">MCP</button>
       </div>
@@ -40,6 +40,17 @@
       <div id="banner" hidden></div>
       <!-- One pane per session shown (up to four side by side), drawn by app.js. -->
       <div id="panes"></div>
+
+      <!-- A past chat (M13): read-only until something is typed into it. -->
+      <section id="past" hidden>
+        <header class="phead" data-tauri-drag-region>
+          <div id="past-title" class="ptitle" data-tauri-drag-region></div>
+          <span id="past-when" class="pstats"></span>
+          <button id="past-close" class="p-close" title="Close (back to the sessions)">✕</button>
+        </header>
+        <div id="past-banner" class="pbanner" hidden></div>
+        <div id="past-chat"></div>
+      </section>
 
       <section id="catchup" hidden tabindex="-1" aria-label="Summaries">
         <div class="cu-head">
@@ -68,7 +79,7 @@
         <div class="empty-box">
           <h1>No sessions yet</h1>
           <p>Start an AI agent or a plain terminal. They keep running when you quit the app.</p>
-          <p><button id="empty-new">+ New session</button> <button id="empty-term">+ Terminal</button></p>
+          <p><button id="empty-chat" class="primary">+ New chat</button> <button id="empty-new">+ New session…</button> <button id="empty-term">+ Terminal</button></p>
         </div>
       </section>
     </main>
@@ -153,11 +164,26 @@
       <label>Folder
         <span class="folder-row"><input id="new-folder" spellcheck="false" autocomplete="off"><button type="button" id="new-pick">Choose…</button></span>
       </label>
+      <label class="check" id="new-chat-row"><input type="checkbox" id="new-chat"><span>As a chat<small>Messages, actions and questions drawn as a chat instead of the tool's terminal screen.</small></span></label>
       <label class="check agent-only"><input type="checkbox" id="new-worktree"><span>In a new git worktree<small>Its own branch and folder, so parallel agents don't collide.</small></span></label>
       <p id="new-error" class="error"></p>
       <div class="buttons">
         <button type="button" id="new-cancel">Cancel</button>
         <button type="submit" id="new-start" class="primary">Start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="wt-dialog">
+    <form id="wt-form" method="dialog">
+      <h2 id="wt-title">New worktree</h2>
+      <label>Branch <input id="wt-branch" list="wt-branches" placeholder="fix-login" spellcheck="false" autocomplete="off"></label>
+      <datalist id="wt-branches"></datalist>
+      <p id="wt-hint" class="note"></p>
+      <p id="wt-error" class="error"></p>
+      <div class="buttons">
+        <button type="button" id="wt-cancel">Cancel</button>
+        <button type="submit" id="wt-start" class="primary">Create and start a chat</button>
       </div>
     </form>
   </dialog>
@@ -194,6 +220,7 @@
   <script src="vendor/addon-unicode11.js"></script>
   <script src="vendor/addon-web-links.js"></script>
   <script src="vendor/addon-webgl.js"></script>
+  <script src="chat.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
